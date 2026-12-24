@@ -79,12 +79,17 @@ async def test_remove_router_logging_rules():
     settings.router_type = 'openwrt'
     
     try:
-        with patch("modules.router.monitor.rules.run_router_ssh_cmd", AsyncMock(return_value=(True, "", ""))) as mock_cmd:
+        with patch(
+            "modules.router.monitor.rules.run_router_ssh_cmd",
+            AsyncMock(return_value=(True, "42\n", "")),
+        ) as mock_cmd:
             await remove_router_logging_rules()
-            
+
             assert mock_cmd.call_count > 0
             calls = [c[0][0] for c in mock_cmd.call_args_list]
-            assert any("/etc/init.d/firewall reload" in cmd for cmd in calls)
+            assert any("nft -a list chain inet fw4" in cmd and "ROUTER-IPS: " in cmd for cmd in calls)
+            assert any("nft delete rule inet fw4" in cmd and "handle" in cmd for cmd in calls)
+            assert not any("/etc/init.d/firewall reload" in cmd for cmd in calls)
     finally:
         settings.router_monitor_enable = original_ssh
         settings.router_type = original_type

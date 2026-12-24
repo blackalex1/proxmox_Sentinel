@@ -1,8 +1,12 @@
 import asyncio
+import inspect
+import json
 import logging
 from typing import Dict, List, Optional, Tuple
 
 from core.config import settings
+from core.messages.spectre import get_spectre_action_result_line, get_spectre_text
+from core.task_registry import spawn_background_task
 from .client import SpectrePanelInstance, probe_panel_url, normalize_url, parse_env_content
 
 logger = logging.getLogger(__name__)
@@ -169,6 +173,60 @@ class SpectreClientManager:
     def clear_panels(self) -> None:
         self._panels.clear()
 
+    async def close_all(self) -> None:
+        """Закрывает HTTP-сессии всех зарегистрированных панелей."""
+        async with self._lock:
+            panels = list(self._panels.values())
+        await self._close_panel_sessions(panels)
+
+    @staticmethod
+    async def _close_panel_sessions(panels: List[SpectrePanelInstance]) -> None:
+        coros = [
+            p.close()
+            for p in panels
+            if inspect.iscoroutinefunction(getattr(p, "close", None))
+        ]
+        if coros:
+            await asyncio.gather(*coros, return_exceptions=True)
+
+    @staticmethod
+    async def _call_provider(fn, *args):
+        if inspect.iscoroutinefunction(fn):
+            return await fn(*args)
+        return await asyncio.to_thread(fn, *args)
+
+    @staticmethod
+    async def _run_exec_with_timeout(cmd: List[str], timeout: float = 15.0) -> Tuple[int, bytes]:
+        from core.sys_utils import run_local_cmd
+
+        rc, stdout_b, _, timed_out = await run_local_cmd(
+            cmd,
+            timeout=timeout,
+            capture_stdout=True,
+            capture_stderr=False,
+            decode=False,
+        )
+        if timed_out:
+            raise asyncio.TimeoutError()
+        return rc, stdout_b
+
+    @staticmethod
+    def _register_unique_panel(
+        new_panels: Dict[str, SpectrePanelInstance],
+        key: str,
+        panel: SpectrePanelInstance,
+    ) -> bool:
+        norm_url = normalize_url(panel.url)
+        raw_url = panel.url.rstrip('/').lower()
+        for ep in new_panels.values():
+            norm_ep = normalize_url(ep.url)
+            if norm_ep and norm_url and norm_ep == norm_url:
+                return False
+            if ep.url.rstrip('/').lower() == raw_url:
+                return False
+        new_panels[key] = panel
+        return True
+
     def override_panels(self, panels: Dict[str, SpectrePanelInstance]):
         """Контекстный менеджер временной подмены панелей (для тестов)."""
         from contextlib import contextmanager
@@ -199,10 +257,53 @@ class SpectreClientManager:
         from core.remote_ssh import run_remote_ssh_cmd
         return run_remote_ssh_cmd
         
-    def get_panel_by_vmid(self, vmid: int) -> Optional[SpectrePanelInstance]:
-        """Возвращает панель, запущенную в LXC с указанным VMID."""
+    def _iter_lxc_providers(self) -> List:
+        if self._lxc_provider is None:
+            return []
+        if getattr(self._lxc_provider, "_is_proxmox_manager", False) is True:
+            return list(self._lxc_provider.iter_clients())
+        return [self._lxc_provider]
+
+    def _resolve_lxc_provider(self, host_id: Optional[str]):
+        if self._lxc_provider is None:
+            return None
+        if getattr(self._lxc_provider, "_is_proxmox_manager", False) is True:
+            return self._lxc_provider.get_client(host_id)
+        return self._lxc_provider
+
+    async def _run_lxc_provider_cmd(self, provider, vmid: str, cmd: List[str], timeout: float = 15.0) -> Tuple[bool, str]:
+        full_cmd = ["pct", "exec", str(vmid), "--"] + list(cmd)
+        raw_local = getattr(provider, "is_local", True) if provider is not None else True
+        is_local = raw_local if isinstance(raw_local, bool) else True
+        raw_ssh = getattr(provider, "ssh_server", None) if provider is not None else None
+        ssh_server = raw_ssh if isinstance(raw_ssh, dict) else None
+        if not is_local and ssh_server:
+            ssh_runner = self._get_ssh_runner()
+            success, stdout, _ = await ssh_runner(ssh_server, full_cmd)
+            return bool(success), stdout or ""
+        try:
+            rc, stdout_b = await self._run_exec_with_timeout(full_cmd, timeout=timeout)
+            return rc == 0, stdout_b.decode('utf-8', errors='ignore')
+        except asyncio.TimeoutError:
+            logging.warning(f"LXC command timed out for VMID {vmid}")
+            return False, ""
+
+    def get_panel_by_vmid(self, vmid: int, host_id: Optional[str] = None) -> Optional[SpectrePanelInstance]:
+        """Возвращает панель, запущенную в LXC с указанным VMID (с учётом host_id при наличии)."""
+        target_str = str(vmid)
+        if host_id is not None:
+            provider = self._resolve_lxc_provider(host_id)
+            raw_local = getattr(provider, "is_local", host_id in ("", "local")) if provider else (host_id in ("", "local"))
+            canonical_is_local = raw_local if isinstance(raw_local, bool) else (host_id in ("", "local"))
+            raw_hid = getattr(provider, "host_id", host_id) if provider else host_id
+            canonical_hid = raw_hid if isinstance(raw_hid, str) else host_id
+            for p in self._panels.values():
+                if p.source_type == 'lxc' and str(p.identifier) == target_str:
+                    p_hid = p.pve_host_id
+                    if p_hid == host_id or p_hid == canonical_hid or (canonical_is_local and p_hid in (None, "local")):
+                        return p
         for p in self._panels.values():
-            if p.source_type == 'lxc' and str(p.identifier) == str(vmid):
+            if p.source_type == 'lxc' and str(p.identifier) == target_str:
                 return p
         return None
         
@@ -243,54 +344,47 @@ class SpectreClientManager:
             "/opt/Spectre-panel/config/.env"
         ]
 
-        async def discover_lxc_panel(node_name, vm):
+        lxc_providers = self._iter_lxc_providers()
+        multi_pve = len(lxc_providers) > 1
+
+        async def discover_lxc_panel(lxc_client, node_name, vm):
             vmid = vm['vmid']
+            raw_hid = getattr(lxc_client, "host_id", "local")
+            host_id = raw_hid if isinstance(raw_hid, str) and raw_hid else "local"
+            raw_local = getattr(lxc_client, "is_local", True)
+            is_local = raw_local if isinstance(raw_local, bool) else True
+            raw_label = getattr(lxc_client, "display_name", host_id)
+            host_label = raw_label if isinstance(raw_label, str) and raw_label else host_id
             try:
                 async def run_lxc_cmd(cmd: List[str]) -> Tuple[bool, str]:
-                    full_cmd = ["pct", "exec", str(vmid), "--"] + cmd
-                    proc = await asyncio.create_subprocess_exec(
-                        *full_cmd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.DEVNULL
-                    )
-                    stdout, _ = await proc.communicate()
-                    return proc.returncode == 0, stdout.decode('utf-8', errors='ignore')
+                    return await self._run_lxc_provider_cmd(lxc_client, str(vmid), cmd, timeout=15.0)
 
-                if self._lxc_provider is None:
-                    return
-                ip = self._lxc_provider.get_lxc_ip(node_name, vmid)
+                ip = await self._call_provider(lxc_client.get_lxc_ip, node_name, vmid)
                 res = await _discover_panel_config(run_lxc_cmd, candidate_paths, ip=ip)
                 if res:
                     config, path = res
                     port = config.get("PANEL_PORT")
                     token = config.get("API_TOKEN")
                     secret_path = config.get("PANEL_SECRET_PATH", "ui")
-                    
+
                     if port and token and ip:
                         url = await probe_panel_url(ip, port)
-                        # Избегаем дубликатов
-                        is_dup = False
-                        norm_url = normalize_url(url)
-                        for ep in new_panels.values():
-                            norm_ep = normalize_url(ep.url)
-                            if norm_ep and norm_url and norm_ep == norm_url:
-                                is_dup = True
-                                break
-                            if ep.url.rstrip('/').lower() == url.rstrip('/').lower():
-                                is_dup = True
-                                break
-                        if not is_dup:
-                            key = f"lxc_{vmid}"
-                            new_panels[key] = SpectrePanelInstance(
-                                name=f"LXC {vmid} ({vm.get('name') or f'LXC {vmid}'})",
-                                url=url,
-                                token=token,
-                                secret_path=secret_path,
-                                source_type="lxc",
-                                identifier=str(vmid),
-                                env_path=path
-                            )
-                            logging.info("spectre_discovery_local_panel_found", new_panels[key].name, url)
+                        base_name = vm.get('name') or f'LXC {vmid}'
+                        panel_name = f"[{host_label}] LXC {vmid} ({base_name})" if multi_pve else f"LXC {vmid} ({base_name})"
+                        panel_key = f"lxc_{vmid}" if is_local else f"pve_{host_id}_lxc_{vmid}"
+                        panel = SpectrePanelInstance(
+                            name=panel_name,
+                            url=url,
+                            token=token,
+                            secret_path=secret_path,
+                            source_type="lxc",
+                            identifier=str(vmid),
+                            env_path=path,
+                            verify_ssl=settings.spectre_verify_ssl,
+                            pve_host_id=host_id,
+                        )
+                        if self._register_unique_panel(new_panels, panel_key, panel):
+                            logging.info("spectre_discovery_local_panel_found", panel.name, url)
             except Exception as e:
                 logging.error("spectre_discovery_error_searching_in_lxc", vmid, e)
 
@@ -308,50 +402,40 @@ class SpectreClientManager:
                     port = config.get("PANEL_PORT")
                     token = config.get("API_TOKEN")
                     secret_path = config.get("PANEL_SECRET_PATH", "ui")
-                    
+
                     if port and token:
                         url = await probe_panel_url(vps_ip, port)
-                        # Избегаем дубликатов
-                        is_dup = False
-                        norm_url = normalize_url(url)
-                        for ep in new_panels.values():
-                            norm_ep = normalize_url(ep.url)
-                            if norm_ep and norm_url and norm_ep == norm_url:
-                                    is_dup = True
-                                    break
-                            if ep.url.rstrip('/').lower() == url.rstrip('/').lower():
-                                is_dup = True
-                                break
-                        if not is_dup:
-                            key = f"vps_{vps_ip}"
-                            new_panels[key] = SpectrePanelInstance(
-                                name=f"VPS {vps_ip}",
-                                url=url,
-                                token=token,
-                                secret_path=secret_path,
-                                source_type="vps",
-                                identifier=vps_ip,
-                                env_path=path
-                            )
-                            logging.info("spectre_discovery_remote_panel_found", new_panels[key].name, url)
+                        panel = SpectrePanelInstance(
+                            name=f"VPS {vps_ip}",
+                            url=url,
+                            token=token,
+                            secret_path=secret_path,
+                            source_type="vps",
+                            identifier=vps_ip,
+                            env_path=path,
+                            verify_ssl=settings.spectre_verify_ssl,
+                        )
+                        if self._register_unique_panel(new_panels, f"vps_{vps_ip}", panel):
+                            logging.info("spectre_discovery_remote_panel_found", panel.name, url)
             except Exception as e:
                 logging.error("spectre_discovery_error_searching_on_remote_vps", vps_ip, e)
 
         # Собираем все асинхронные задачи поиска
         tasks = []
 
-        # 1. Поиск на локальных LXC-контейнерах
-        if settings.proxmox_host and self._lxc_provider is not None:
-            try:
-                nodes = self._lxc_provider.get_nodes()
-                for node in nodes:
-                    node_name = node['node']
-                    vms = self._lxc_provider.get_vms(node_name)
-                    for vm in vms:
-                        if vm.get('type') == 'lxc' and vm.get('status') == 'running':
-                            tasks.append(discover_lxc_panel(node_name, vm))
-            except Exception as e:
-                logging.error("spectre_discovery_error_searching_in_proxmox", e)
+        # 1. Поиск на LXC-контейнерах всех настроенных хостов Proxmox
+        if (settings.proxmox_host or settings.get_proxmox_hosts()) and lxc_providers:
+            for lxc_client in lxc_providers:
+                try:
+                    nodes = await self._call_provider(lxc_client.get_nodes)
+                    for node in (nodes or []):
+                        node_name = node['node']
+                        vms = await self._call_provider(lxc_client.get_vms, node_name)
+                        for vm in (vms or []):
+                            if vm.get('type') == 'lxc' and vm.get('status') == 'running':
+                                tasks.append(discover_lxc_panel(lxc_client, node_name, vm))
+                except Exception as e:
+                    logging.error("spectre_discovery_error_searching_in_proxmox", e)
 
         # 2. Поиск на удаленных серверах VPS
         remote_servers = settings.get_remote_servers()
@@ -380,99 +464,79 @@ class SpectreClientManager:
                             url = await probe_panel_url(host, str(port))
                     except Exception:
                         pass
-                        
-                    # Избегаем дубликатов
-                    is_dup = False
-                    norm_url = normalize_url(url)
-                    for ep in new_panels.values():
-                        norm_ep = normalize_url(ep.url)
-                        if norm_ep and norm_url and norm_ep == norm_url:
-                            is_dup = True
-                            break
-                        if ep.url.rstrip('/').lower() == url.rstrip('/').lower():
-                            is_dup = True
-                            break
-                    if not is_dup:
-                        name = p.get("name", f"Manual Panel {idx+1}")
-                        secret_path = p.get("secret_path", "ui")
-                        key = f"manual_{idx}"
-                        new_panels[key] = SpectrePanelInstance(
-                            name=name,
-                            url=url,
-                            token=token,
-                            secret_path=secret_path,
-                            source_type="manual",
-                            identifier=str(idx)
-                        )
+
+                    name = p.get("name", f"Manual Panel {idx+1}")
+                    secret_path = p.get("secret_path", "ui")
+                    panel = SpectrePanelInstance(
+                        name=name,
+                        url=url,
+                        token=token,
+                        secret_path=secret_path,
+                        source_type="manual",
+                        identifier=str(idx),
+                        verify_ssl=settings.spectre_verify_ssl,
+                    )
+                    if self._register_unique_panel(new_panels, f"manual_{idx}", panel):
                         logging.info("spectre_discovery_manual_panel_added", name, url)
 
         async with self._lock:
+            old_panels = list(self._panels.values())
             self._panels = new_panels
+        await self._close_panel_sessions(old_panels)
         logging.info("spectre_discovery_autodiscovery_completed_found_panels", len(self._panels))
         if self._panels and self._on_panels_discovered is not None:
             try:
-                asyncio.create_task(self._on_panels_discovered())
+                spawn_background_task(self._on_panels_discovered(), name="on_panels_discovered")
             except Exception as e:
                 logging.error(f"Error triggering on_panels_discovered hook: {e}")
-        
+
     async def start_discovery_loop(self):
         """Фоновый периодический запуск поиска новых панелей раз в 5 минут."""
+        backoff = 30
         while True:
-            await asyncio.sleep(300)
             try:
+                await asyncio.sleep(300)
                 await self.discover_panels()
+                backoff = 30
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logging.error("spectre_discovery_error_in_autodiscovery_loop", e)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 300)
 
     # --- Высокоуровневые API для взаимодействия с панелями ---
 
     async def _read_log_lines(self, panel: SpectrePanelInstance, log_path: str) -> List[str]:
         lines = []
         if panel.source_type == 'lxc':
+            provider = self._resolve_lxc_provider(panel.pve_host_id)
             try:
-                cmd = ["pct", "exec", str(panel.identifier), "--", "tail", "-n", "5000", log_path]
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL
-                )
-                stdout, _ = await proc.communicate()
-                if proc.returncode == 0:
-                    lines = stdout.decode('utf-8', errors='ignore').splitlines()
+                ok, stdout = await self._run_lxc_provider_cmd(provider, str(panel.identifier), ["tail", "-n", "5000", log_path], timeout=15.0)
+                if ok and stdout:
+                    lines = stdout.splitlines()
             except Exception as e:
-                logging.error(f"Failed to read local LXC log {log_path} for {panel.name}: {e}")
-                
-            # Fallback 1: Docker exec inside spectre-panel container on LXC
+                logging.error(f"Failed to read LXC log {log_path} for {panel.name}: {e}")
+
+            # Docker exec inside spectre-panel container on LXC
             if not lines:
                 try:
-                    cmd = ["pct", "exec", str(panel.identifier), "--", "docker", "exec", "spectre-panel", "tail", "-n", "5000", log_path]
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.DEVNULL
-                    )
-                    stdout, _ = await proc.communicate()
-                    if proc.returncode == 0 and stdout:
-                        lines = stdout.decode('utf-8', errors='ignore').splitlines()
+                    ok, stdout = await self._run_lxc_provider_cmd(provider, str(panel.identifier), ["docker", "exec", "spectre-panel", "tail", "-n", "5000", log_path], timeout=15.0)
+                    if ok and stdout:
+                        lines = stdout.splitlines()
                 except Exception as e:
-                    logging.debug(f"Docker exec fallback failed for LXC {panel.name}: {e}")
+                    logging.debug(f"Docker exec failed for LXC {panel.name}: {e}")
 
-            # Fallback 2: journalctl for systemd services
+            # journalctl for systemd services
             if not lines:
                 service_unit = "xray" if "xray" in log_path.lower() else ("hysteria" if "hysteria" in log_path.lower() else "sing-box" if "sing" in log_path.lower() else None)
                 if service_unit:
                     try:
-                        cmd = ["pct", "exec", str(panel.identifier), "--", "journalctl", "-u", service_unit, "-n", "5000", "--no-pager"]
-                        proc = await asyncio.create_subprocess_exec(
-                            *cmd,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.DEVNULL
-                        )
-                        stdout, _ = await proc.communicate()
-                        if proc.returncode == 0:
-                            lines = stdout.decode('utf-8', errors='ignore').splitlines()
+                        ok, stdout = await self._run_lxc_provider_cmd(provider, str(panel.identifier), ["journalctl", "-u", service_unit, "-n", "5000", "--no-pager"], timeout=15.0)
+                        if ok and stdout:
+                            lines = stdout.splitlines()
                     except Exception as e:
-                        logging.debug(f"Journalctl fallback failed for LXC {panel.name} ({service_unit}): {e}")
+                        logging.debug(f"Journalctl failed for LXC {panel.name} ({service_unit}): {e}")
 
         elif panel.source_type == 'vps':
             server = settings.find_remote_server(panel.identifier)
@@ -500,7 +564,7 @@ class SpectreClientManager:
         # 0. Сначала опрашиваем сам быстрый API панели
         try:
             success, res_api = await panel.request("GET", "/api/security/client-by-connection", params={"client_ip": client_ip or "", "dst_ip": dst_ip or "", "port": port})
-            if success and res_api.get("success") and res_api.get("email"):
+            if success and isinstance(res_api, dict) and res_api.get("success") and res_api.get("email"):
                 email = res_api.get("email")
                 source = res_api.get("source", "proxy")
                 real_client_ip = res_api.get("client_ip", client_ip)
@@ -546,18 +610,18 @@ class SpectreClientManager:
         if panel.source_type == 'lxc':
             try:
                 cmd = ["pct", "exec", str(panel.identifier), "--", "curl", "-s", "--max-time", "1", "http://127.0.0.1:9090/connections"]
-                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-                stdout, _ = await proc.communicate()
-                if proc.returncode == 0 and stdout:
+                rc, stdout = await self._run_exec_with_timeout(cmd, timeout=5.0)
+                if rc == 0 and stdout:
                     clash_data = json.loads(stdout.decode('utf-8', errors='ignore'))
-                    for conn in clash_data.get("connections", []):
-                        meta = conn.get("metadata", {})
-                        c_dst = meta.get("destinationIP") or meta.get("host")
-                        c_dpt = meta.get("destinationPort")
-                        if (not dst_ip or c_dst == dst_ip) and str(c_dpt) == str(port):
-                            user = meta.get("inboundUser") or meta.get("user") or conn.get("user")
-                            if user:
-                                return user, "singbox", meta.get("sourceIP", client_ip), meta.get("inboundTag", "sing-box")
+                    if isinstance(clash_data, dict):
+                        for conn in clash_data.get("connections", []):
+                            meta = conn.get("metadata", {}) if isinstance(conn, dict) else {}
+                            c_dst = meta.get("destinationIP") or meta.get("host")
+                            c_dpt = meta.get("destinationPort")
+                            if (not dst_ip or c_dst == dst_ip) and str(c_dpt) == str(port):
+                                user = meta.get("inboundUser") or meta.get("user") or conn.get("user")
+                                if user:
+                                    return user, "singbox", meta.get("sourceIP", client_ip), meta.get("inboundTag", "sing-box")
             except Exception as e:
                 logging.debug(f"Clash API query error for LXC {panel.name}: {e}")
                 
@@ -571,7 +635,12 @@ class SpectreClientManager:
         """
         panel = None
         if source_type == 'lxc':
-            panel = self.get_panel_by_vmid(int(source_id))
+            src_str = str(source_id)
+            if ":" in src_str:
+                hid, vid_str = src_str.rsplit(":", 1)
+                panel = self.get_panel_by_vmid(int(vid_str), host_id=hid)
+            else:
+                panel = self.get_panel_by_vmid(int(src_str))
         elif source_type == 'vps':
             panel = self.get_panel_by_vps_ip(source_id)
             
@@ -597,29 +666,31 @@ class SpectreClientManager:
         return None
 
 
+    async def _broadcast_client_toggle(self, endpoint: str, email: str) -> List[Tuple[str, bool, str]]:
+        """Executes a client enable/disable request across all discovered panels."""
+        results = []
+        conn_err = get_spectre_text("mgr_connection_error")
+        for p in self._panels.values():
+            success, res = await p.request("POST", endpoint, data={"email": email})
+            is_dict = isinstance(res, dict)
+            msg = res.get("msg", "OK" if success else conn_err) if is_dict else str(res or conn_err)
+            ok = bool(success and is_dict and res.get("success", False))
+            results.append((p.name, ok, msg))
+        return results
+
     async def disable_client_everywhere(self, email: str) -> List[Tuple[str, bool, str]]:
         """
         Блокирует клиента и сбрасывает сессии на ВСЕХ обнаруженных панелях.
         Возвращает список результатов: (имя_панели, успешно_ли, сообщение)
         """
-        results = []
-        for p in self._panels.values():
-            success, res = await p.request("POST", "/api/security/disable-client", data={"email": email})
-            msg = res.get("msg", "OK" if success else "Ошибка соединения")
-            results.append((p.name, success and res.get("success", False), msg))
-        return results
+        return await self._broadcast_client_toggle("/api/security/disable-client", email)
 
     async def enable_client_everywhere(self, email: str) -> List[Tuple[str, bool, str]]:
         """
         Разблокирует клиента на ВСЕХ обнаруженных панелях.
         Возвращает список результатов: (имя_панели, успешно_ли, сообщение)
         """
-        results = []
-        for p in self._panels.values():
-            success, res = await p.request("POST", "/api/security/enable-client", data={"email": email})
-            msg = res.get("msg", "OK" if success else "Ошибка соединения")
-            results.append((p.name, success and res.get("success", False), msg))
-        return results
+        return await self._broadcast_client_toggle("/api/security/enable-client", email)
 
     async def search_client_all(self, key: str) -> List[dict]:
         """
@@ -628,8 +699,10 @@ class SpectreClientManager:
         results = []
         for p in self._panels.values():
             success, res = await p.request("GET", "/api/security/search-client", params={"key": key})
-            if success and res.get("success"):
-                for item in res.get("clients", []):
+            if success and isinstance(res, dict) and res.get("success"):
+                for item in res.get("clients", []) or []:
+                    if not isinstance(item, dict):
+                        continue
                     item["panel_name"] = p.name
                     item["panel_url"] = p.url
                     item["panel_secret"] = p.secret_path
@@ -651,10 +724,10 @@ class SpectreClientManager:
                     "tunnel_email": tunnel_email,
                     "details": details
                 })
-                if success and res.get("reported"):
+                if success and isinstance(res, dict) and res.get("reported"):
                     logging.info("spectre_panel_forwarded_investigation_report_to_master", p.name)
                     return True
-                elif success and not res.get("reported"):
+                elif success and isinstance(res, dict) and not res.get("reported"):
                     logging.debug("spectre_panel_is_not_a_slave_skipping", p.name)
             except Exception as e:
                 logging.error("spectre_error_sending_report_via", p.name, e)
@@ -680,21 +753,19 @@ class SpectreClientManager:
             
             if success:
                 success_count += 1
-                if action == "ban":
-                    status_text = "🟢 <b>Заблокирован</b>"
-                elif action == "unban":
-                    status_text = "🟢 <b>Разблокирован</b>"
-                else:
-                    status_text = "🟢 <b>Успешно</b>"
-                formatted_details.append(f"  • <b>{panel_name}</b>: {status_text} <i>({msg})</i>")
+                formatted_details.append(
+                    get_spectre_action_result_line(panel_name, "success", action=action, msg=msg)
+                )
             elif is_not_found:
                 not_found_count += 1
-                status_text = "⚪ <b>Не требуется</b>"
-                formatted_details.append(f"  • <b>{panel_name}</b>: {status_text} <i>(Клиент отсутствует)</i>")
+                formatted_details.append(
+                    get_spectre_action_result_line(panel_name, "missing", action=action, msg=msg)
+                )
             else:
                 failure_count += 1
-                status_text = "🔴 <b>Ошибка</b>"
-                formatted_details.append(f"  • <b>{panel_name}</b>: {status_text} <i>({msg})</i>")
+                formatted_details.append(
+                    get_spectre_action_result_line(panel_name, "error", action=action, msg=msg)
+                )
                 
         # Общий успех: хотя бы один реальный успех и отсутствие реальных ошибок
         overall_success = (success_count > 0) and (failure_count == 0)
@@ -704,6 +775,52 @@ class SpectreClientManager:
             overall_success = False
             
         return overall_success, formatted_details
+
+    async def reset_panel_admin_password(
+        self,
+        panel: SpectrePanelInstance,
+        username: str,
+        timeout: float = 20.0,
+    ) -> Tuple[str, Optional[str], str]:
+        """
+        Сбрасывает пароль администратора панели Spectre через LXC или SSH VPS.
+        Возвращает кортеж `(status, new_password, error_msg)`, где `status` ∈
+        `{'ok', 'unsupported', 'not_found', 'error'}`.
+        """
+        if panel.source_type not in ("lxc", "vps"):
+            return "unsupported", None, ""
+
+        import secrets
+        import string
+
+        alphabet = string.ascii_letters + string.digits + "!@#$%&*+?="
+        new_pwd = "".join(secrets.choice(alphabet) for _ in range(16))
+
+        u_json = json.dumps(username)
+        p_json = json.dumps(new_pwd)
+        py_cmd = (
+            "from backend.database.crud.auth import update_admin_password; "
+            f"import sys; sys.exit(0 if update_admin_password({u_json}, {p_json}) else 1)"
+        )
+        docker_cmd = ["docker", "exec", "spectre-panel", "python", "-c", py_cmd]
+
+        if panel.source_type == "lxc":
+            provider = self._resolve_lxc_provider(panel.pve_host_id)
+            ok, out = await self._run_lxc_provider_cmd(
+                provider, str(panel.identifier), docker_cmd, timeout=timeout
+            )
+            if ok:
+                return "ok", new_pwd, ""
+            return "error", None, out or "LXC command failed"
+
+        server_cfg = settings.find_remote_server(panel.identifier)
+        if not server_cfg:
+            return "not_found", None, ""
+        ssh_runner = self._get_ssh_runner()
+        ssh_ok, _stdout, stderr = await ssh_runner(server_cfg, docker_cmd)
+        if ssh_ok:
+            return "ok", new_pwd, ""
+        return "error", None, (stderr or "").strip() or "SSH execution failed"
 
 
 spectre_manager = SpectreClientManager()

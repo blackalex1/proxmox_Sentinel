@@ -40,38 +40,98 @@ translations = {'ansible': {'missing_dir': '🛠 <b>Управление Ansible
              'reboot_success': '✅ Хосты <b>{host_name}</b> успешно отправлены в перезагрузку!',
              'reboot_failed': '❌ Ошибка перезагрузки хостов <b>{host_name}</b>:\n<pre><code>{error_msg}</code></pre>',
              'target_all_hosts': 'на <b>всех хостах</b>',
-             'target_host': 'на хосте: <b>{host}</b>'},
- 'nodes': {'vps_offline_alert': '# ⚠️ VPS Offline\n'
-                                '---\n'
+             'target_host': 'на хосте: <b>{host}</b>',
+             'btn_setup_env': '🔑 Настроить окружение',
+             'btn_refresh_list': '🔄 Обновить список',
+             'btn_back_to_menu': '🔙 В главное меню',
+             'btn_setup_host': '🖥 Настроить на самом Хосте Proxmox',
+             'btn_setup_lxc': '📦 Настроить во всех активных LXC',
+             'btn_setup_vps': '🌐 Настроить на всех удаленных VPS',
+             'btn_back': '🔙 Назад',
+             'btn_run_selected': '▶️ Запустить на выбранных ({count})',
+             'btn_run_all': '🌍 Запустить везде (All)',
+             'btn_cancel': '🔙 Отмена',
+             'btn_reboot_host': '{emoji} 🔄 Перезагрузить {host}',
+             'btn_reboot_selected': '▶️ Перезагрузить выбранные ({count})',
+             'playbook_not_found': 'Файл плейбука не найден!',
+             'no_hosts_selected': 'Ни один хост не выбран!',
+             'no_reboot_hosts_selected': 'Ни один хост для перезагрузки не выбран!',
+             'checking_hosts_status': 'Проверяю статус хостов...',
+             'setup_hosts_multi_header': '<b>Хосты Proxmox VE:</b>\n',
+             'setup_hosts_single_header': '<b>Хост Proxmox VE:</b>\n',
+             'setup_lxc_header': '<b>Контейнеры LXC:</b>\n',
+             'setup_lxc_empty': '<b>Контейнеры LXC:</b>\n<i>Нет активных контейнеров</i>\n\n',
+             'setup_vps_header': '<b>Удаленные VPS серверы:</b>\n',
+             'setup_vps_empty': '<b>Удаленные VPS серверы:</b>\n<i>Нет настроенных VPS серверов</i>\n\n',
+             'exec_invalid_param': '❌ <b>Недопустимый параметр запуска Ansible:</b> <code>{err}</code>',
+             'exec_invalid_host': '❌ <b>Недопустимое имя хоста:</b> <code>{err}</code>',
+             'exec_starting_toast': 'Запускаю...',
+             'exec_status_success': '✅ Успешно',
+             'exec_status_failed': '❌ Ошибка (Код: {code})',
+             'exec_full_log_caption': '📝 Полный лог <b>{filename}</b> {target_text}.\nСтатус: {status}',
+             'exec_report_text': '📝 Отчет по <b>{filename}</b> {target_text}\nСтатус: {status}\n'
+                                 '<pre><code class=\'language-bash\'>{log}</code></pre>',
+             'exec_reboot_required': '\n\n⚠️ <b>Требуется перезагрузка для:</b>\n{hosts}',
+             'exec_system_error': '❌ Системная ошибка при инициализации Ansible:\n'
+                                  'Убедитесь, что \'ansible-playbook\' установлен.\n'
+                                  '<code>{err}</code>',
+             'col_server': 'Сервер',
+             'col_status': 'Статус',
+             'col_action': 'Действие',
+             'reboot_status_critical_pve': '🔴 Крит. нода (PVE)',
+             'reboot_status_pending': '⚠️ Нужен ребут',
+             'reboot_status_rebooting': '⏳ Ребут',
+             'reboot_status_done': '✅ В ребуте',
+             'reboot_status_failed': '❌ Ошибка',
+             'btn_table_reboot': 'Перезагрузить',
+             'btn_table_reboot_critical': 'Ребут (опасно)',
+             'btn_table_rebooting': 'Перезагружается...',
+             'btn_table_rebooted': 'Отправлен',
+             'btn_table_retry': 'Повторить',
+             'btn_reboot_safe_all': 'Ребут безопасных ({count})',
+             'btn_reboot_all': 'Перезагрузить ВСЕ ({count})',
+             'btn_all_rebooted': 'Все перезагружены',
+             'btn_reboot_host_critical': '{emoji} ⚠️ {host} (Крит. нода PVE)',
+             'btn_select_safe': 'Безопасные ({count})',
+             'btn_select_all': 'Выбрать все ({count})',
+             'btn_clear_selection': 'Снять выбор',
+             'critical_node_warning_prefix': '🔴 Критическая нода ({hosts}): ',
+             'critical_node_warning_body': 'перезагрузка гипервизора Proxmox временно остановит все запущенные LXC/VM и сам бот.',
+             'details_log_summary': '📋 Лог выполнения плейбука (развернуть)',
+             'doc_log_caption': '📄 Полный лог {filename} ({size} симв.)',
+             'rich_report_heading': '📝 Отчет по {filename}',
+             'rich_report_target_line': 'Цель: {target_text} · Статус: {status}',
+             'toast_rebooting_host': '⏳ Перезагружаю {host}...',
+             'toast_rebooting_critical': '⚠️ Перезагружаю критическую ноду {host}...',
+             'toast_rebooting_safe': '⏳ Перезагружаю безопасные хосты ({count})...',
+             'toast_rebooting_all': '⚠️ Перезагружаю ВСЕ хосты ({count})...',
+             'toast_already_rebooted': 'Хост {host} уже перезагружается или перезагружен',
+             'toast_reboot_session_expired': 'Список устарел — перезапустите плейбук для обновления.',
+             'toast_no_safe_hosts': 'Нет доступных некритических хостов',
+             'toast_no_pending_hosts': 'Все хосты уже перезагружены'},
+ 'nodes': {'vps_offline_alert': '# ⚠️ [Remote Monitor] Удаленный VPS-сервер отключен!\n'
                                 '\n'
-                                '### ⚠️ [Remote Monitor] Удаленный VPS-сервер отключен!\n'
+                                '<blockquote>SSH-порт сервера перестал отвечать при плановом опросе.</blockquote>\n'
                                 '\n'
                                 '| Параметр | Значение |\n'
                                 '| :--- | :--- |\n'
                                 '| **🌐 IP-адрес** | `{ip}` |\n'
                                 '| **🔌 Статус** | 🔴 Недоступен (SSH порт закрыт) |\n',
-           'vps_online_alert': '# ✅ VPS Online\n'
-                               '---\n'
-                               '\n'
-                               '### ✅ [Remote Monitor] Связь с VPS восстановлена!\n'
+           'vps_online_alert': '# ✅ [Remote Monitor] Связь с VPS восстановлена!\n'
                                '\n'
                                '| Параметр | Значение |\n'
                                '| :--- | :--- |\n'
                                '| **🌐 IP-адрес** | `{ip}` |\n'
                                '| **🔌 Статус** | 🟢 Доступен (Связь восстановлена) |\n',
-           'node_offline_alert': '# ⚠️ Node Offline\n'
-                                 '---\n'
+           'node_offline_alert': '# ⚠️ [Cluster Monitor] Сервер недоступен!\n'
                                  '\n'
-                                 '### ⚠️ [Cluster Monitor] Сервер недоступен!\n'
+                                 '<blockquote>Узел кластера Proxmox перешёл в статус offline.</blockquote>\n'
                                  '\n'
                                  '| Параметр | Значение |\n'
                                  '| :--- | :--- |\n'
                                  '| **🖥 Сервер** | **{node_name}** |\n'
                                  '| **🔌 Статус** | 🔴 {status} |\n',
-           'node_online_alert': '# ✅ Node Online\n'
-                                '---\n'
-                                '\n'
-                                '### ✅ [Cluster Monitor] Сервер снова в сети!\n'
+           'node_online_alert': '# ✅ [Cluster Monitor] Сервер снова в сети!\n'
                                 '\n'
                                 '| Параметр | Значение |\n'
                                 '| :--- | :--- |\n'
@@ -118,11 +178,10 @@ translations = {'ansible': {'missing_dir': '🛠 <b>Управление Ansible
              'back_to_vm_btn': '🔙 Назад к ВМ',
              'refresh_traffic_btn': '🔄 Обновить активность',
              'back_to_panel_btn': '🔙 Назад к панели',
-             'confirm_host_reboot_title': '⚠️ <b>ВНИМАНИЕ! Перезагрузка хоста {node_name}</b>\n'
+             'confirm_host_reboot_title': '<b>⚠️ ВНИМАНИЕ! Перезагрузка хоста {node_name}</b>\n'
                                           '\n'
-                                          'Вы действительно хотите перезагрузить гипервизор <b>{node_name}</b>?\n'
-                                          '<i>Это приведет к остановке всех запущенных на нем виртуальных машин и '
-                                          'контейнеров!</i>',
+                                          '<blockquote>Вы действительно хотите перезагрузить гипервизор <b>{node_name}</b>?\n'
+                                          'Это приведёт к остановке всех запущенных на нём виртуальных машин и контейнеров!</blockquote>',
              'confirm_host_reboot_yes': '⚠️ Да, перезагрузить хост!',
              'confirm_host_reboot_cancel': '❌ Отмена',
              'host_reboot_initiated': '⏳ Запрос на перезагрузку хоста {node_name} отправлен!',
@@ -172,37 +231,37 @@ translations = {'ansible': {'missing_dir': '🛠 <b>Управление Ansible
              'traffic_truncated': '\n\n<i>... [Часть активности обрезана из-за лимитов Telegram] ...</i>',
              'traffic_actual': 'Активность актуальна',
              'traffic_error': 'Ошибка получения сетевой активности: {err_msg}'},
- 'resources': {'vps_cpu_alert': '# ⚠️ CPU High Load\n'
-                                '---\n'
+ 'resources': {'vps_cpu_alert': '# ⚠️ [VPS Monitor] Высокая нагрузка CPU (>5 мин)!\n'
                                 '\n'
-                                '### ⚠️ [VPS Monitor] Высокая нагрузка CPU (более 5 минут)!\n'
-                                '\n'
-                                '| Параметр | Значение |\n'
-                                '| :--- | :--- |\n'
-                                '| **🌐 VPS IP** | `{ip}` |\n'
-                                '| **🔴 CPU load** | **{cpu:.1f}%** (Порог: {threshold}%) |\n',
-               'vps_ram_alert': '# ⚠️ RAM High Usage\n'
-                                '---\n'
-                                '\n'
-                                '### ⚠️ [VPS Monitor] Высокое потребление RAM (более 5 минут)!\n'
+                                '<blockquote>Нагрузка процессора превышает порог {threshold}%. Проверьте активные процессы.</blockquote>\n'
                                 '\n'
                                 '| Параметр | Значение |\n'
                                 '| :--- | :--- |\n'
                                 '| **🌐 VPS IP** | `{ip}` |\n'
-                                '| **🔴 ОЗУ load** | **{ram_pct:.1f}%** (Порог: {threshold}%) |\n',
-               'vps_disk_alert': '# ⚠️ Disk Full Alert\n'
-                                 '---\n'
+                                '| **🔴 CPU load** | **{cpu:.1f}%** (Порог: {threshold}%) |\n'
+                                '\n'
+                                '*Sentinel Resource Monitor*',
+               'vps_ram_alert': '# ⚠️ [VPS Monitor] Высокое потребление RAM (>5 мин)!\n'
+                                '\n'
+                                '<blockquote>Использование памяти превышает порог {threshold}%.</blockquote>\n'
+                                '\n'
+                                '| Параметр | Значение |\n'
+                                '| :--- | :--- |\n'
+                                '| **🌐 VPS IP** | `{ip}` |\n'
+                                '| **🔴 ОЗУ load** | **{ram_pct:.1f}%** (Порог: {threshold}%) |\n'
+                                '\n'
+                                '*Sentinel Resource Monitor*',
+               'vps_disk_alert': '# ⚠️ [VPS Monitor] Переполнение Диска VPS!\n'
                                  '\n'
-                                 '### ⚠️ [VPS Monitor] Переполнение Диска VPS!\n'
+                                 '<blockquote>Свободное место на корневом разделе ниже порога. Очистите логи/кэш.</blockquote>\n'
                                  '\n'
                                  '| Параметр | Значение |\n'
                                  '| :--- | :--- |\n'
                                  '| **🌐 VPS IP** | `{ip}` |\n'
-                                 '| **🔴 Диск usage** | **{disk_pct:.1f}%** (Порог: {threshold}%) |\n',
-               'lxc_state_alert': '# {emoji} VM Status Alert\n'
-                                  '---\n'
-                                  '\n'
-                                  '### {emoji} Изменение статуса LXC контейнера!\n'
+                                 '| **🔴 Диск usage** | **{disk_pct:.1f}%** (Порог: {threshold}%) |\n'
+                                 '\n'
+                                 '*Sentinel Resource Monitor*',
+               'lxc_state_alert': '# {emoji} Изменение статуса LXC {vmid} ({name})\n'
                                   '\n'
                                   '| Параметр | Значение |\n'
                                   '| :--- | :--- |\n'
@@ -210,32 +269,40 @@ translations = {'ansible': {'missing_dir': '🛠 <b>Управление Ansible
                                   '| **🏷 Имя** | `{name}` |\n'
                                   '| **⚡️ Сервер** | `{node_name}` |\n'
                                   '| **ℹ️ Статус** | **{status_text}** |\n',
-               'lxc_cpu_alert': '# ⚠️ CPU Load Alert\n'
-                                '---\n'
+               'lxc_cpu_alert': '# ⚠️ [LXC Monitor] Высокая нагрузка CPU (>5 мин)!\n'
                                 '\n'
-                                '### ⚠️ [LXC Monitor] Высокая нагрузка CPU (более 5 минут)!\n'
+                                '<blockquote>Нагрузка CPU в контейнере превышает порог {threshold}%.</blockquote>\n'
                                 '\n'
                                 '| Параметр | Значение |\n'
                                 '| :--- | :--- |\n'
                                 '| **📦 LXC Container** | {vmid} (`{name}`) |\n'
-                                '| **🔴 CPU load** | **{cpu:.1f}%** (Порог: {threshold}%) |\n',
-               'lxc_ram_alert': '# ⚠️ RAM Load Alert\n'
-                                '---\n'
+                                '| **🔴 CPU load** | **{cpu:.1f}%** (Порог: {threshold}%) |\n'
                                 '\n'
-                                '### ⚠️ [LXC Monitor] Высокое потребление RAM (более 5 минут)!\n'
+                                '*Sentinel Resource Monitor*',
+               'lxc_ram_alert': '# ⚠️ [LXC Monitor] Высокое потребление RAM (>5 мин)!\n'
+                                '\n'
+                                '<blockquote>Потребление памяти в контейнере превышает порог {threshold}%.</blockquote>\n'
                                 '\n'
                                 '| Параметр | Значение |\n'
                                 '| :--- | :--- |\n'
                                 '| **📦 LXC Container** | {vmid} (`{name}`) |\n'
                                 '| **🔴 ОЗУ usage** | **{mem_pct:.1f}%** ({mem:.1f} / {maxmem:.1f} GB) (Порог: '
-                                '{threshold}%) |\n',
-               'lxc_disk_alert': '# ⚠️ Disk Full Alert\n'
-                                 '---\n'
+                                '{threshold}%) |\n'
+                                '\n'
+                                '*Sentinel Resource Monitor*',
+               'lxc_disk_alert': '# ⚠️ [LXC Monitor] Переполнение Диска LXC!\n'
                                  '\n'
-                                 '### ⚠️ [LXC Monitor] Переполнение Диска LXC!\n'
+                                 '<blockquote>Диск контейнера заполнен выше порога {threshold}%.</blockquote>\n'
                                  '\n'
                                  '| Параметр | Значение |\n'
                                  '| :--- | :--- |\n'
                                  '| **📦 LXC Container** | {vmid} (`{name}`) |\n'
                                  '| **🔴 Диск usage** | **{disk_pct:.1f}%** ({disk:.1f} / {maxdisk:.1f} GB) (Порог: '
-                                 '{threshold}%) |\n'}}
+                                 '{threshold}%) |\n'
+                                 '\n'
+                                 '*Sentinel Resource Monitor*',
+               'lxc_status_running': 'ЗАПУЩЕН',
+               'lxc_status_stopped': 'ОСТАНОВЛЕН',
+               'host_display_prefix': 'Хост {name}',
+               'btn_open_proxmox': '🖥️ Открыть Proxmox VE',
+               'btn_open_status': '📊 Статус систем'}}

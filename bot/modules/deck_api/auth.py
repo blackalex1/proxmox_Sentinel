@@ -67,18 +67,16 @@ rate_limiter = SlidingWindowRateLimiter(
 
 
 def extract_token_from_request(request: web.Request) -> str:
-    """Извлекает токен из заголовка Authorization: Bearer или query-параметра ?token="""
+    """Извлекает токен из заголовка Authorization: Bearer или Sec-WebSocket-Protocol."""
     auth_header = request.headers.get("Authorization", "").strip()
     if auth_header.startswith("Bearer "):
         return auth_header[7:].strip()
-    # Альтернатива для WebSocket-рукопожатий некоторых мобильных клиентов
-    token_param = request.query.get("token", "").strip()
-    if token_param:
-        return token_param
-    # Также проверяем Sec-WebSocket-Protocol
+    # Используем Sec-WebSocket-Protocol (никогда не передаем секрет в URL query string)
     ws_protocol = request.headers.get("Sec-WebSocket-Protocol", "").strip()
-    if ws_protocol.startswith("token."):
-        return ws_protocol.split("token.", 1)[1].strip()
+    for proto in ws_protocol.split(","):
+        proto = proto.strip()
+        if proto.startswith("token."):
+            return proto.split("token.", 1)[1].strip()
     return ""
 
 

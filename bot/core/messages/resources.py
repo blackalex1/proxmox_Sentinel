@@ -4,6 +4,11 @@
 from core.config import settings
 from core.messages.i18n import _
 
+def get_resource_text(key: str, **kwargs) -> str:
+    """Возвращает локализованный текст из namespace `resources`."""
+    return _("resources", key, **kwargs)
+
+
 def get_vps_cpu_alert(ip, cpu):
     return _(
         "resources", "vps_cpu_alert",

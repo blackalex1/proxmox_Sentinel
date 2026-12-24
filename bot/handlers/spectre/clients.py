@@ -1,14 +1,21 @@
 import logging
 import datetime
 import html
-from contextlib import suppress
 from aiogram import Router, types, F
 from aiogram.filters.command import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BufferedInputFile, InputMediaPhoto
-from aiogram.exceptions import TelegramBadRequest, TelegramAPIError
+from aiogram.types import InlineKeyboardMarkup, CallbackQuery, BufferedInputFile, InputMediaPhoto
 
+from core.rich import build_inline_button
+from core.sender import safe_callback_answer, safe_edit_text
 from core.spectre_client import spectre_manager
-from core.messages.i18n import _
+from core.messages.spectre import (
+    get_spectre_all_locale_values,
+    get_spectre_allow_ip_result,
+    get_spectre_ip_approved_message,
+    get_spectre_ip_blocked_message,
+    get_spectre_my_client_card,
+    get_spectre_text,
+)
 
 
 router = Router(name="spectre_clients_router")
@@ -38,67 +45,30 @@ async def cmd_my_spectre(message: types.Message):
     args = message.text.split(maxsplit=1)
     if len(args) < 2:
         await message.reply(
-            _("spectre", "my_subscription_title"),
+            get_spectre_text("my_subscription_title"),
             parse_mode="HTML"
         )
         return
         
     search_key = args[1].strip()
-    status_msg = await message.reply(_("spectre", "lookup_in_progress"))
+    status_msg = await message.reply(get_spectre_text("lookup_in_progress"))
     
     try:
         found_clients = await spectre_manager.search_client_all(search_key)
         
         if not found_clients:
-            await status_msg.edit_text(_("spectre", "client_not_found_everywhere"))
+            await safe_edit_text(status_msg, get_spectre_text("client_not_found_everywhere"), parse_mode=None)
             return
             
         await status_msg.delete()
         
         for item in found_clients:
-            ib = item["inbound"]
             c = item["client"]
             links = item["links"]
-            panel_name = item["panel_name"]
-            
-            up_gb = c["up"] / (1024**3)
-            down_gb = c["down"] / (1024**3)
-            total_gb = c["total"] / (1024**3) if c["total"] > 0 else _("spectre", "no_traffic_limit")
-            total_gb_str = _("spectre", "limit_gb", limit=total_gb) if isinstance(total_gb, float) else total_gb
-            
-            if c["enable"] == 1:
-                status_str = _("spectre", "status_active")
-            else:
-                reason = c.get('block_reason') or _("spectre", "reason_limit_exceeded")
-                status_str = _("spectre", "status_blocked_with_reason", reason=reason)
-                
-            exp_str = _("spectre", "expires_never")
-            if c["expiry_time"] > 0:
-                dt = datetime.datetime.fromtimestamp(c["expiry_time"] / 1000)
-                exp_str = dt.strftime("%Y-%m-%d %H:%M:%S")
-                
-            msg = _(
-                "spectre",
-                "client_card_sub_title",
-                email=html.escape(c['email']),
-                panel_name=panel_name,
-                remark=ib['remark'],
-                port=ib['port'],
-                protocol=ib['protocol'].upper(),
-                download_gb=down_gb,
-                upload_gb=up_gb,
-                total_gb_str=total_gb_str,
-                expiry_str=exp_str,
-                status_str=status_str
-            )
-            
-            for link in links:
-                msg += f"<code>{html.escape(link)}</code>\n\n"
-                
-            msg += _("spectre", "copy_link_hint")
+            msg = get_spectre_my_client_card(item)
             
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=_("spectre", "btn_conn_history_and_ip"), callback_data=f"vpn_hist:{c['email']}:0")]
+                [build_inline_button(get_spectre_text("btn_conn_history_and_ip"), callback_data=f"vpn_hist:{c['email']}:0", emoji_key="chart", style="primary")]
             ])
             await message.answer(msg, parse_mode="HTML", reply_markup=kb)
             
@@ -109,7 +79,7 @@ async def cmd_my_spectre(message: types.Message):
                     qr_bytes = generate_qr_code_png(link)
                     photo_file = BufferedInputFile(qr_bytes, filename=f"qr_{idx}.png")
                     proto_name = link.split("://")[0].upper() if "://" in link else "VPN"
-                    caption = _("spectre", "qr_code_caption", protocol=proto_name, index=idx+1)
+                    caption = get_spectre_text("qr_code_caption", protocol=proto_name, index=idx+1)
                     media_group.append(InputMediaPhoto(media=photo_file, caption=caption))
                 except Exception as qr_err:
                     logging.error(f"Error generating QR code in Sentinel bot: {qr_err}")
@@ -122,27 +92,25 @@ async def cmd_my_spectre(message: types.Message):
             
     except Exception as e:
         logging.error(f"Error executing search all in bot: {e}")
-        await status_msg.edit_text(_("spectre", "lookup_error", error=e))
+        await safe_edit_text(status_msg, get_spectre_text("lookup_error", error=e), parse_mode=None)
 
 @router.callback_query(F.data.startswith("unban_tunnel:"))
 async def cb_unban_tunnel(callback: CallbackQuery):
-    with suppress(TelegramBadRequest, TelegramAPIError):
-        await callback.answer()
+    await safe_callback_answer(callback)
         
     tunnel_email = callback.data.split(":", 1)[1]
     
     original_text = callback.message.html_text if callback.message else ""
     # Удаляем часть с кнопкой ручной разблокировки
-    hint_text = _("spectre", "unbanning_tunnel_hint")
-    if hint_text in original_text:
-        original_text = original_text.split(hint_text)[0].strip()
-    elif "👇 Вы можете разблокировать туннель вручную в один клик:" in original_text:
-        original_text = original_text.split("👇 Вы можете разблокировать туннель вручную в один клик:")[0].strip()
+    for hint_text in get_spectre_all_locale_values("unbanning_tunnel_hint"):
+        if hint_text in original_text:
+            original_text = original_text.split(hint_text)[0].strip()
+            break
         
     try:
-        await callback.message.edit_text(
-            f"{original_text}\n\n" + _("spectre", "unbanning_tunnel_progress"),
-            parse_mode="HTML"
+        await safe_edit_text(
+            callback.message,
+            f"{original_text}\n\n" + get_spectre_text("unbanning_tunnel_progress"),
         )
     except Exception as e:
         logging.debug(f"Failed to edit unban progress message: {e}")
@@ -155,94 +123,70 @@ async def cb_unban_tunnel(callback: CallbackQuery):
         
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
         if all_success:
-            await callback.message.edit_text(
-                _("spectre", "manual_unban_success_details", original_text=original_text, details=unblock_details_str, timestamp=timestamp),
-                parse_mode="HTML"
+            await safe_edit_text(
+                callback.message,
+                get_spectre_text("manual_unban_success_details", original_text=original_text, details=unblock_details_str, timestamp=timestamp),
             )
         else:
-            await callback.message.edit_text(
-                _("spectre", "manual_unban_failed_details", original_text=original_text, details=unblock_details_str, timestamp=timestamp),
-                parse_mode="HTML",
-                reply_markup=callback.message.reply_markup
+            await safe_edit_text(
+                callback.message,
+                get_spectre_text("manual_unban_failed_details", original_text=original_text, details=unblock_details_str, timestamp=timestamp),
+                reply_markup=callback.message.reply_markup,
             )
     except Exception as e:
         logging.error(f"Error unbanning tunnel manually: {e}")
-        await callback.message.edit_text(
-            _("spectre", "manual_unban_error", original_text=original_text, error=e),
-            parse_mode="HTML",
-            reply_markup=callback.message.reply_markup
+        await safe_edit_text(
+            callback.message,
+            get_spectre_text("manual_unban_error", original_text=original_text, error=e),
+            reply_markup=callback.message.reply_markup,
         )
 
  
+async def _handle_global_client_action(message: types.Message, action: str) -> None:
+    """Общий обработчик команд /ban и /unban для всех подключённых панелей."""
+    args = message.text.split(maxsplit=1)
+    if len(args) < 2:
+        await message.reply(
+            get_spectre_text(f"{action}_help"),
+            parse_mode="HTML"
+        )
+        return
+
+    email = args[1].strip()
+    status_msg = await message.reply(get_spectre_text(f"{action}_progress", email=email))
+
+    try:
+        if action == "ban":
+            results = await spectre_manager.disable_client_everywhere(email)
+        else:
+            results = await spectre_manager.enable_client_everywhere(email)
+
+        any_success, detail_lines = spectre_manager.parse_action_results(results, action=action)
+        details_str = "\n".join(detail_lines)
+        result_key = f"{action}_success_results" if any_success else f"{action}_failed_results"
+        await safe_edit_text(
+            status_msg,
+            get_spectre_text(result_key, email=email, details=details_str),
+        )
+    except Exception as e:
+        logging.error(f"Error executing manual {action} in Sentinel bot: {e}")
+        await safe_edit_text(status_msg, get_spectre_text(f"{action}_error", error=e), parse_mode=None)
+
+
 @router.message(Command("ban"))
 async def cmd_ban_client(message: types.Message):
     """
     Блокирует VPN-клиента на всех панелях.
     """
-    args = message.text.split(maxsplit=1)
-    if len(args) < 2:
-        await message.reply(
-            _("spectre", "ban_help"),
-            parse_mode="HTML"
-        )
-        return
-        
-    email = args[1].strip()
-    status_msg = await message.reply(_("spectre", "ban_progress", email=email))
-    
-    try:
-        results = await spectre_manager.disable_client_everywhere(email)
-        
-        any_success, detail_lines = spectre_manager.parse_action_results(results, action="ban")
-        details_str = "\n".join(detail_lines)
-        if any_success:
-            await status_msg.edit_text(
-                _("spectre", "ban_success_results", email=email, details=details_str),
-                parse_mode="HTML"
-            )
-        else:
-            await status_msg.edit_text(
-                _("spectre", "ban_failed_results", email=email, details=details_str),
-                parse_mode="HTML"
-            )
-    except Exception as e:
-        logging.error(f"Error executing manual ban in Sentinel bot: {e}")
-        await status_msg.edit_text(_("spectre", "ban_error", error=e))
- 
+    await _handle_global_client_action(message, action="ban")
+
+
 @router.message(Command("unban"))
 async def cmd_unban_client(message: types.Message):
     """
     Разблокирует VPN-клиента на всех панелях.
     """
-    args = message.text.split(maxsplit=1)
-    if len(args) < 2:
-        await message.reply(
-            _("spectre", "unban_help"),
-            parse_mode="HTML"
-        )
-        return
-        
-    email = args[1].strip()
-    status_msg = await message.reply(_("spectre", "unban_progress", email=email))
-    
-    try:
-        results = await spectre_manager.enable_client_everywhere(email)
-        
-        any_success, detail_lines = spectre_manager.parse_action_results(results, action="unban")
-        details_str = "\n".join(detail_lines)
-        if any_success:
-            await status_msg.edit_text(
-                _("spectre", "unban_success_results", email=email, details=details_str),
-                parse_mode="HTML"
-            )
-        else:
-            await status_msg.edit_text(
-                _("spectre", "unban_failed_results", email=email, details=details_str),
-                parse_mode="HTML"
-            )
-    except Exception as e:
-        logging.error(f"Error executing manual unban in Sentinel bot: {e}")
-        await status_msg.edit_text(_("spectre", "unban_error", error=e))
+    await _handle_global_client_action(message, action="unban")
 
 @router.callback_query(F.data.startswith("tg_2fa_approve:"))
 async def cb_tg_2fa_approve(callback: CallbackQuery):
@@ -260,12 +204,14 @@ async def cb_tg_2fa_approve(callback: CallbackQuery):
             error_msg = res.get("msg")
             
     if success_found:
-        with suppress(TelegramBadRequest, TelegramAPIError):
-            await callback.answer()
-        await callback.message.edit_text(_("spectre", "tg_2fa_approved"), parse_mode="HTML")
+        await safe_callback_answer(callback)
+        await safe_edit_text(callback.message, get_spectre_text("tg_2fa_approved"))
     else:
-        with suppress(TelegramBadRequest, TelegramAPIError):
-            await callback.answer(_("spectre", "tg_2fa_error", error=error_msg or _("spectre", "tg_2fa_approve_failed")), show_alert=True)
+        await safe_callback_answer(
+            callback,
+            get_spectre_text("tg_2fa_error", error=error_msg or get_spectre_text("tg_2fa_approve_failed")),
+            show_alert=True,
+        )
 
 @router.callback_query(F.data.startswith("tg_2fa_block:"))
 async def cb_tg_2fa_block(callback: CallbackQuery):
@@ -284,30 +230,31 @@ async def cb_tg_2fa_block(callback: CallbackQuery):
                 error_msg = res.get("msg")
                 
         if success_found:
-            with suppress(TelegramBadRequest, TelegramAPIError):
-                await callback.answer()
-            await callback.message.edit_text(_("spectre", "tg_2fa_blocked"), parse_mode="HTML")
+            await safe_callback_answer(callback)
+            await safe_edit_text(callback.message, get_spectre_text("tg_2fa_blocked"))
         else:
-            with suppress(TelegramBadRequest, TelegramAPIError):
-                await callback.answer(_("spectre", "tg_2fa_error", error=error_msg or _("spectre", "tg_2fa_unblock_failed")), show_alert=True)
+            await safe_callback_answer(
+                callback,
+                get_spectre_text("tg_2fa_error", error=error_msg or get_spectre_text("tg_2fa_unblock_failed")),
+                show_alert=True,
+            )
         return
         
     # Запрос подтверждения
     original_text = callback.message.html_text if callback.message else ""
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text=_("spectre", "tg_2fa_block_confirm_btn"), callback_data=f"tg_2fa_block:{token}:confirm"),
-            InlineKeyboardButton(text=_("spectre", "tg_2fa_block_cancel_btn"), callback_data=f"tg_2fa_cancel_block:{token}")
+            build_inline_button(get_spectre_text("tg_2fa_block_confirm_btn"), callback_data=f"tg_2fa_block:{token}:confirm", emoji_key="fire", style="danger"),
+            build_inline_button(get_spectre_text("tg_2fa_block_cancel_btn"), callback_data=f"tg_2fa_cancel_block:{token}")
         ]
     ])
     
-    await callback.message.edit_text(
-        _("spectre", "tg_2fa_block_confirm_text", original_text=original_text),
-        parse_mode="HTML",
-        reply_markup=kb
+    await safe_edit_text(
+        callback.message,
+        get_spectre_text("tg_2fa_block_confirm_text", original_text=original_text),
+        reply_markup=kb,
     )
-    with suppress(TelegramBadRequest, TelegramAPIError):
-        await callback.answer()
+    await safe_callback_answer(callback)
 
 
 @router.callback_query(F.data.startswith("tg_2fa_cancel_block:"))
@@ -315,35 +262,26 @@ async def cb_tg_2fa_cancel_block(callback: CallbackQuery):
     token = callback.data.split(":", 1)[1]
     
     original_text = callback.message.html_text if callback.message else ""
-    warning_marker = "\n\n⚠️ Вы уверены?"
-    warning_marker_en = "\n\n⚠️ Are you sure?"
-    if warning_marker in original_text:
-        original_text = original_text.split(warning_marker)[0]
-    elif warning_marker_en in original_text:
-        original_text = original_text.split(warning_marker_en)[0]
-    elif "⚠️" in original_text:
-        original_text = original_text.split("⚠️")[0].strip()
+    for warning_marker in get_spectre_all_locale_values("tg_2fa_warning_marker"):
+        if warning_marker in original_text:
+            original_text = original_text.split(warning_marker, 1)[0]
+            break
         
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text=_("spectre", "tg_2fa_approve_btn"), callback_data=f"tg_2fa_approve:{token}"),
-            InlineKeyboardButton(text=_("spectre", "tg_2fa_block_btn"), callback_data=f"tg_2fa_block:{token}")
+            build_inline_button(get_spectre_text("tg_2fa_approve_btn"), callback_data=f"tg_2fa_approve:{token}", style="success"),
+            build_inline_button(get_spectre_text("tg_2fa_block_btn"), callback_data=f"tg_2fa_block:{token}", emoji_key="cross", style="danger")
         ]
     ])
     
-    await callback.message.edit_text(
-        original_text,
-        parse_mode="HTML",
-        reply_markup=kb
-    )
-    with suppress(TelegramBadRequest, TelegramAPIError):
-        await callback.answer(_("spectre", "tg_2fa_block_cancelled_alert"))
+    await safe_edit_text(callback.message, original_text, reply_markup=kb)
+    await safe_callback_answer(callback, get_spectre_text("tg_2fa_block_cancelled_alert"))
 
 
 @router.callback_query(F.data.startswith("block_ip:"))
 async def cb_block_ip(callback: CallbackQuery):
     """
-    Handles '❌ Запретить и заблокировать' callback:
+    Handles block_ip callback:
     Format: block_ip:<panel_name>:<username>:<ip>
     """
     raw = callback.data.removeprefix("block_ip:")
@@ -360,8 +298,7 @@ async def cb_block_ip(callback: CallbackQuery):
     else:
         parts = raw.split(":", 2)
         if len(parts) < 3:
-            with suppress(TelegramBadRequest, TelegramAPIError):
-                await callback.answer("Ошибка формата данных", show_alert=True)
+            await safe_callback_answer(callback, get_spectre_text("invalid_data_format_alert"), show_alert=True)
             return
         panel_name = parts[0]
         username = parts[1]
@@ -373,59 +310,44 @@ async def cb_block_ip(callback: CallbackQuery):
                     break
             
     if not panel:
-        panel = spectre_manager.first_panel()
-        
-    if not panel:
-        with suppress(TelegramBadRequest, TelegramAPIError):
-            await callback.answer("Панель управления не найдена", show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("panel_not_found_alert"), show_alert=True)
         return
         
     success, res = await panel.request("POST", "/api/security/block-ip", json={"ip": ip, "email": username})
     
-    if success and res.get("success"):
-        new_text = (
-            f"🛑 <b>Соединение с IP заблокировано!</b>\n\n"
-            f"👤 <b>Пользователь:</b> <code>{username}</code>\n"
-            f"📍 <b>IP адрес:</b> <code>{ip}</code>\n\n"
-            f"<i>IP занесен в черный список файрвола, активные соединения на всех ядрах (Xray, Hysteria 2, Sing-box) принудительно сброшены.</i>"
-        )
-        await callback.message.edit_text(new_text, parse_mode="HTML")
-        with suppress(TelegramBadRequest, TelegramAPIError):
-            await callback.answer("IP-адрес успешно заблокирован!", show_alert=True)
+    if success and isinstance(res, dict) and res.get("success"):
+        new_text = get_spectre_ip_blocked_message(username, ip)
+        await safe_edit_text(callback.message, new_text)
+        await safe_callback_answer(callback, get_spectre_text("ip_blocked_toast"), show_alert=True)
     else:
-        err = res.get("msg") if isinstance(res, dict) else "Ошибка запроса"
-        with suppress(TelegramBadRequest, TelegramAPIError):
-            await callback.answer(f"Не удалось заблокировать IP: {err}", show_alert=True)
+        err = res.get("msg") if isinstance(res, dict) else get_spectre_text("request_error_fallback")
+        await safe_callback_answer(callback, get_spectre_text("ip_block_failed_toast", err=err), show_alert=True)
 
 
 @router.callback_query(F.data.startswith("approve_ip:") | F.data.startswith("tg_allow_ip:"))
 async def cb_approve_ip(callback: CallbackQuery):
     """
-    Handles '✅ Разрешить' callback:
+    Handles approve_ip / tg_allow_ip callback:
     Format: approve_ip:<username>:<ip> or tg_allow_ip:<username>:<ip>
     """
     parts = callback.data.split(":", 2)
-    if len(parts) < 3:
-        with suppress(TelegramBadRequest, TelegramAPIError):
-            await callback.answer("Ошибка формата данных", show_alert=True)
+    if len(parts) < 3 or not parts[1].strip() or not parts[2].strip():
+        await safe_callback_answer(callback, get_spectre_text("invalid_data_format_alert"), show_alert=True)
         return
         
-    username = parts[1]
-    ip = parts[2]
+    username = parts[1].strip()
+    ip = parts[2].strip()
     
     # Save to controller DB approved_ips table and sync to panels
     from services.panel_sync import approve_and_sync_ip
-    await approve_and_sync_ip(username, ip)
-        
-    new_text = (
-        f"✅ <b>Соединение разрешено</b>\n\n"
-        f"👤 <b>Пользователь:</b> <code>{username}</code>\n"
-        f"📍 <b>IP адрес:</b> <code>{ip}</code>\n\n"
-        f"<i>IP-адрес подтвержден как доверенный.</i>"
-    )
-    await callback.message.edit_text(new_text, parse_mode="HTML")
-    with suppress(TelegramBadRequest, TelegramAPIError):
-        await callback.answer("Соединение разрешено")
+    success = await approve_and_sync_ip(username, ip)
+    if not success:
+        await safe_callback_answer(callback, get_spectre_text("ip_approve_failed"), show_alert=True)
+        return
+
+    new_text = get_spectre_ip_approved_message(username, ip)
+    await safe_edit_text(callback.message, new_text)
+    await safe_callback_answer(callback, get_spectre_text("ip_approved_success_toast", ip=ip), show_alert=True)
 
 
 
@@ -437,8 +359,7 @@ async def cmd_allow_ip_controller(message: types.Message):
     args = message.text.split(maxsplit=2)
     if len(args) < 2:
         await message.reply(
-            "<b>Использование:</b> <code>/allow_ip &lt;email&gt; &lt;ip&gt;</code>\n"
-            "Пример: <code>/allow_ip Den_double_v2 198.51.100.1</code>",
+            get_spectre_text("allow_ip_usage"),
             parse_mode="HTML"
         )
         return
@@ -447,20 +368,16 @@ async def cmd_allow_ip_controller(message: types.Message):
     ip = args[2].strip() if len(args) > 2 else ""
     
     if not spectre_manager.has_panels():
-        await message.reply("❌ Панели управления не подключены к контроллеру.")
+        await message.reply(get_spectre_text("no_panels_connected"))
         return
         
     from services.panel_sync import approve_and_sync_ip
-    await approve_and_sync_ip(username, ip)
+    ok = await approve_and_sync_ip(username, ip)
 
-    success_count = spectre_manager.panel_count()
-            
-    if success_count > 0:
-        await message.reply(
-            f"✅ <b>IP {ip or 'cleared'} успешно привязан/одобрен для <code>{username}</code>!</b>",
-            parse_mode="HTML"
-        )
-    else:
-        await message.reply("❌ Не удалось обновить разрешенные IP на панелях.")
+    ok_sync = bool(ok and spectre_manager.panel_count() > 0)
+    await message.reply(
+        get_spectre_allow_ip_result(username, ip, ok=ok_sync),
+        parse_mode="HTML"
+    )
 
 

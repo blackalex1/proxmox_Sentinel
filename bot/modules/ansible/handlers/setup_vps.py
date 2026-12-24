@@ -3,11 +3,10 @@ import os
 import logging
 from aiogram import F
 from aiogram.types import CallbackQuery
-from core.config import settings, base_dir
+from core.config import settings
 from modules.ansible.keyboards import get_ansible_main_keyboard
 from .playbooks import router
-
-ANSIBLE_PLAYBOOKS_DIR = settings.ansible_playbooks_dir or os.path.join(base_dir, 'ansible')
+from .setup_common import build_ansible_setup_ssh_cmd, read_ansible_pubkey
 
 async def setup_ansible_user_on_remote_vps(server: dict, pub_key_content: str) -> bool:
     """Настраивает пользователя ansible на удаленном VPS по SSH (под root)."""
@@ -35,12 +34,8 @@ async def setup_ansible_user_on_remote_vps(server: dict, pub_key_content: str) -
             logging.error("failed_to_configure_sudoers_on_vps", server['ip'], sudo_err)
             return False
             
-        # 3. Настраиваем SSH авторизацию
-        ssh_cmd = (f"mkdir -p /home/ansible/.ssh && "
-                   f"echo '{pub_key_content.strip()}' > /home/ansible/.ssh/authorized_keys && "
-                   f"chown -R ansible:ansible /home/ansible/.ssh && "
-                   f"chmod 700 /home/ansible/.ssh && "
-                   f"chmod 600 /home/ansible/.ssh/authorized_keys")
+        # 3. Настраиваем SSH авторизацию с безопасным экранированием ключа
+        ssh_cmd = build_ansible_setup_ssh_cmd(pub_key_content, append_unique=False)
         ssh_success, _, ssh_err = await run_remote_ssh_cmd(server, [ssh_cmd])
         if not ssh_success:
             logging.error("failed_to_configure_ssh_authorized_keys_on_vps", server['ip'], ssh_err)
@@ -57,30 +52,23 @@ from core.messages.ansible import (
     get_ansible_setup_success_text,
     get_ansible_setup_failed_text,
 )
+from core.sender import safe_edit_text
 
 @router.callback_query(F.data == "ansible_setup_vps")
 async def process_ansible_setup_vps_handler(callback: CallbackQuery):
-    await callback.message.edit_text(get_ansible_setup_vps_start_text(), parse_mode="HTML")
+    await safe_edit_text(callback.message, get_ansible_setup_vps_start_text())
     
-    pub_key_path = os.path.join(ANSIBLE_PLAYBOOKS_DIR, 'id_ed25519_ansible.pub')
-    if not os.path.exists(pub_key_path):
-        err_msg = get_ansible_setup_failed_text("VPS", "Public key not found")
-        await callback.message.edit_text(err_msg, parse_mode="HTML", reply_markup=get_ansible_main_keyboard())
-        return
-        
-    try:
-        with open(pub_key_path, 'r', encoding='utf-8') as f:
-            pub_key_content = f.read().strip()
-    except Exception as e:
-        err_msg = get_ansible_setup_failed_text("VPS", str(e))
-        await callback.message.edit_text(err_msg, parse_mode="HTML", reply_markup=get_ansible_main_keyboard())
+    pub_key_content, key_err = read_ansible_pubkey()
+    if key_err or not pub_key_content:
+        err_msg = get_ansible_setup_failed_text("VPS", key_err or "Public key not found")
+        await safe_edit_text(callback.message, err_msg, reply_markup=get_ansible_main_keyboard())
         return
 
     from core.config import settings
     remote_servers = settings.get_remote_servers()
     if not remote_servers:
         err_msg = get_ansible_setup_failed_text("VPS", "No remote VPS configured in .env")
-        await callback.message.edit_text(err_msg, parse_mode="HTML", reply_markup=get_ansible_main_keyboard())
+        await safe_edit_text(callback.message, err_msg, reply_markup=get_ansible_main_keyboard())
         return
 
     success_ips = []
@@ -102,9 +90,5 @@ async def process_ansible_setup_vps_handler(callback: CallbackQuery):
         
     success_str = ", ".join(success_ips) if success_ips else "none"
     succ_msg = get_ansible_setup_success_text(f"VPS ({success_str})")
-    await callback.message.edit_text(
-        succ_msg,
-        parse_mode="HTML",
-        reply_markup=get_ansible_main_keyboard()
-    )
+    await safe_edit_text(callback.message, succ_msg, reply_markup=get_ansible_main_keyboard())
 

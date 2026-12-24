@@ -32,11 +32,7 @@ run_config_wizard() {
 
     # Automatically write/update BOT_LANGUAGE in .env based on INSTALL_LANG
     if [ -f "${ENV_FILE}" ]; then
-        if grep -q "^BOT_LANGUAGE=" "${ENV_FILE}"; then
-            sed -i "s/^BOT_LANGUAGE=.*/BOT_LANGUAGE=${INSTALL_LANG}/" "${ENV_FILE}"
-        else
-            echo "BOT_LANGUAGE=${INSTALL_LANG}" >> "${ENV_FILE}"
-        fi
+        set_env_var "BOT_LANGUAGE" "${INSTALL_LANG}" "${ENV_FILE}"
     fi
 
     if [ ${ENV_EXISTS} -eq 0 ]; then
@@ -300,8 +296,7 @@ except Exception as e:
                     print_lang "${GREEN}✓ Выбран контейнер с панелью: ${AUTO_VPN_VMID}${NC}" "${GREEN}✓ Selected container with panel: ${AUTO_VPN_VMID}${NC}"
                 fi
             fi
-        fi
-            
+
             if [ "${USE_AUTO_PANEL}" = "n" ]; then
                 if command -v pct >/dev/null 2>&1; then
                     print_lang "\n${CYAN}Поиск контейнеров LXC на хосте Proxmox VE...${NC}" "\n${CYAN}Searching for LXC containers on Proxmox VE host...${NC}"
@@ -396,17 +391,9 @@ except Exception as e:
                 prompt_var "PROXMOX_USER" "$(echo_lang "Имя пользователя Proxmox (PROXMOX_USER)" "Proxmox username (PROXMOX_USER)")" "root@pam"
                 
                 if [ -n "${AUTO_TOKEN_ID}" ] && [ -n "${AUTO_TOKEN_SECRET}" ]; then
-                    # Записываем сгенерированный или выбранный токен напрямую в .env без лишних вопросов
-                    if grep -q "^PROXMOX_TOKEN_ID=" "${ENV_FILE}"; then
-                        sed -i "s/^PROXMOX_TOKEN_ID=.*/PROXMOX_TOKEN_ID=${AUTO_TOKEN_ID}/" "${ENV_FILE}"
-                    else
-                        echo "PROXMOX_TOKEN_ID=${AUTO_TOKEN_ID}" >> "${ENV_FILE}"
-                    fi
-                    if grep -q "^PROXMOX_TOKEN_SECRET=" "${ENV_FILE}"; then
-                        sed -i "s/^PROXMOX_TOKEN_SECRET=.*/PROXMOX_TOKEN_SECRET=${AUTO_TOKEN_SECRET}/" "${ENV_FILE}"
-                    else
-                        echo "PROXMOX_TOKEN_SECRET=${AUTO_TOKEN_SECRET}" >> "${ENV_FILE}"
-                    fi
+                    # Записываем сгенерированный или выбранный токен напрямую в .env без sed
+                    set_env_var "PROXMOX_TOKEN_ID" "${AUTO_TOKEN_ID}" "${ENV_FILE}"
+                    set_env_var "PROXMOX_TOKEN_SECRET" "${AUTO_TOKEN_SECRET}" "${ENV_FILE}"
                     print_lang "   ${GREEN}✓ Успешно использован API-токен: PROXMOX_TOKEN_ID=${AUTO_TOKEN_ID}${NC}" "   ${GREEN}✓ Successfully used API token: PROXMOX_TOKEN_ID=${AUTO_TOKEN_ID}${NC}"
                 else
                     prompt_var "PROXMOX_TOKEN_ID" "$(echo_lang "Proxmox API Token ID (PROXMOX_TOKEN_ID)" "Proxmox API Token ID (PROXMOX_TOKEN_ID)")" ""
@@ -416,18 +403,10 @@ except Exception as e:
             
             # Записываем VPN_VMID напрямую, если он был выбран на шаге автоопределения
             if [ "${AUTO_VPN_VMID}" = "0" ]; then
-                if grep -q "^VPN_VMID=" "${ENV_FILE}"; then
-                    sed -i "s/^VPN_VMID=.*/VPN_VMID=0/" "${ENV_FILE}"
-                else
-                    echo "VPN_VMID=0" >> "${ENV_FILE}"
-                fi
+                set_env_var "VPN_VMID" "0" "${ENV_FILE}"
                 print_lang "   ${GREEN}✓ Мониторинг локального VPN-контейнера отключен (VPN_VMID=0).${NC}" "   ${GREEN}✓ Local VPN container monitoring is disabled (VPN_VMID=0).${NC}"
             elif [ -n "${AUTO_VPN_VMID}" ]; then
-                if grep -q "^VPN_VMID=" "${ENV_FILE}"; then
-                    sed -i "s/^VPN_VMID=.*/VPN_VMID=${AUTO_VPN_VMID}/" "${ENV_FILE}"
-                else
-                    echo "VPN_VMID=${AUTO_VPN_VMID}" >> "${ENV_FILE}"
-                fi
+                set_env_var "VPN_VMID" "${AUTO_VPN_VMID}" "${ENV_FILE}"
                 print_lang "   ${GREEN}✓ Успешно сохранен идентификатор контейнера: VPN_VMID=${AUTO_VPN_VMID}${NC}" "   ${GREEN}✓ Container ID saved successfully: VPN_VMID=${AUTO_VPN_VMID}${NC}"
             else
                 prompt_var "VPN_VMID" "$(echo_lang "Идентификатор контейнера с VPN (VPN_VMID)" "VPN container ID (VPN_VMID)")" "101"
@@ -529,15 +508,9 @@ except Exception as e:
                 fi
             fi
             
-            # Записываем в .env
+            # Записываем в .env безопасно без sed (&, |, / в JSON/URL)
             if [ "${SP_JSON}" != "[]" ]; then
-                if grep -q "^SENTINEL_PANELS=" "${ENV_FILE}"; then
-                    sed -i "s|^SENTINEL_PANELS=.*|SENTINEL_PANELS='${SP_JSON}'|" "${ENV_FILE}"
-                elif grep -q "^SPECTRE_PANELS=" "${ENV_FILE}"; then
-                    sed -i "s|^SPECTRE_PANELS=.*|SENTINEL_PANELS='${SP_JSON}'|" "${ENV_FILE}"
-                else
-                    echo "SENTINEL_PANELS='${SP_JSON}'" >> "${ENV_FILE}"
-                fi
+                set_env_var "SENTINEL_PANELS" "'${SP_JSON}'" "${ENV_FILE}"
                 print_lang "${GREEN}✓ Настройки Sentinel Panel успешно сохранены в .env файл.${NC}" "${GREEN}✓ Sentinel Panel settings successfully saved to .env file.${NC}"
             fi
 
@@ -580,37 +553,17 @@ except Exception as e:
                     fi
 
                     if [ "${auth_method}" = "2" ]; then
-                        # Сбрасываем пароль в .env
-                        local tmp_file="${ENV_FILE}.tmp"
-                        while IFS= read -r line || [ -n "$line" ]; do
-                            if [[ "$line" =~ ^ROUTER_SSH_PASSWORD= ]]; then
-                                printf "%s\n" "ROUTER_SSH_PASSWORD=" >> "$tmp_file"
-                            else
-                                printf "%s\n" "$line" >> "$tmp_file"
-                            fi
-                        done < "${ENV_FILE}"
-                        mv "$tmp_file" "${ENV_FILE}"
-
+                        set_env_var "ROUTER_SSH_PASSWORD" "" "${ENV_FILE}"
                         prompt_var "ROUTER_SSH_KEY" "$(echo_lang "Путь к приватному SSH ключу роутера (ROUTER_SSH_KEY)" "Path to router private SSH key (ROUTER_SSH_KEY)")" "config/id_rsa_router"
                     else
-                        # Сбрасываем ключ в .env
-                        local tmp_file="${ENV_FILE}.tmp"
-                        while IFS= read -r line || [ -n "$line" ]; do
-                            if [[ "$line" =~ ^ROUTER_SSH_KEY= ]]; then
-                                printf "%s\n" "ROUTER_SSH_KEY=" >> "$tmp_file"
-                            else
-                                printf "%s\n" "$line" >> "$tmp_file"
-                            fi
-                        done < "${ENV_FILE}"
-                        mv "$tmp_file" "${ENV_FILE}"
-
+                        set_env_var "ROUTER_SSH_KEY" "" "${ENV_FILE}"
                         prompt_var "ROUTER_SSH_PASSWORD" "$(echo_lang "Пароль SSH роутера (ROUTER_SSH_PASSWORD)" "Router SSH password (ROUTER_SSH_PASSWORD)")" ""
                     fi
 
                     prompt_var "ROUTER_TYPE" "$(echo_lang "Тип операционной системы роутера (openwrt/keenetic/generic)" "Router operating system type (openwrt/keenetic/generic)")" "openwrt"
                     
                     # Временно записываем ROUTER_MONITOR_ENABLE=True для корректного считывания тестовым скриптом
-                    sed -i "s/^ROUTER_MONITOR_ENABLE=.*/ROUTER_MONITOR_ENABLE=True/" "${ENV_FILE}"
+                    set_env_var "ROUTER_MONITOR_ENABLE" "True" "${ENV_FILE}"
         
                     # 2. Выполняем предварительное автотестирование, выбор режима и автоустановку
                     print_lang "\n${YELLOW}Запуск диагностики доступности роутера и выбора режима мониторинга...${NC}" "\n${YELLOW}Launching router availability diagnostics and monitoring mode selection...${NC}"
@@ -619,8 +572,14 @@ except Exception as e:
                         break
                     else
                         print_lang "${RED}❌ Не удалось подключиться к роутеру по SSH.${NC}" "${RED}❌ Failed to connect to the router via SSH.${NC}"
+                        if [ ! -t 0 ]; then
+                            print_lang "${YELLOW}⚠️ Нет интерактивного ввода (stdin закрыт). Прерывание повторных попыток SSH.${NC}" "${YELLOW}⚠️ Non-interactive stdin (EOF). Aborting SSH retry loop.${NC}"
+                            break
+                        fi
                         print_lang "Хотите скорректировать параметры подключения по SSH и попробовать снова? (y/n) [y]" "Do you want to adjust SSH connection parameters and try again? (y/n) [y]"
-                        read -rp ">> " retry_ssh
+                        if ! read -rp ">> " retry_ssh; then
+                            break
+                        fi
                         if [ -z "${retry_ssh}" ] || [ "${retry_ssh}" = "y" ] || [ "${retry_ssh}" = "Y" ]; then
                             print_lang "${YELLOW}Повторный ввод параметров SSH...${NC}" "${YELLOW}Re-entering SSH parameters...${NC}"
                             continue
@@ -640,4 +599,5 @@ except Exception as e:
         else
             print_lang "\n${YELLOW}⚠️ Интерактивная настройка пропущена. Отредактируйте .env вручную.${NC}" "\n${YELLOW}⚠️ Interactive configuration skipped. Edit .env manually.${NC}"
         fi
+    fi
 }

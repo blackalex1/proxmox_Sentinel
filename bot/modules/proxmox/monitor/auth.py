@@ -3,13 +3,19 @@ import logging
 import os
 import re
 import datetime
+import shutil
 import time
 from collections import deque
 
+from core.config import settings
+from core.remote_ssh import get_ssh_base_cmd
+from modules.proxmox.api import proxmox_manager
+from modules.proxmox.monitor.remote.watcher import is_ssh_port_open
 from .state import lxc_auth_history, lxc_name_cache, lxc_state_cache, auth_tailers
 from .utils import LogTailer, send_alert_to_admins
+from core.messages.auth import get_auth_text
 
-# rolling-буфер для дедупликации закрытия SSH сессий: (vmid, key_type, value, timestamp)
+# rolling-буфер для дедупликации закрытия SSH сессий: (state_key, key_type, value, timestamp)
 recent_closed_events = deque(maxlen=200)
 
 def find_auth_log_path(vmid):
@@ -26,25 +32,128 @@ def find_auth_log_path(vmid):
     return None
 
 
-async def handle_auth_log_line(line, vmid):
+def _build_local_host_auth_tailer(host_id: str, host_label: str = None):
+    """Создает локальный LogTailer для аутентификации хоста Proxmox VE (vmid=0)."""
+    host_log = None
+    for p in ["/var/log/auth.log", "/var/log/secure"]:
+        if os.path.exists(p):
+            host_log = p
+            break
+
+    if host_log:
+        tailer = LogTailer(host_log, handle_auth_log_line, 0, host_id=host_id, host_label=host_label)
+        return tailer, ("started_file_tracking_host_auth_logs", host_log)
+
+    cmd = ["journalctl", "-f", "-n", "0"]
+    if shutil.which("stdbuf"):
+        cmd = ["stdbuf", "-oL"] + cmd
+    tailer = LogTailer(cmd, handle_auth_log_line, 0, host_id=host_id, host_label=host_label)
+    return tailer, ("host_authorization_log_tracking_via_journalctl",)
+
+
+def _build_local_pvedaemon_tailer(host_id: str, host_label: str = None):
+    """Создает дополнительный локальный LogTailer для pvedaemon при чтении auth.log."""
+    if not shutil.which("journalctl"):
+        return None
+    cmd = ["journalctl", "-t", "pvedaemon", "-f", "-n", "0"]
+    if shutil.which("stdbuf"):
+        cmd = ["stdbuf", "-oL"] + cmd
+    return LogTailer(cmd, handle_auth_log_line, 0, host_id=host_id, host_label=host_label)
+
+
+def _build_lxc_auth_journal_sh() -> str:
+    """Возвращает shell-скрипт для чтения auth-логов внутри LXC контейнера."""
+    return (
+        "if [ -f /var/log/auth.log ]; then exec tail -n 0 -F /var/log/auth.log; "
+        "elif [ -f /var/log/secure ]; then exec tail -n 0 -F /var/log/secure; "
+        "elif command -v journalctl >/dev/null 2>&1; then "
+        "if command -v stdbuf >/dev/null 2>&1; then exec stdbuf -oL journalctl -f -n 0; "
+        "else exec journalctl -f -n 0; fi; "
+        "else sleep 300; fi"
+    )
+
+
+async def handle_auth_log_line(line, vmid, host_id: str = "local", host_label: str = None):
     """Парсинг логов аутентификации контейнера/хоста и отправка алертов."""
     try:
-        container_name = lxc_name_cache.get(vmid, "Unknown")
+        client = proxmox_manager.get_client(host_id)
+        hid = client.host_id if client else (host_id or "local")
+        s_key = proxmox_manager.state_key(hid, vmid)
+        effective_label = host_label
+        if effective_label is None and proxmox_manager.has_multiple_hosts() and client:
+            effective_label = client.display_name
+
+        host_ip = ""
+        if client:
+            raw_host = getattr(client, "ssh_host", None) or getattr(client, "host", "") or ""
+            if raw_host:
+                host_ip = settings._extract_ip_from_host(str(raw_host))
+
+        default_name = (
+            f"{get_auth_text('host_word')} {effective_label}" if (int(vmid) == 0 and effective_label)
+            else (get_auth_text("host_pve_default") if int(vmid) == 0 else "Unknown")
+        )
+        container_name = proxmox_manager.resolve_lxc_display_name(
+            hid,
+            vmid,
+            default=default_name,
+            strip_host_prefix=True,
+            host_label=effective_label,
+            name_cache=lxc_name_cache,
+        )
+
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        
+
         from .auth_parser import parse_auth_line
-        event, msg = await parse_auth_line(line, vmid, timestamp, container_name)
-        if event and msg:
+        try:
+            event, msg = await parse_auth_line(
+                line,
+                vmid,
+                timestamp,
+                container_name,
+                host_label=effective_label,
+                host_ip=host_ip,
+                scope=f"{hid}:{vmid}",
+            )
+        except TypeError:
+            # Обратная совместимость с тестами, подменяющими parse_auth_line функцией без kwarg scope
+            event, msg = await parse_auth_line(
+                line,
+                vmid,
+                timestamp,
+                container_name,
+                host_label=effective_label,
+                host_ip=host_ip,
+            )
+        if event:
+            if not msg:
+                lxc_auth_history[s_key].append(event)
+                if event.get('type') == 'FAILED':
+                    logging.warning(
+                        "[PVE/LXC Auth %s:%s] Failed login for %s from %s",
+                        hid,
+                        vmid,
+                        event.get('user', 'unknown'),
+                        event.get('ip', ''),
+                    )
+                return
+
+            target_key = (
+                proxmox_manager.storage_host_key(hid)
+                if int(vmid) == 0
+                else proxmox_manager.lxc_node_key(hid, int(vmid))
+            )
+
             if event.get('type') == 'CLOSE':
                 pid = event.get('pid')
                 user = event.get('user')
                 ip = event.get('ip')
                 now = time.time()
-                
-                # Проверяем на дубликаты за последние 3 секунды
+
+                # Fallback-дедупликация CLOSE, если парсинг шёл без stateful Go SSHMonitor
                 is_duplicate = False
-                for v, ktype, val, ts in list(recent_closed_events):
-                    if v == vmid and now - ts < 3.0:
+                for sk, ktype, val, ts in list(recent_closed_events):
+                    if sk == s_key and now - ts < 3.0:
                         if pid and ktype == 'pid' and val == pid:
                             is_duplicate = True
                             break
@@ -54,62 +163,44 @@ async def handle_auth_log_line(line, vmid):
                         if ip and ktype == 'ip' and val == ip:
                             is_duplicate = True
                             break
-                            
+
                 if is_duplicate:
                     return
-                
-                # Добавляем в буфер
+
                 if pid:
-                    recent_closed_events.append((vmid, 'pid', pid, now))
+                    recent_closed_events.append((s_key, 'pid', pid, now))
                 if user and user != 'root':
-                    recent_closed_events.append((vmid, 'user', user, now))
+                    recent_closed_events.append((s_key, 'user', user, now))
                 if ip:
-                    recent_closed_events.append((vmid, 'ip', ip, now))
-                
+                    recent_closed_events.append((s_key, 'ip', ip, now))
+
                 user_str = user or 'unknown'
-                target_key = "local" if vmid == 0 else f"lxc_{vmid}"
                 logging.info("ssh_close_session_pid_successfully_terminated", user_str, target_key, pid)
-                
-            lxc_auth_history[vmid].append(event)
-            
+
+            lxc_auth_history[s_key].append(event)
+
             # Если это успешный вход по SSH, добавляем кнопку сброса сессии
             reply_markup = None
             if event.get('type') == 'SUCCESS' and 'pid' in event and 'WEB_GUI' not in event.get('ip', ''):
-                from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-                try:
-                    from aiogram.types import CopyTextButton
-                except ImportError:
-                    CopyTextButton = None
+                from modules.proxmox.monitor.utils import build_ssh_alert_keyboard
 
-                target_key = "local" if vmid == 0 else f"lxc_{vmid}"
                 sshd_pid = event['pid']
-                
-                action_row = [
-                    InlineKeyboardButton(text="🔴 Сбросить SSH-сессию", callback_data=f"termssh:{target_key}:{sshd_pid}")
-                ]
-                
-                # Если вход выполнен по ключу, кэшируем его в БД и добавляем кнопку бана
-                if 'fingerprint' in event:
+                fingerprint = event.get('fingerprint')
+
+                # Если вход выполнен по ключу, кэшируем его в БД для кнопки бана
+                if fingerprint:
                     from core.db import get_state, set_state
                     cache = await get_state("ssh_key_cache", {})
-                    cache[f"{target_key}:{sshd_pid}"] = [event['fingerprint'], event.get('user', 'root')]
+                    cache[f"{target_key}:{sshd_pid}"] = [fingerprint, event.get('user', 'root')]
                     await set_state("ssh_key_cache", cache)
-                    action_row.append(InlineKeyboardButton(text="🔴 Заблокировать SSH-ключ", callback_data=f"bankey:{target_key}:{sshd_pid}"))
-                
-                kb = [action_row]
-                
-                # Строка кнопок копирования если поддерживается
-                if CopyTextButton:
-                    copy_row = []
-                    if event.get('ip') and event['ip'] != 'WEB_GUI':
-                        copy_row.append(InlineKeyboardButton(text="📋 Скопировать IP", copy_text=CopyTextButton(text=event['ip'])))
-                    if event.get('fingerprint'):
-                        copy_row.append(InlineKeyboardButton(text="📋 Скопировать ключ", copy_text=CopyTextButton(text=event['fingerprint'])))
-                    if copy_row:
-                        kb.append(copy_row)
-                
-                reply_markup = InlineKeyboardMarkup(inline_keyboard=kb)
-                
+
+                reply_markup = build_ssh_alert_keyboard(
+                    target_key,
+                    sshd_pid,
+                    ip=event.get('ip'),
+                    fingerprint=fingerprint,
+                )
+
             await send_alert_to_admins(msg, parse_mode="markdown", reply_markup=reply_markup)
 
     except Exception as e:
@@ -117,106 +208,210 @@ async def handle_auth_log_line(line, vmid):
 
 
 async def monitor_lxc_auth():
-    """Динамический запуск и остановка tailer-ов для авторизаций контейнеров (с поддержкой journalctl)."""
+    """Динамический запуск и остановка tailer-ов для авторизаций контейнеров и всех хостов Proxmox."""
     logging.info("lxc_and_host_authorization_tracking_service_started")
-    
-    # 0. Инициализация tailer-а для самого хоста Proxmox VE (vmid=0)
-    if 0 not in auth_tailers:
-        host_log = None
-        for p in ["/var/log/auth.log", "/var/log/secure"]:
-            if os.path.exists(p):
-                host_log = p
-                break
-                
-        if host_log:
-            host_tailer = LogTailer(host_log, handle_auth_log_line, 0)
-            auth_tailers[0] = host_tailer
-            await host_tailer.start()
-            logging.info("started_file_tracking_host_auth_logs", host_log)
-        else:
-            # Резервный вариант для отключения буферизации в journalctl (в режиме follow логи сбрасываются сразу)
-            cmd = ["stdbuf", "-oL", "journalctl", "-f", "-n", "0"]
-            host_tailer = LogTailer(cmd, handle_auth_log_line, 0)
-            auth_tailers[0] = host_tailer
-            await host_tailer.start()
-            logging.info("host_authorization_log_tracking_via_journalctl")
 
-    while True:
-        try:
-            # Самолечение: если какой-либо тайлер завершил работу, удаляем его для автоперезапуска
-            for vmid in list(auth_tailers.keys()):
-                t = auth_tailers[vmid]
-                if t.task and t.task.done():
-                    logging.warning("auth_monitor_tailer_for_vmid_unexpectedly_terminated", vmid)
-                    auth_tailers.pop(vmid, None)
+    err_streak = 0
+    try:
+        while True:
+            try:
+                # Самолечение: если какой-либо тайлер завершил работу, удаляем его для автоперезапуска
+                for tailer_key in list(auth_tailers.keys()):
+                    t = auth_tailers[tailer_key]
+                    if t.task and t.task.done():
+                        logging.warning("auth_monitor_tailer_for_vmid_unexpectedly_terminated", tailer_key)
+                        auth_tailers.pop(tailer_key, None)
 
-            # Автоматическая инициализация / перезапуск тайлера хоста (vmid=0)
-            if 0 not in auth_tailers:
-                host_log = None
-                for p in ["/var/log/auth.log", "/var/log/secure"]:
-                    if os.path.exists(p):
-                        host_log = p
-                        break
-                if host_log:
-                    host_tailer = LogTailer(host_log, handle_auth_log_line, 0)
-                    auth_tailers[0] = host_tailer
-                    await host_tailer.start()
-                    logging.info("started_file_tracking_host_auth_logs", host_log)
-                else:
-                    cmd = ["stdbuf", "-oL", "journalctl", "-f", "-n", "0"]
-                    host_tailer = LogTailer(cmd, handle_auth_log_line, 0)
-                    auth_tailers[0] = host_tailer
-                    await host_tailer.start()
-                    logging.info("host_authorization_log_tracking_via_journalctl")
+                clients = proxmox_manager.iter_clients()
+                multi = len(clients) > 1
+                desired_keys = set()
 
-            # Получаем список директорий из /var/lib/lxc
-            if not os.path.exists("/var/lib/lxc"):
-                await asyncio.sleep(30)
-                continue
-                
-            lxc_dirs = [d for d in os.listdir("/var/lib/lxc") if d.isdigit()]
-            
-            for d in lxc_dirs:
-                vmid = int(d)
-                state = lxc_state_cache.get(vmid, "stopped")
-                
-                # Если контейнер работает и еще не отслеживается
-                if state == "running" and vmid not in auth_tailers:
-                    # 1. Проверяем наличие классического файла лога auth.log
-                    log_path = find_auth_log_path(vmid)
-                    
-                    if log_path:
-                        # Используем файловый tailer (режим совместимости)
-                        tailer = LogTailer(log_path, handle_auth_log_line, vmid)
-                        auth_tailers[vmid] = tailer
-                        await tailer.start()
-                    else:
-                        # 2. Если файла нет (Debian 12+), стримим логи напрямую через pct exec!
-                        # Проверяем наличие конфигурации контейнера, чтобы не запускать pct exec для удаленных LXC
-                        if os.path.exists("/etc/pve") and not (
-                            os.path.exists(f"/etc/pve/local/lxc/{vmid}.conf") or 
-                            os.path.exists(f"/etc/pve/lxc/{vmid}.conf")
-                        ):
-                            continue
-                        cmd = ["pct", "exec", str(vmid), "--", "stdbuf", "-oL", "journalctl", "-f", "-n", "0"]
-                        tailer = LogTailer(cmd, handle_auth_log_line, vmid)
-                        auth_tailers[vmid] = tailer
-                        await tailer.start()
-                        logging.info("log_file_not_found_started_log", vmid)
-                        
-                # Если контейнер выключен, но tailer активен
-                elif state != "running" and vmid in auth_tailers:
-                    tailer = auth_tailers.pop(vmid)
+                for client in clients:
+                    hlabel = client.display_name if multi else None
+                    hid = client.host_id
+
+                    if client.is_local:
+                        # 1. Хост PVE (vmid=0)
+                        host_key = proxmox_manager.state_key(hid, 0)
+                        desired_keys.add(host_key)
+                        use_host_file = any(
+                            os.path.exists(p) for p in ("/var/log/auth.log", "/var/log/secure")
+                        )
+                        if host_key not in auth_tailers:
+                            host_tailer, log_args = _build_local_host_auth_tailer(hid, hlabel)
+                            auth_tailers[host_key] = host_tailer
+                            await host_tailer.start()
+                            logging.info(*log_args)
+
+                        if use_host_file:
+                            pve_daemon_key = f"{hid}:pvedaemon"
+                            desired_keys.add(pve_daemon_key)
+                            if pve_daemon_key not in auth_tailers:
+                                pve_tailer = _build_local_pvedaemon_tailer(hid, hlabel)
+                                if pve_tailer is not None:
+                                    auth_tailers[pve_daemon_key] = pve_tailer
+                                    await pve_tailer.start()
+
+                        # 2. Локальные LXC контейнеры
+                        if os.path.exists("/var/lib/lxc"):
+                            lxc_dirs = [d for d in os.listdir("/var/lib/lxc") if d.isdigit()]
+                            for d in lxc_dirs:
+                                vmid = int(d)
+                                s_key = proxmox_manager.state_key(hid, vmid)
+                                state = lxc_state_cache.get(s_key, "stopped")
+                                if state == "running":
+                                    desired_keys.add(s_key)
+                                    if s_key not in auth_tailers:
+                                        log_path = find_auth_log_path(vmid)
+                                        if log_path:
+                                            tailer = LogTailer(
+                                                log_path,
+                                                handle_auth_log_line,
+                                                vmid,
+                                                host_id=hid,
+                                                host_label=hlabel,
+                                            )
+                                            auth_tailers[s_key] = tailer
+                                            await tailer.start()
+                                        else:
+                                            if os.path.exists("/etc/pve") and not (
+                                                os.path.exists(f"/etc/pve/local/lxc/{vmid}.conf")
+                                                or os.path.exists(f"/etc/pve/lxc/{vmid}.conf")
+                                            ):
+                                                continue
+                                            cmd = ["pct", "exec", str(vmid), "--", "sh", "-c", _build_lxc_auth_journal_sh()]
+                                            tailer = LogTailer(
+                                                cmd,
+                                                handle_auth_log_line,
+                                                vmid,
+                                                host_id=hid,
+                                                host_label=hlabel,
+                                            )
+                                            auth_tailers[s_key] = tailer
+                                            await tailer.start()
+                                            logging.info("log_file_not_found_started_log", vmid)
+                    elif client.ssh_server:
+                        ssh_ready = None
+
+                        async def _ensure_ssh_ready():
+                            nonlocal ssh_ready
+                            if ssh_ready is None:
+                                ssh_ready = await is_ssh_port_open(
+                                    client.ssh_server["ip"],
+                                    client.ssh_server.get("port", 22),
+                                    timeout=2.0,
+                                )
+                            return ssh_ready
+
+                        # 1. Удаленный хост PVE (vmid=0)
+                        host_key = proxmox_manager.state_key(hid, 0)
+                        desired_keys.add(host_key)
+                        if host_key not in auth_tailers and await _ensure_ssh_ready():
+                            remote_host_sh = (
+                                "if [ -f /var/log/auth.log ]; then exec tail -n 0 -F /var/log/auth.log; "
+                                "elif [ -f /var/log/secure ]; then exec tail -n 0 -F /var/log/secure; "
+                                "elif command -v journalctl >/dev/null 2>&1; then "
+                                "if command -v stdbuf >/dev/null 2>&1; then exec stdbuf -oL journalctl -f -n 0; "
+                                "else exec journalctl -f -n 0; fi; "
+                                "else sleep 300; fi"
+                            )
+                            cmd = get_ssh_base_cmd(client.ssh_server) + ["sh", "-c", remote_host_sh]
+                            host_tailer = LogTailer(
+                                cmd,
+                                handle_auth_log_line,
+                                0,
+                                host_id=hid,
+                                host_label=hlabel,
+                            )
+                            auth_tailers[host_key] = host_tailer
+                            await host_tailer.start()
+                            logging.info("host_authorization_log_tracking_via_journalctl")
+
+                        pve_daemon_key = f"{hid}:pvedaemon"
+                        desired_keys.add(pve_daemon_key)
+                        if pve_daemon_key not in auth_tailers and await _ensure_ssh_ready():
+                            remote_pve_sh = (
+                                "if [ -f /var/log/auth.log ] || [ -f /var/log/secure ]; then "
+                                "if command -v stdbuf >/dev/null 2>&1; then exec stdbuf -oL journalctl -t pvedaemon -f -n 0; "
+                                "elif command -v journalctl >/dev/null 2>&1; then exec journalctl -t pvedaemon -f -n 0; "
+                                "else sleep 300; fi; "
+                                "else sleep 300; fi"
+                            )
+                            pve_cmd = get_ssh_base_cmd(client.ssh_server) + ["sh", "-c", remote_pve_sh]
+                            pve_tailer = LogTailer(
+                                pve_cmd,
+                                handle_auth_log_line,
+                                0,
+                                host_id=hid,
+                                host_label=hlabel,
+                            )
+                            auth_tailers[pve_daemon_key] = pve_tailer
+                            await pve_tailer.start()
+
+                        # 2. Работающие LXC контейнеры на удаленном PVE
+                        remote_lxcs = {
+                            k[1]: st
+                            for k, st in list(lxc_state_cache.items())
+                            if isinstance(k, tuple) and len(k) == 2 and k[0] == hid and int(k[1]) != 0
+                        }
+                        if not remote_lxcs and client.proxmox:
+                            lxcs = await asyncio.to_thread(client.get_all_lxcs)
+                            for vm in (lxcs or []):
+                                vid = int(vm.get("vmid", 0) or 0)
+                                if vid <= 0:
+                                    continue
+                                r_key = proxmox_manager.state_key(hid, vid)
+                                vstate = vm.get("status", "stopped")
+                                vname = vm.get("name", "Unknown")
+                                lxc_name_cache[r_key] = f"[{client.display_name}] {vname}" if multi else vname
+                                lxc_state_cache[r_key] = vstate
+                                remote_lxcs[vid] = vstate
+
+                        for vmid, state in remote_lxcs.items():
+                            if state != "running":
+                                continue
+                            s_key = proxmox_manager.state_key(hid, vmid)
+                            desired_keys.add(s_key)
+                            if s_key not in auth_tailers and await _ensure_ssh_ready():
+                                remote_lxc_sh = (
+                                    f"if [ -f /var/lib/lxc/{vmid}/rootfs/var/log/auth.log ]; then "
+                                    f"exec tail -n 0 -F /var/lib/lxc/{vmid}/rootfs/var/log/auth.log; "
+                                    f"elif [ -f /var/lib/lxc/{vmid}/rootfs/var/log/secure ]; then "
+                                    f"exec tail -n 0 -F /var/lib/lxc/{vmid}/rootfs/var/log/secure; "
+                                    f"else exec pct exec {vmid} -- sh -c '{_build_lxc_auth_journal_sh()}'; fi"
+                                )
+                                cmd = get_ssh_base_cmd(client.ssh_server) + ["sh", "-c", remote_lxc_sh]
+                                tailer = LogTailer(
+                                    cmd,
+                                    handle_auth_log_line,
+                                    vmid,
+                                    host_id=hid,
+                                    host_label=hlabel,
+                                )
+                                auth_tailers[s_key] = tailer
+                                await tailer.start()
+                                logging.info("log_file_not_found_started_log", f"{hid}:{vmid}")
+
+                # Очищаем tailer-ы остановленных/удаленных контейнеров и отключенных хостов
+                for tailer_key in list(auth_tailers.keys()):
+                    if tailer_key not in desired_keys:
+                        tailer = auth_tailers.pop(tailer_key)
+                        await tailer.stop()
+
+                err_streak = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                err_streak += 1
+                logging.error("error_in_authorization_tailers_service", e)
+
+            sleep_sec = 15 if err_streak == 0 else min(15 * (2 ** min(err_streak - 1, 3)), 120)
+            await asyncio.sleep(sleep_sec)
+    finally:
+        for tailer_key in list(auth_tailers.keys()):
+            tailer = auth_tailers.pop(tailer_key, None)
+            if tailer:
+                try:
                     await tailer.stop()
-                    
-            # Очищаем tailer-ы удаленных машин (игнорируя хост с vmid == 0)
-            active_ids = {int(x) for x in lxc_dirs}
-            for vmid in list(auth_tailers.keys()):
-                if vmid != 0 and vmid not in active_ids:
-                    tailer = auth_tailers.pop(vmid)
-                    await tailer.stop()
-                    
-        except Exception as e:
-            logging.error("error_in_authorization_tailers_service", e)
-            
-        await asyncio.sleep(15)
+                except Exception:
+                    pass

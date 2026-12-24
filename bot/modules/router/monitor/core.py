@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from core.config import settings
+from core.sentinel_core_bridge import apply_runtime_core_config
 from .ssh_workers import monitor_router_conntrack, monitor_router_syslog
 
 async def monitor_router_connections():
@@ -9,6 +10,8 @@ async def monitor_router_connections():
     
     if not settings.router_monitor_enable:
         return
+
+    apply_runtime_core_config(settings)
         
     if mode == 'conntrack':
         await monitor_router_conntrack()

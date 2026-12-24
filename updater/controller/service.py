@@ -19,7 +19,7 @@ from ..core.common import (
     log_info,
     log_success,
     log_warn,
-    run_command,
+    reload_enable_restart_systemd,
 )
 
 
@@ -60,19 +60,7 @@ class ServiceManager:
             except Exception as e:
                 log_warn(f"Не удалось обновить unit-файл {self.systemd_target}: {e}")
 
-        try:
-            run_command(["systemctl", "daemon-reload"], check=False, timeout=10.0)
-            run_command(["systemctl", "enable", self.SERVICE_NAME], check=False, timeout=10.0)
-            res = run_command(["systemctl", "restart", self.SERVICE_NAME], check=False, timeout=25.0)
-            if res.returncode == 0:
-                log_success(f"Служба {BOLD}{self.SERVICE_NAME}.service{RESET} успешно перезапущена!")
-                return True
-            else:
-                log_error(f"Не удалось перезапустить службу {self.SERVICE_NAME}.service")
-                return False
-        except Exception as e:
-            log_error(f"Ошибка управления службой systemd: {e}")
-            return False
+        return reload_enable_restart_systemd(self.SERVICE_NAME)
 
     def stream_live_logs(self) -> None:
         """Attaches to live journalctl log stream until interrupted by user (Ctrl+C)."""

@@ -3,10 +3,11 @@ import html
 import asyncio
 from aiogram import Router, types, F
 from aiogram.filters.command import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from aiogram.types import CallbackQuery
 from core.config import settings
-from core.messages.i18n import _
-from core.sender import send_rich_message, edit_rich_message
+from core.messages.keyboards import get_button_text
+from core.navigation import build_inline_nav_markup
+from core.sender import send_rich_message, edit_rich_message, safe_callback_answer
 
 router = Router(name="core_status_router")
 
@@ -22,16 +23,34 @@ def is_task_running(task_name: str) -> bool:
 
 async def get_system_status_text() -> str:
     from core.messages.nodes import get_system_status_table
-    from modules.proxmox.api import proxmox
-    
+    from modules.proxmox.api import proxmox_manager
+
     pve_configured = False
     pve_error = None
     pve_nodes = None
-    
+
     try:
-        if proxmox.proxmox:
+        clients = proxmox_manager.iter_clients()
+        active_clients = [c for c in clients if c.proxmox]
+        if active_clients:
             pve_configured = True
-            pve_nodes = proxmox.get_nodes()
+            multi = len(active_clients) > 1
+            results = await asyncio.gather(
+                *(asyncio.to_thread(c.get_nodes) for c in active_clients),
+                return_exceptions=True,
+            )
+            pve_nodes = []
+            for c, res in zip(active_clients, results):
+                if isinstance(res, Exception):
+                    pve_error = str(res)
+                    continue
+                for n in (res or []):
+                    node_copy = dict(n)
+                    if multi:
+                        node_copy['node'] = f"[{c.display_name}] {node_copy.get('node', 'unknown')}"
+                    pve_nodes.append(node_copy)
+            if pve_nodes:
+                pve_error = None
     except Exception as e:
         pve_error = str(e)
         
@@ -101,10 +120,11 @@ async def get_system_status_text() -> str:
 @router.message(Command("status"))
 async def cmd_status(message: types.Message):
     response_text = await get_system_status_text()
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=_("keyboards", "btn_refresh_status"), callback_data="status_check")],
-        [InlineKeyboardButton(text=_("keyboards", "btn_back_to_menu"), callback_data="main_menu")]
-    ])
+    kb = build_inline_nav_markup(
+        refresh_cb="status_check",
+        refresh_text=get_button_text("btn_refresh_status"),
+        refresh_style="primary",
+    )
     await send_rich_message(
         chat_id=message.chat.id,
         text=response_text,
@@ -114,11 +134,11 @@ async def cmd_status(message: types.Message):
 @router.callback_query(F.data == "status_check")
 async def callback_status_check(callback: CallbackQuery):
     response_text = await get_system_status_text()
-    
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=_("keyboards", "btn_refresh_status"), callback_data="status_check")],
-        [InlineKeyboardButton(text=_("keyboards", "btn_back_to_menu"), callback_data="main_menu")]
-    ])
+    kb = build_inline_nav_markup(
+        refresh_cb="status_check",
+        refresh_text=get_button_text("btn_refresh_status"),
+        refresh_style="primary",
+    )
     
     try:
         if callback.message:
@@ -129,13 +149,7 @@ async def callback_status_check(callback: CallbackQuery):
                 reply_markup=kb
             )
     except Exception as e:
-        if "message is not modified" in str(e).lower():
-            pass
-        else:
-            logging.error("error_showing_systems_status", e)
+        logging.error("error_showing_systems_status", e)
     finally:
-        try:
-            await callback.answer()
-        except Exception:
-            pass
+        await safe_callback_answer(callback)
 

@@ -40,6 +40,7 @@ async def test_unban_local_ip():
     
     # 1. Добавляем запись в БД и активную задачу
     await execute_write("DELETE FROM temp_bans")
+    await execute_write("DELETE FROM bot_state WHERE key = 'banned_ssh_keys'")
     await execute_write(
         "INSERT INTO temp_bans (server_ip, dst_ip, expire_time) VALUES (?, ?, ?)",
         ("local", "192.168.1.99", "2026-05-25T12:00:00")
@@ -48,25 +49,26 @@ async def test_unban_local_ip():
     mock_task = MagicMock()
     active_local_blocks["192.168.1.99"] = mock_task
     
-    # 2. Вызываем unban_local_ip с моканьем subprocess
+    # 2. Вызываем unban_local_ip с моканьем subprocess_exec
     mock_proc = AsyncMock()
-    mock_proc.wait = AsyncMock(return_value=0)
-    
-    with patch('asyncio.create_subprocess_shell', return_value=mock_proc) as mock_shell:
+    mock_proc.communicate = AsyncMock(return_value=(b"", b""))
+    mock_proc.returncode = 0
+
+    with patch('asyncio.create_subprocess_exec', return_value=mock_proc) as mock_exec:
         success, desc = await unban_local_ip("192.168.1.99")
-        
+
         assert success is True
         assert "Блокировка на хосте Proxmox снята" in desc
         # Задача должна быть отменена и удалена из памяти
         mock_task.cancel.assert_called_once()
         assert "192.168.1.99" not in active_local_blocks
-        
-        # subprocess_shell должен быть вызван для удаления из OUTPUT и FORWARD
-        assert mock_shell.call_count == 2
-        calls = [call[0][0] for call in mock_shell.call_args_list]
-        assert any("iptables -D OUTPUT -d 192.168.1.99" in c for c in calls)
-        assert any("iptables -D FORWARD -d 192.168.1.99" in c for c in calls)
-        
+
+        # create_subprocess_exec должен быть вызван для OUTPUT и FORWARD без shell
+        assert mock_exec.call_count == 2
+        cmd_strs = [" ".join(str(x) for x in call[0]) for call in mock_exec.call_args_list]
+        assert any("iptables -D OUTPUT -d 192.168.1.99" in c for c in cmd_strs)
+        assert any("iptables -D FORWARD -d 192.168.1.99" in c for c in cmd_strs)
+
         # Запись в БД должна быть удалена
         row = await execute_read_one("SELECT * FROM temp_bans WHERE dst_ip = ?", ("192.168.1.99",))
         assert row is None
@@ -77,6 +79,7 @@ async def test_unban_remote_ip():
     from core.db import execute_write, execute_read_one
     
     await execute_write("DELETE FROM temp_bans")
+    await execute_write("DELETE FROM bot_state WHERE key = 'banned_ssh_keys'")
     await execute_write(
         "INSERT INTO temp_bans (server_ip, dst_ip, expire_time) VALUES (?, ?, ?)",
         ("198.51.100.42", "192.168.1.99", "2026-05-25T12:00:00")
@@ -111,6 +114,7 @@ async def test_render_ban_center_empty():
     from core.db import execute_write
     
     await execute_write("DELETE FROM temp_bans")
+    await execute_write("DELETE FROM bot_state WHERE key = 'banned_ssh_keys'")
     
     text, reply_markup = await render_ban_center(None)
     assert "Активных блокировок в системе нет" in text
@@ -125,6 +129,7 @@ async def test_render_ban_center_active():
     import datetime
     
     await execute_write("DELETE FROM temp_bans")
+    await execute_write("DELETE FROM bot_state WHERE key = 'banned_ssh_keys'")
     
     # Добавляем будущий бан и прошедший бан
     future_time = (datetime.datetime.now() + datetime.timedelta(minutes=30)).isoformat()
@@ -160,6 +165,7 @@ async def test_render_ban_center_with_ssh_keys():
     from core.db import execute_write, set_state
     
     await execute_write("DELETE FROM temp_bans")
+    await execute_write("DELETE FROM bot_state WHERE key = 'banned_ssh_keys'")
     
     mock_banned_keys = [{
         "id": "testkey1",
@@ -230,9 +236,8 @@ async def test_process_ban_center_unbankey_success():
         banned = await get_state("banned_ssh_keys", [])
         assert len(banned) == 0
         
-        # Проверяем уведомления
-        mock_callback.answer.assert_any_call("⏳ Восстановление ключа...", show_alert=False)
-        mock_callback.answer.assert_any_call("🟢 SSH-ключ успешно восстановлен!", show_alert=True)
+        # Проверяем уведомление (строго один финальный answer без преждевременного show_alert=False)
+        mock_callback.answer.assert_called_once_with("🟢 SSH-ключ успешно восстановлен!", show_alert=True)
         mock_message.edit_text.assert_called_once()
 
 
@@ -243,6 +248,7 @@ async def test_render_ban_center_with_reasons():
     import datetime
 
     await execute_write("DELETE FROM temp_bans")
+    await execute_write("DELETE FROM bot_state WHERE key = 'banned_ssh_keys'")
     future_time = (datetime.datetime.now() + datetime.timedelta(minutes=30)).isoformat()
     
     await execute_write(
@@ -262,6 +268,7 @@ async def test_render_ban_center_with_login_bans():
     from core.db import execute_write
     
     await execute_write("DELETE FROM temp_bans")
+    await execute_write("DELETE FROM bot_state WHERE key = 'banned_ssh_keys'")
     
     # Мокаем spectre_manager.panels
     mock_panel = MagicMock()

@@ -49,8 +49,9 @@ def _get_locale_dict(lang: str, namespace: str) -> dict:
     return trans
 
 class Translator:
-    def __init__(self, lang: str = "ru"):
-        self._lang = self._normalize_lang(lang)
+    def __init__(self, lang: str = None):
+        self._fixed_lang = self._normalize_lang(lang) if lang is not None else None
+        self._explicit_lang = None
         self._cache = _STATIC_LOCALE_MODULES
 
     @staticmethod
@@ -59,11 +60,20 @@ class Translator:
         return clean_lang if clean_lang in ALLOWED_LOCALES else "ru"
 
     def get_lang(self) -> str:
-        return self._lang
+        if self._fixed_lang is not None:
+            return self._fixed_lang
+        if self._explicit_lang is not None:
+            return self._explicit_lang
+        return self._normalize_lang(getattr(settings, "bot_language", "ru"))
 
     def set_lang(self, lang: str) -> str:
-        self._lang = self._normalize_lang(lang)
-        return self._lang
+        normalized = self._normalize_lang(lang)
+        if self._fixed_lang is not None:
+            self._fixed_lang = normalized
+            return normalized
+        settings_lang = self._normalize_lang(getattr(settings, "bot_language", "ru"))
+        self._explicit_lang = None if normalized == settings_lang else normalized
+        return self.get_lang()
 
     def clear_cache(self) -> None:
         self._cache.clear()
@@ -71,15 +81,16 @@ class Translator:
     def get(self, namespace: str, key: str, default: str = None, **kwargs) -> str:
         if not namespace or not namespace.isidentifier():
             return default if default is not None else f"{namespace}:{key}"
-        
-        trans_dict = _get_locale_dict(self._lang, namespace)
+
+        active_lang = self.get_lang()
+        trans_dict = _get_locale_dict(active_lang, namespace)
         val = trans_dict.get(key)
-        if val is None and self._lang != "en":
+        if val is None and active_lang != "en":
             val = _get_locale_dict("en", namespace).get(key)
-        
+
         if val is None:
             return default if default is not None else f"{namespace}:{key}"
-            
+
         if kwargs:
             try:
                 # Format string with keyword arguments
@@ -89,8 +100,8 @@ class Translator:
                 return val
         return val
 
-# Instantiate global translator based on settings
-translator = Translator(getattr(settings, "bot_language", "ru"))
+# Instantiate global translator dynamically linked to settings.bot_language
+translator = Translator()
 
 def set_current_locale(lang: str):
     translator.set_lang(lang)
@@ -100,3 +111,13 @@ def get_current_locale() -> str:
 
 def _(namespace: str, key: str, default: str = None, **kwargs) -> str:
     return translator.get(namespace, key, default, **kwargs)
+
+
+def get_all_locale_values(namespace: str, key: str) -> set[str]:
+    """Returns all localized variants of (namespace, key) across all supported locales."""
+    values: set[str] = set()
+    for lang in ALLOWED_LOCALES:
+        val = _get_locale_dict(lang, namespace).get(key)
+        if isinstance(val, str) and val:
+            values.add(val)
+    return values

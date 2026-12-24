@@ -28,8 +28,11 @@ cleanup_updater_processes() {
 trap cleanup_updater_processes EXIT INT TERM HUP
 
 # 2. Configure Git safe directory and non-interactive authentication
-git config --global --add safe.directory "$SCRIPT_DIR" 2>/dev/null || true
-git config --global --add safe.directory "*" 2>/dev/null || true
+if command -v git &>/dev/null; then
+    if ! git config --global --get-all safe.directory 2>/dev/null | grep -Fxq "$SCRIPT_DIR"; then
+        git config --global --add safe.directory "$SCRIPT_DIR" 2>/dev/null || true
+    fi
+fi
 export GIT_TERMINAL_PROMPT=0
 export GIT_ASKPASS=""
 

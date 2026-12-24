@@ -418,6 +418,50 @@ translation = {
     "timeline_disconnect": "🔴 [{timestamp}] Отключение {ip} — {duration}",
     "duration_sec": "{val} сек",
     "duration_min_sec": "{min} мин {sec} сек",
-    "duration_hour_min": "{hour} ч {min} мин"
+    "duration_hour_min": "{hour} ч {min} мин",
+    "geo_label": "🗺️ Гео",
+    "isp_label": "🏢 Провайдер",
+    "geo_unknown": "Неизвестно",
+    "uptime_format": "{days}д {hours}ч {minutes}м",
+    "btn_block_ip": "❌ Запретить и заблокировать",
+    "btn_unban_audit": "🔓 Разблокировать",
+    "btn_ctrl_term_sess": "❌ Сбросить сессию",
+    "btn_ctrl_reset_pwd": "🔑 Сбросить пароль",
+    "auto_backup_caption": "📥 <b>Автоматический бэкап Spectre Panel</b>\nСервер: <code>{name}</code>",
+    "tg_2fa_warning_marker": "\n\n⚠️ Вы уверены?",
+    "invalid_data_format_alert": "Ошибка формата данных",
+    "panel_not_found_alert": "Панель управления не найдена",
+    "request_error_fallback": "Ошибка запроса",
+    "ip_blocked_msg": (
+        "🛑 <b>Соединение с IP заблокировано!</b>\n\n"
+        "👤 <b>Пользователь:</b> <code>{username}</code>\n"
+        "📍 <b>IP адрес:</b> <code>{ip}</code>\n\n"
+        "<i>IP занесен в черный список файрвола, активные соединения на всех ядрах (Xray, Hysteria 2, Sing-box) принудительно сброшены.</i>"
+    ),
+    "ip_blocked_toast": "IP-адрес успешно заблокирован!",
+    "ip_block_failed_toast": "Не удалось заблокировать IP: {err}",
+    "ip_approved_msg": (
+        "✅ <b>Соединение разрешено</b>\n\n"
+        "👤 <b>Пользователь:</b> <code>{username}</code>\n"
+        "📍 <b>IP адрес:</b> <code>{ip}</code>\n\n"
+        "<i>IP-адрес подтвержден как доверенный.</i>"
+    ),
+    "allow_ip_usage": (
+        "<b>Использование:</b> <code>/allow_ip &lt;email&gt; &lt;ip&gt;</code>\n"
+        "Пример: <code>/allow_ip Den_double_v2 198.51.100.1</code>"
+    ),
+    "no_panels_connected": "❌ Панели управления не подключены к контроллеру.",
+    "allow_ip_success": "✅ <b>IP {ip} успешно привязан/одобрен для <code>{username}</code>!</b>",
+    "allow_ip_failed": "❌ Не удалось обновить разрешенные IP на панелях.",
+    "top_period_month_keyword": "месяц",
+    "mgr_connection_error": "Ошибка соединения",
+    "mgr_status_banned": "🟢 <b>Заблокирован</b>",
+    "mgr_status_unbanned": "🟢 <b>Разблокирован</b>",
+    "mgr_status_success": "🟢 <b>Успешно</b>",
+    "mgr_status_not_required": "⚪ <b>Не требуется</b>",
+    "mgr_client_missing_note": " <i>(Клиент отсутствует)</i>",
+    "mgr_status_error": "🔴 <b>Ошибка</b>",
+    "mgr_action_detail_line": "  • <b>{panel_name}</b>: {status_text} <i>({msg})</i>",
+    "mgr_action_missing_line": "  • <b>{panel_name}</b>: {status_text}{missing_note}",
 }
 

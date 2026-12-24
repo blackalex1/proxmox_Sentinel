@@ -15,8 +15,10 @@ from core.runtime_state import (
 lxc_auth_history = defaultdict(lambda: deque(maxlen=100))
 lxc_traffic_history = defaultdict(lambda: deque(maxlen=100))
 
+from core.messages.proxmox import get_proxmox_btn_text
+
 # Кэши для быстрого поиска метаданных без спама в Proxmox API
-lxc_name_cache = {0: "Хост Proxmox VE"}        # vmid -> name
+lxc_name_cache = {0: get_proxmox_btn_text("host_label_default")}        # vmid -> name
 lxc_state_cache = {0: "running"}       # vmid -> state (running/stopped)
 
 # Список активных наблюдателей за авторизациями (vmid -> LogTailer)

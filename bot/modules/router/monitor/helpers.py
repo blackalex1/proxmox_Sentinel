@@ -6,6 +6,9 @@ import core.sys_utils as _sys_utils
 from core.sys_utils import get_host_local_ips, is_local_bot_process
 
 
+from core.firewall_common import extract_host_ip
+
+
 async def check_is_bot_or_admin(src_ip, src_port, dst_host=None, dst_port=None):
     """Проверяет, является ли отправитель доверенным (администратором или легитимным процессом бота на хосте)."""
     try:
@@ -38,21 +41,33 @@ async def check_is_bot_or_admin(src_ip, src_port, dst_host=None, dst_port=None):
     except Exception:
         pass
 
-    if dst_host and dst_port:
-        host_ips = get_host_local_ips()
-        is_bot_source = (
-            src_ip in host_ips
-            or src_ip in ("127.0.0.1", "::1")
-            or (settings.proxmox_host and src_ip in settings.proxmox_host)
-        )
-        if is_bot_source:
-            if dst_host == settings.router_ssh_host and dst_port == settings.router_ssh_port:
-                return True
-            remote_ips = settings.get_remote_server_ips()
-            if dst_host in remote_ips and dst_port == 22:
-                return True
+    host_ips = get_host_local_ips()
+    pve_ips = set(settings.get_proxmox_host_ips())
+    is_local_source = (
+        src_ip in host_ips
+        or src_ip in ("127.0.0.1", "::1")
+        or src_ip in pve_ips
+    )
 
-    if src_port and await is_local_bot_process(src_port):
+    if dst_host and dst_port and is_local_source:
+        if dst_host == settings.router_ssh_host and int(dst_port) == int(settings.router_ssh_port):
+            return True
+        dst_port_int = int(dst_port)
+        for srv in settings.get_remote_servers():
+            srv_ip = srv.get("ip") if isinstance(srv, dict) else getattr(srv, "ip", None)
+            srv_port = int((srv.get("port", 22) if isinstance(srv, dict) else getattr(srv, "port", 22)) or 22)
+            if srv_ip and dst_host == srv_ip and dst_port_int == srv_port:
+                return True
+        for host_cfg in settings.get_proxmox_hosts():
+            pve_ssh_ip = extract_host_ip(host_cfg.get("ssh_host") or host_cfg.get("host"))
+            pve_ssh_port = int(host_cfg.get("ssh_port") or 22)
+            if pve_ssh_ip and dst_host == pve_ssh_ip and dst_port_int == pve_ssh_port:
+                return True
+        remote_ips = settings.get_remote_server_ips()
+        if dst_host in remote_ips and dst_port_int == 22:
+            return True
+
+    if src_port and is_local_source and await is_local_bot_process(src_port):
         return True
 
     return False

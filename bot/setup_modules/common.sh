@@ -79,6 +79,31 @@ setup_install_proxy() {
     fi
 }
 
+set_env_var() {
+    local var_name="$1"
+    local var_val="$2"
+    local target_file="${3:-${ENV_FILE}}"
+    local tmp_file="${target_file}.tmp.$$"
+
+    touch "${target_file}"
+    : > "$tmp_file"
+    local found=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ ^${var_name}= ]]; then
+            printf "%s=%s\n" "${var_name}" "${var_val}" >> "$tmp_file"
+            found=1
+        else
+            printf "%s\n" "$line" >> "$tmp_file"
+        fi
+    done < "${target_file}"
+
+    if [ $found -eq 0 ]; then
+        printf "%s=%s\n" "${var_name}" "${var_val}" >> "$tmp_file"
+    fi
+
+    mv "$tmp_file" "${target_file}"
+}
+
 # Функция для интерактивного опроса переменной
 prompt_var() {
     local var_name=$1
@@ -101,33 +126,16 @@ prompt_var() {
         print_lang "   ${CYAN}[Текущее значение / По умолчанию: ${YELLOW}${current_val}${CYAN}]${NC}" "   ${CYAN}[Current Value / Default: ${YELLOW}${current_val}${CYAN}]${NC}"
     fi
     if [ "${INSTALL_LANG}" = "ru" ]; then
-        read -rp "   Введите значение (нажмите Enter для сохранения текущего): " user_input
+        read -rp "   Введите значение (нажмите Enter для сохранения текущего): " user_input || true
     else
-        read -rp "   Enter value (press Enter to keep current): " user_input
+        read -rp "   Enter value (press Enter to keep current): " user_input || true
     fi
 
     if [ -z "${user_input}" ]; then
         user_input="${current_val}"
     fi
 
-    local tmp_file="${ENV_FILE}.tmp"
-    touch "${ENV_FILE}"
-    > "$tmp_file"
-    local found=0
-    while IFS= read -r line || [ -n "$line" ]; do
-        if [[ "$line" =~ ^${var_name}= ]]; then
-            printf "%s\n" "${var_name}=${user_input}" >> "$tmp_file"
-            found=1
-        else
-            printf "%s\n" "$line" >> "$tmp_file"
-        fi
-    done < "${ENV_FILE}"
-
-    if [ $found -eq 0 ]; then
-        printf "%s\n" "${var_name}=${user_input}" >> "$tmp_file"
-    fi
-
-    mv "$tmp_file" "${ENV_FILE}"
+    set_env_var "${var_name}" "${user_input}" "${ENV_FILE}"
     print_lang "   ${GREEN}✓ Успешно сохранено: ${var_name}=${user_input}${NC}" "   ${GREEN}✓ Successfully saved: ${var_name}=${user_input}${NC}"
 }
 
@@ -156,10 +164,10 @@ prompt_bool() {
 
     if [ "${INSTALL_LANG}" = "ru" ]; then
         echo -e "\n${BLUE}👉 ${prompt_text} (y/n) [по умолчанию: ${default_yn}]${NC}"
-        read -rp "   Введите значение (y/n): " user_input
+        read -rp "   Введите значение (y/n): " user_input || true
     else
         echo -e "\n${BLUE}👉 ${prompt_text} (y/n) [default: ${default_yn}]${NC}"
-        read -rp "   Enter value (y/n): " user_input
+        read -rp "   Enter value (y/n): " user_input || true
     fi
 
     if [ -z "${user_input}" ]; then
@@ -173,11 +181,6 @@ prompt_bool() {
         final_val="True"
     fi
 
-    # Для булевых значений sed полностью безопасен
-    if grep -q "^${var_name}=" "${ENV_FILE}"; then
-        sed -i "s/^${var_name}=.*/${var_name}=${final_val}/" "${ENV_FILE}"
-    else
-        echo "${var_name}=${final_val}" >> "${ENV_FILE}"
-    fi
+    set_env_var "${var_name}" "${final_val}" "${ENV_FILE}"
     print_lang "   ${GREEN}✓ Успешно сохранено: ${var_name}=${final_val}${NC}" "   ${GREEN}✓ Successfully saved: ${var_name}=${final_val}${NC}"
 }

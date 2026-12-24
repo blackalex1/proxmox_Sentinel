@@ -12,6 +12,8 @@ SENSITIVE_PATTERNS = [
     (re.compile(r'(?i)(bearer\s+)([A-Za-z0-9_\-\.]{10,})'), r'\1[REDACTED_TOKEN]'),
     (re.compile(r'(?i)(password\s*=\s*)([^\s;&]+)'), r'\1[REDACTED_PASSWORD]'),
     (re.compile(r'(?i)(bot_token\s*=\s*)([^\s;&]+)'), r'\1[REDACTED_BOT_TOKEN]'),
+    (re.compile(r'(?i)(["\']?(?:proxmox_token_secret|token_secret)["\']?\s*[:=]\s*["\']?)([^\s;&"\',\}]+)'), r'\1[REDACTED_SECRET]'),
+    (re.compile(r'(?i)((?:api_token|deck_api_token|router_ssh_pass|ssh_pass)\s*[:=]\s*["\']?)([^\s;&"\',\}]+)'), r'\1[REDACTED_SECRET]'),
     (re.compile(r'(-----BEGIN [A-Z ]+ PRIVATE KEY-----)[\s\S]*?(-----END [A-Z ]+ PRIVATE KEY-----)'), r'\1\n[REDACTED_PRIVATE_KEY]\n\2'),
     (re.compile(r'(\b\d{9,11}:[A-Za-z0-9_-]{35}\b)'), r'[REDACTED_TELEGRAM_TOKEN]')
 ]
@@ -36,12 +38,32 @@ class DeckBroadcaster:
     """
     def __init__(self, max_alerts: int = 100):
         self._active_clients: set[web.WebSocketResponse] = set()
+        self._pending_slots: int = 0
         self._alerts_history: collections.deque = collections.deque(maxlen=max_alerts)
         self._lock = asyncio.Lock()
 
     @property
     def client_count(self) -> int:
         return len(self._active_clients)
+
+    async def acquire_slot(self, max_clients: int) -> bool:
+        async with self._lock:
+            if len(self._active_clients) + self._pending_slots >= max_clients:
+                return False
+            self._pending_slots += 1
+            return True
+
+    async def release_pending_slot(self) -> None:
+        async with self._lock:
+            if self._pending_slots > 0:
+                self._pending_slots -= 1
+
+    async def register_acquired(self, ws: web.WebSocketResponse) -> None:
+        async with self._lock:
+            if self._pending_slots > 0:
+                self._pending_slots -= 1
+            self._active_clients.add(ws)
+            logging.info(f"[Deck API] Client connected. Total active clients: {len(self._active_clients)}")
 
     async def register(self, ws: web.WebSocketResponse) -> None:
         async with self._lock:

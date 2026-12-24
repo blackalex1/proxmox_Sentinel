@@ -1,7 +1,29 @@
 # bot/core/messages/traffic.py
 """Шаблоны сообщений для IPS, сетевых атак и трафика на GFM Markdown с поддержкой i18n."""
 
+import html
 from core.messages.i18n import _
+
+
+def get_traffic_text(key: str, **kwargs) -> str:
+    """Возвращает локализованный текст или подпись кнопки из namespace `traffic`."""
+    return _("traffic", key, **kwargs)
+
+
+def is_unusual_port_label(label: str) -> bool:
+    """Определяет, относится ли метка угрозы к нетипичному исходящему порту."""
+    low = (label or "").lower()
+    return "нетипичный" in low or "unusual" in low
+
+
+def get_local_storm_alert(vmid, container_name) -> str:
+    """Возвращает алерт о шторме сетевой активности в LXC."""
+    return _(
+        "traffic",
+        "local_storm_alert",
+        vmid=html.escape(str(vmid)),
+        container_name=html.escape(str(container_name)),
+    )
 
 def get_ips_investigation_success_alert(xray_client, tunnel_email, target_panel_name, server_ip, dst_ip, dpt, block_details_str, unblock_details_str, timestamp, inbound_tag=None):
     inbound_display = f", Inbound: {inbound_tag}" if inbound_tag else ""
@@ -62,11 +84,27 @@ def get_ips_process_killed_alert(server_ip, proc_name, killed_pid, proto, src, s
     )
 
 def get_ips_process_warning_alert(server_ip, proc_name, proto, src, spt, dst, dpt, timestamp):
-    proc_info = _("traffic", "proc_info_tmpl", proc_name=proc_name) if proc_name else ""
+    proc_display = html.escape(str(proc_name)) if proc_name else _("traffic", "proc_unknown")
     return _(
         "traffic", "ips_process_warning_alert",
         server_ip=server_ip, proto=proto, src=src, spt=spt,
-        dst=dst, dpt=dpt, proc_info=proc_info, timestamp=timestamp
+        dst=dst, dpt=dpt, proc_display=proc_display, timestamp=timestamp
+    )
+
+
+def get_ips_vps_suspicious_alert(server_ip, label, desc, direction, proto, src, spt, dst, dpt, timestamp):
+    return _(
+        "traffic", "ips_vps_suspicious_alert",
+        server_ip=html.escape(str(server_ip)),
+        label=html.escape(str(label)),
+        desc=html.escape(str(desc or "")),
+        direction=html.escape(str(direction)),
+        proto=html.escape(str(proto)),
+        src=html.escape(str(src)),
+        spt=spt,
+        dst=html.escape(str(dst)),
+        dpt=dpt,
+        timestamp=timestamp,
     )
 
 def get_local_traffic_alert(title, desc_with_client, vmid, container_name, label, proto, direction, src, spt, dst, dpt, real_client_ip, xray_client_email, block_details_list, timestamp, inbound_tag=None):
@@ -79,6 +117,9 @@ def get_local_traffic_alert(title, desc_with_client, vmid, container_name, label
         clean_h1 = _("traffic", "local_h1_critical")
     elif "ПОДОЗРИТЕЛЬНАЯ АКТИВНОСТЬ" in title or "SUSPICIOUS" in title or "Warning" in title:
         clean_h1 = _("traffic", "local_h1_warning")
+
+    desc_clean = str(desc_with_client or "").strip()
+    desc_blockquote = f"<blockquote>{desc_clean}</blockquote>" if desc_clean else ""
 
     vpn_ip_row = ""
     if real_client_ip and real_client_ip != src:
@@ -101,10 +142,10 @@ def get_local_traffic_alert(title, desc_with_client, vmid, container_name, label
 
     return _(
         "traffic", "local_traffic_alert",
-        clean_h1=clean_h1, title=title, desc_with_client=desc_with_client,
-        vmid=vmid, container_name=container_name, label=label,
+        clean_h1=clean_h1, vmid=vmid, container_name=container_name, label=label,
         proto=proto, direction_text=direction_text, src=src, spt=spt,
-        dst=dst, dpt=dpt, vpn_ip_row=vpn_ip_row, vpn_client_row=vpn_client_row,
+        dst=dst, dpt=dpt, desc_blockquote=desc_blockquote,
+        vpn_ip_row=vpn_ip_row, vpn_client_row=vpn_client_row,
         vpn_inbound_row=vpn_inbound_row,
         block_details_block=block_details_block, timestamp=timestamp
     )

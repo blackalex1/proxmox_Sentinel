@@ -7,17 +7,24 @@ from aiogram import Router, types, F
 from aiogram.types import CallbackQuery
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.exceptions import TelegramBadRequest
 
-from core.config import settings, base_dir
-ANSIBLE_PLAYBOOKS_DIR = settings.ansible_playbooks_dir or os.path.join(base_dir, 'ansible')
-from modules.ansible.keyboards import get_ansible_main_keyboard, get_ansible_dynamic_host_keyboard
+from core.config import settings
+from core.runtime_state import get_ansible_reboot_session
+from core.sender import edit_rich_message, safe_callback_answer, safe_edit_text
+from core.task_registry import spawn_background_task
+from modules.ansible.keyboards import (
+    build_ansible_reboot_rich_message,
+    get_ansible_dynamic_host_keyboard,
+    get_ansible_main_keyboard,
+    get_ansible_reboot_keyboard,
+)
 from modules.ansible.inventory import generate_ansible_hosts_ini
-from modules.ansible.executor import execute_ansible_playbook
+from modules.ansible.executor import execute_ansible_playbook, run_reboot_hosts_for_session
 from core.messages.ansible import (
     get_ansible_missing_dir_text,
     get_ansible_playbooks_menu_text,
     get_ansible_ask_host_text,
+    get_ansible_text,
 )
 
 
@@ -30,85 +37,58 @@ class AnsibleState(StatesGroup):
 @router.callback_query(F.data == "ansible_main")
 async def process_ansible_main(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    
-    # Импортируем и вызываем автоматическое наполнение hosts.ini
-    generate_ansible_hosts_ini(ANSIBLE_PLAYBOOKS_DIR)
-    
-    if not ANSIBLE_PLAYBOOKS_DIR or not os.path.exists(ANSIBLE_PLAYBOOKS_DIR):
-        missing_msg = get_ansible_missing_dir_text(ANSIBLE_PLAYBOOKS_DIR or "")
-        try:
-            await callback.message.edit_text(
-                missing_msg,
-                parse_mode="HTML",
-                reply_markup=get_ansible_main_keyboard()
-            )
-        except TelegramBadRequest as e:
-            if "there is no text in the message to edit" in str(e):
-                await callback.message.delete()
-                await callback.message.answer(
-                    missing_msg,
-                    parse_mode="HTML",
-                    reply_markup=get_ansible_main_keyboard()
-                )
-            elif "message is not modified" not in str(e):
-                raise e
+    playbooks_dir = settings.get_ansible_playbooks_dir()
+
+    # Импортируем и вызываем автоматическое наполнение hosts.ini без блокировки event loop
+    await asyncio.to_thread(generate_ansible_hosts_ini, playbooks_dir)
+
+    if not playbooks_dir or not os.path.exists(playbooks_dir):
+        missing_msg = get_ansible_missing_dir_text(playbooks_dir or "")
+        await safe_edit_text(
+            callback.message,
+            missing_msg,
+            reply_markup=get_ansible_main_keyboard(),
+            recreate_on_no_text=True,
+        )
         await callback.answer()
         return
-        
+
     menu_msg = get_ansible_playbooks_menu_text()
-    try:
-        await callback.message.edit_text(
-            menu_msg,
-            parse_mode="HTML",
-            reply_markup=get_ansible_main_keyboard()
-        )
-    except TelegramBadRequest as e:
-        if "message is not modified" not in str(e):
-            if "there is no text in the message to edit" in str(e):
-                await callback.message.delete()
-                await callback.message.answer(
-                    menu_msg,
-                    parse_mode="HTML",
-                    reply_markup=get_ansible_main_keyboard()
-                )
-            else:
-                raise e
+    await safe_edit_text(
+        callback.message,
+        menu_msg,
+        reply_markup=get_ansible_main_keyboard(),
+        recreate_on_no_text=True,
+    )
     await callback.answer()
 
 @router.callback_query(F.data.startswith("ansible_run_"), F.data != "ansible_run_selected")
 async def ask_for_host(callback: CallbackQuery, state: FSMContext):
     clean_name = callback.data.removeprefix("ansible_run_")
-    
-    files = glob.glob(os.path.join(ANSIBLE_PLAYBOOKS_DIR, "*.yml")) + glob.glob(os.path.join(ANSIBLE_PLAYBOOKS_DIR, "*.yaml"))
+    playbooks_dir = settings.get_ansible_playbooks_dir()
+
+    files = glob.glob(os.path.join(playbooks_dir, "*.yml")) + glob.glob(os.path.join(playbooks_dir, "*.yaml"))
     playbook_path = next((f for f in files if os.path.basename(f)[:50] == clean_name and os.path.basename(f) != "reboot_server.yml"), None)
-            
+
     if not playbook_path or not os.path.exists(playbook_path):
-        await callback.answer("Файл плейбука не найден!", show_alert=True)
+        await callback.answer(get_ansible_text("playbook_not_found"), show_alert=True)
         return
 
     real_filename = os.path.basename(playbook_path)
-    
+
     # Сохраняем путь в FSM и сбрасываем выбранные хосты
     await state.update_data(playbook_path=playbook_path, real_filename=real_filename, selected_hosts=[])
     await state.set_state(AnsibleState.waiting_for_host)
-    
+
     ask_msg = get_ansible_ask_host_text(real_filename)
-    try:
-        await callback.message.edit_text(
-            ask_msg,
-            parse_mode="HTML",
-            reply_markup=get_ansible_dynamic_host_keyboard([])
-        )
-    except TelegramBadRequest as e:
-        if "there is no text in the message to edit" in str(e):
-            await callback.message.delete()
-            await callback.message.answer(
-                ask_msg,
-                parse_mode="HTML",
-                reply_markup=get_ansible_dynamic_host_keyboard([])
-            )
-        else:
-            raise e
+    await asyncio.to_thread(generate_ansible_hosts_ini, playbooks_dir)
+    host_kb = get_ansible_dynamic_host_keyboard([], refresh_inventory=False)
+    await safe_edit_text(
+        callback.message,
+        ask_msg,
+        reply_markup=host_kb,
+        recreate_on_no_text=True,
+    )
 
 
 
@@ -133,7 +113,9 @@ async def process_ansible_toggle_host(callback: CallbackQuery, state: FSMContext
     # Обновляем клавиатуру
     from modules.ansible.keyboards import get_ansible_dynamic_host_keyboard
     try:
-        await callback.message.edit_reply_markup(reply_markup=get_ansible_dynamic_host_keyboard(selected_hosts))
+        await callback.message.edit_reply_markup(
+            reply_markup=get_ansible_dynamic_host_keyboard(selected_hosts, refresh_inventory=False)
+        )
     except Exception as e:
         logging.error(f"Error updating host selection keyboard: {e}")
     finally:
@@ -147,7 +129,7 @@ async def process_ansible_run_selected(callback: CallbackQuery, state: FSMContex
     data = await state.get_data()
     selected_hosts = data.get("selected_hosts", [])
     if not selected_hosts:
-        await callback.answer("Ни один хост не выбран!", show_alert=True)
+        await callback.answer(get_ansible_text("no_hosts_selected"), show_alert=True)
         return
         
     limit_host = ",".join(selected_hosts)
@@ -158,42 +140,171 @@ async def process_ansible_host_input(message: types.Message, state: FSMContext):
     limit_host = message.text.strip()
     await execute_ansible_playbook(message, state, limit_host=limit_host)
 
+async def _handle_rich_reboot_action(callback: CallbackQuery, targets_selector) -> None:
+    """Общий обработчик запуска перезагрузки из Rich-таблицы (одиночный, безопасный или массовый)."""
+    if not callback.message:
+        await safe_callback_answer(callback, get_ansible_text("toast_reboot_session_expired"), show_alert=True)
+        return
+
+    chat_id = callback.message.chat.id
+    message_id = callback.message.message_id
+    session = get_ansible_reboot_session(chat_id, message_id)
+    if not session:
+        await safe_callback_answer(callback, get_ansible_text("toast_reboot_session_expired"), show_alert=True)
+        return
+
+    async with session["lock"]:
+        targets, toast_text, is_alert = targets_selector(session)
+        if not targets:
+            await safe_callback_answer(callback, toast_text, show_alert=is_alert)
+            return
+
+        for host in targets:
+            session["statuses"][host] = "rebooting"
+
+        rich_msg = build_ansible_reboot_rich_message(
+            filename=session["filename"],
+            target_text=session["target_text"],
+            returncode=session["returncode"],
+            full_log=session["full_log"],
+            reboot_hosts=session["hosts"],
+            host_statuses=session["statuses"],
+            critical_hosts=session["critical_hosts"],
+            doc_media=session.get("doc_file_id"),
+            log_char_count=session.get("log_char_count"),
+        )
+
+    if rich_msg is not None:
+        try:
+            await edit_rich_message(chat_id, message_id, rich_msg)
+        except Exception as e:
+            logging.error(f"Error updating rich reboot table before execution: {e}")
+
+    await safe_callback_answer(callback, toast_text, show_alert=is_alert)
+    spawn_background_task(
+        run_reboot_hosts_for_session(chat_id, message_id, targets),
+        name=f"ansible_reboot_{chat_id}_{message_id}",
+    )
+
+
+@router.callback_query(F.data.startswith("ansible_rb:"))
+async def process_ansible_rich_reboot_single(callback: CallbackQuery):
+    raw_idx = callback.data.removeprefix("ansible_rb:")
+    try:
+        idx = int(raw_idx)
+    except ValueError:
+        await safe_callback_answer(callback, get_ansible_text("toast_reboot_session_expired"), show_alert=True)
+        return
+
+    def _select(session: dict) -> tuple[list[str], str, bool]:
+        hosts = session["hosts"]
+        if idx < 0 or idx >= len(hosts):
+            return [], get_ansible_text("toast_reboot_session_expired"), True
+        host = hosts[idx]
+        if session["statuses"].get(host) in ("rebooting", "done"):
+            return [], get_ansible_text("toast_already_rebooted", host=host), False
+        is_crit = host in session["critical_hosts"]
+        toast_key = "toast_rebooting_critical" if is_crit else "toast_rebooting_host"
+        return [host], get_ansible_text(toast_key, host=host), False
+
+    await _handle_rich_reboot_action(callback, _select)
+
+
+@router.callback_query(F.data == "ansible_rb_safe")
+async def process_ansible_rich_reboot_safe(callback: CallbackQuery):
+    def _select(session: dict) -> tuple[list[str], str, bool]:
+        targets = [
+            h for h in session["hosts"]
+            if session["statuses"].get(h, "pending") in ("pending", "failed")
+            and h not in session["critical_hosts"]
+        ]
+        if not targets:
+            return [], get_ansible_text("toast_no_safe_hosts"), False
+        return targets, get_ansible_text("toast_rebooting_safe", count=len(targets)), False
+
+    await _handle_rich_reboot_action(callback, _select)
+
+
+@router.callback_query(F.data == "ansible_rb_all")
+async def process_ansible_rich_reboot_all(callback: CallbackQuery):
+    def _select(session: dict) -> tuple[list[str], str, bool]:
+        targets = [
+            h for h in session["hosts"]
+            if session["statuses"].get(h, "pending") in ("pending", "failed")
+        ]
+        if not targets:
+            return [], get_ansible_text("toast_no_pending_hosts"), False
+        return targets, get_ansible_text("toast_rebooting_all", count=len(targets)), False
+
+    await _handle_rich_reboot_action(callback, _select)
+
+
+async def _refresh_fallback_reboot_markup(callback: CallbackQuery, state: FSMContext, selected: list[str]) -> None:
+    data = await state.get_data()
+    reboot_hosts = data.get("reboot_hosts", [])
+    critical_hosts = data.get("critical_hosts", [])
+    await state.update_data(selected_reboot_hosts=selected)
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=get_ansible_reboot_keyboard(reboot_hosts, selected, critical_hosts=critical_hosts)
+        )
+    except Exception as e:
+        logging.error(f"Error updating reboot selection keyboard: {e}")
+    finally:
+        await safe_callback_answer(callback)
+
+
 @router.callback_query(AnsibleState.waiting_for_reboot, F.data.startswith("ansible_toggle_reboot:"))
 async def process_ansible_toggle_reboot(callback: CallbackQuery, state: FSMContext):
     target = callback.data.removeprefix("ansible_toggle_reboot:")
     data = await state.get_data()
-    reboot_hosts = data.get("reboot_hosts", [])
-    selected_reboot_hosts = data.get("selected_reboot_hosts", [])
-    
+    selected_reboot_hosts = list(data.get("selected_reboot_hosts", []))
+
     if target in selected_reboot_hosts:
         selected_reboot_hosts.remove(target)
     else:
         selected_reboot_hosts.append(target)
-        
-    await state.update_data(selected_reboot_hosts=selected_reboot_hosts)
-    
-    # Обновляем клавиатуру
-    from modules.ansible.keyboards import get_ansible_reboot_keyboard
-    try:
-        await callback.message.edit_reply_markup(reply_markup=get_ansible_reboot_keyboard(reboot_hosts, selected_reboot_hosts))
-    except Exception as e:
-        logging.error(f"Error updating reboot selection keyboard: {e}")
-    finally:
-        try:
-            await callback.answer()
-        except Exception:
-            pass
+
+    await _refresh_fallback_reboot_markup(callback, state, selected_reboot_hosts)
+
+
+@router.callback_query(AnsibleState.waiting_for_reboot, F.data == "ansible_reboot_safe")
+async def process_ansible_reboot_safe_select(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    reboot_hosts = data.get("reboot_hosts", [])
+    critical_set = set(data.get("critical_hosts", []))
+    selected = [h for h in reboot_hosts if h not in critical_set]
+    await _refresh_fallback_reboot_markup(callback, state, selected)
+
+
+@router.callback_query(AnsibleState.waiting_for_reboot, F.data == "ansible_reboot_all")
+async def process_ansible_reboot_all_select(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    selected = list(data.get("reboot_hosts", []))
+    await _refresh_fallback_reboot_markup(callback, state, selected)
+
+
+@router.callback_query(AnsibleState.waiting_for_reboot, F.data == "ansible_reboot_none")
+async def process_ansible_reboot_none_select(callback: CallbackQuery, state: FSMContext):
+    await _refresh_fallback_reboot_markup(callback, state, [])
+
 
 @router.callback_query(AnsibleState.waiting_for_reboot, F.data == "ansible_reboot_selected")
 async def process_ansible_reboot_selected(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    selected_reboot_hosts = data.get("selected_reboot_hosts", [])
+    reboot_hosts = list(data.get("reboot_hosts", []))
+    selected_reboot_hosts = list(data.get("selected_reboot_hosts", []))
+    critical_hosts = list(data.get("critical_hosts", []))
     if not selected_reboot_hosts:
-        await callback.answer("Ни один хост для перезагрузки не выбран!", show_alert=True)
+        await safe_callback_answer(callback, get_ansible_text("no_reboot_hosts_selected"), show_alert=True)
         return
-        
+
     host_name = ",".join(selected_reboot_hosts)
-    await state.clear()
-    
+    remaining = [h for h in reboot_hosts if h not in set(selected_reboot_hosts)]
+    if remaining:
+        await state.update_data(reboot_hosts=remaining, selected_reboot_hosts=[], critical_hosts=critical_hosts)
+    else:
+        await state.clear()
+
     from modules.ansible.executor import reboot_host_via_ansible
     await reboot_host_via_ansible(callback, host_name)

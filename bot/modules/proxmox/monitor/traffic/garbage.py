@@ -30,41 +30,53 @@ async def reconcile_router_bans():
         logging.warning("router_reconciliation_failed_to_read_rules_from", stderr or stdout)
         return
 
-    # 3. Парсим вывод
-    # Мы ищем IP-адреса и связанные с ними строки правил
-    detected_rules = {}  # ip -> list of rules
+    # 3. Парсим вывод (через Go-ядро sentinel_core с fallback на Python regex)
+    from core import sentinel_core_bridge
 
-    lines = stdout.splitlines()
-    for line in lines:
-        line_strip = line.strip()
-        if not line_strip:
-            continue
-
-        ip = None
-        # Проверяем iptables
-        if '-j DROP' in line_strip:
-            ip_match = re.search(r'-s\s+([0-9a-fA-F\.\:]+)(?:/\d+)?(?:\s+|$)', line_strip)
-            if ip_match:
-                ip = ip_match.group(1)
-
-        # Проверяем nftables
-        elif 'drop' in line_strip and ('saddr' in line_strip or 'ip saddr' in line_strip):
-            ip_match = re.search(r'saddr\s+([0-9a-fA-F\.\:]+)(?:/\d+)?(?:\s+|$)', line_strip)
-            if ip_match:
-                ip = ip_match.group(1)
-
-        if ip:
-            # Исключаем только чисто технические/локальные IP на всякий случай
-            technical_ips = {"127.0.0.1", "::1", "0.0.0.0"}
-            if settings.router_ssh_host:
-                technical_ips.add(settings.router_ssh_host)
-                
-            if ip in technical_ips:
+    raw_detected = sentinel_core_bridge.extract_router_blocked_ips(stdout)
+    if raw_detected is None:
+        raw_detected = {}
+        for line in stdout.splitlines():
+            line_strip = line.strip()
+            if not line_strip:
                 continue
 
-            if ip not in detected_rules:
-                detected_rules[ip] = []
-            detected_rules[ip].append(line_strip)
+            ip = None
+            if 'ROUTER-IPS-BLOCK' in line_strip:
+                if '-j DROP' in line_strip:
+                    ip_match = re.search(r'-s\s+([0-9a-fA-F\.\:]+)(?:/\d+)?(?:\s+|$)', line_strip)
+                    if ip_match:
+                        ip = ip_match.group(1)
+                elif 'drop' in line_strip and ('saddr' in line_strip or 'ip saddr' in line_strip):
+                    ip_match = re.search(r'saddr\s+([0-9a-fA-F\.\:]+)(?:/\d+)?(?:\s+|$)', line_strip)
+                    if ip_match:
+                        ip = ip_match.group(1)
+            elif 'comment' not in line_strip:
+                bare_ipt = re.match(
+                    r'^-A\s+(?:INPUT|FORWARD)\s+-s\s+([0-9a-fA-F\.\:]+)(?:/(?:32|128))?\s+-j\s+DROP$',
+                    line_strip,
+                )
+                bare_nft = re.match(
+                    r'^(?:ip6?\s+)?saddr\s+([0-9a-fA-F\.\:]+)(?:/(?:32|128))?(?:\s+counter\s+packets\s+\d+\s+bytes\s+\d+)?\s+drop$',
+                    line_strip,
+                )
+                if bare_ipt:
+                    ip = bare_ipt.group(1)
+                elif bare_nft:
+                    ip = bare_nft.group(1)
+
+            if ip:
+                raw_detected.setdefault(ip, []).append(line_strip)
+
+    technical_ips = {"127.0.0.1", "::1", "0.0.0.0"}
+    if settings.router_ssh_host:
+        technical_ips.add(settings.router_ssh_host)
+
+    detected_rules = {
+        ip: rules
+        for ip, rules in raw_detected.items()
+        if ip and ip not in technical_ips
+    }
 
     # 4. Проверяем неавторизованные блокировки
     reconciled_count = 0
@@ -79,9 +91,7 @@ async def reconcile_router_bans():
                 rules_str = "\n".join(rules)
 
                 # Проверяем, является ли IP доверенным (Proxmox VE или админ)
-                is_trusted_node = False
-                if settings.proxmox_host and ip == settings.proxmox_host.split(':')[0]:
-                    is_trusted_node = True
+                is_trusted_node = ip in settings.get_proxmox_host_ips()
                 if settings.is_trusted_admin_ip(ip):
                     is_trusted_node = True
 
@@ -117,6 +127,7 @@ async def monitor_expired_bans():
         except Exception as e:
             logging.error("garbage_collector_error_during_startup_router_rules", e)
 
+    err_streak = 0
     while True:
         try:
             now_str = datetime.datetime.now().isoformat()
@@ -130,15 +141,23 @@ async def monitor_expired_bans():
                 server_ip = ban['server_ip']
                 dst_ip = ban['dst_ip']
                 logging.info("garbage_collector_expired_block_detected_for_on", dst_ip, server_ip)
-                
-                if server_ip == "local":
+
+                should_delete = False
+                if server_ip == "local" or server_ip.startswith("pve@"):
+                    from modules.proxmox.api import proxmox_manager
                     from modules.proxmox.monitor.traffic.firewall import unban_local_ip
-                    await unban_local_ip(dst_ip)
-                    logging.info("garbage_collector_local_block_of_removed", dst_ip)
+                    pve_host_id = proxmox_manager.parse_host_node_key(server_ip)
+                    ok_local, desc = await unban_local_ip(dst_ip, host_id=pve_host_id)
+                    if ok_local:
+                        should_delete = True
+                        logging.info("garbage_collector_local_block_of_removed", dst_ip)
+                    else:
+                        logging.error("garbage_collector_failed_to_remove_temporary_block", dst_ip, desc)
                 elif server_ip == "router":
                     # Снимаем блокировку на роутере через SSH
                     success, desc = await unban_router_ip(dst_ip)
                     if success:
+                        should_delete = True
                         logging.info("garbage_collector_temporary_block_of_on_router", dst_ip)
                     else:
                         logging.error("garbage_collector_failed_to_remove_temporary_block", dst_ip, desc)
@@ -150,17 +169,20 @@ async def monitor_expired_bans():
                         from modules.proxmox.monitor.remote.traffic.firewall import unban_remote_ip
                         success, desc = await unban_remote_ip(server, dst_ip)
                         if success:
+                            should_delete = True
                             logging.info("garbage_collector_remote_block_of_on_vps", dst_ip, server_ip)
                         else:
                             logging.error("garbage_collector_failed_to_remove_remote_block", dst_ip, server_ip, desc)
                     else:
                         logging.warning("garbage_collector_server_not_found_in_remote_servers", server_ip, dst_ip)
-                
-                # Удаляем запись из БД (на случай если не была удалена внутри функций снятия блокировки)
-                await execute_write(
-                    "DELETE FROM temp_bans WHERE server_ip = ? AND dst_ip = ?",
-                    (server_ip, dst_ip)
-                )
+                        should_delete = True
+
+                # Удаляем запись из БД только при подтвержденном снятии (или если сервер удален из настроек)
+                if should_delete:
+                    await execute_write(
+                        "DELETE FROM temp_bans WHERE server_ip = ? AND dst_ip = ?",
+                        (server_ip, dst_ip)
+                    )
                 
             # Обрабатываем истекшие блокировки портов
             try:
@@ -177,7 +199,9 @@ async def monitor_expired_bans():
                     if srv == "router":
                         try:
                             from modules.router.router import unban_router_port
-                            await unban_router_port(ip, port, proto)
+                            ok_port, err_port = await unban_router_port(ip, port, proto)
+                            if not ok_port:
+                                logging.error(f"Error unbanning expired port {port}/{proto} on router: {err_port}")
                         except Exception as err:
                             logging.error(f"Error unbanning expired port {port}/{proto} on router: {err}")
                     else:
@@ -185,10 +209,17 @@ async def monitor_expired_bans():
                             "DELETE FROM temp_port_bans WHERE server_ip = ? AND client_ip = ? AND port = ? AND protocol = ?",
                             (srv, ip, port, proto)
                         )
+            except asyncio.CancelledError:
+                raise
             except Exception as e_port:
                 logging.error("garbage_collector_error_processing_expired_ports", e_port)
-                
+
+            err_streak = 0
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
+            err_streak += 1
             logging.error("garbage_collector_error_in_background_worker", e)
-            
-        await asyncio.sleep(30)
+
+        sleep_sec = 30 if err_streak == 0 else min(30 * (2 ** min(err_streak - 1, 3)), 300)
+        await asyncio.sleep(sleep_sec)

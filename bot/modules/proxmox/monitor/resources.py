@@ -2,130 +2,172 @@ import asyncio
 import logging
 import time
 
+from aiogram.types import InlineKeyboardMarkup
 from core.config import settings
-from modules.proxmox.api import proxmox
+from core.rich import build_inline_button
+from modules.proxmox.api import proxmox_manager
 
 from .state import lxc_name_cache, lxc_state_cache, lxc_alert_throttle
-from .utils import send_alert_to_admins
-from .firewall import setup_vpn_container_rules
+from .utils import (
+    send_alert_to_admins,
+    handle_sustained_resource_alert,
+    handle_throttled_resource_alert,
+)
+from .firewall import ensure_vpn_container_rules_async
 from core.messages.resources import (
     get_lxc_state_alert,
     get_lxc_cpu_alert,
     get_lxc_ram_alert,
     get_lxc_disk_alert,
+    get_resource_text,
 )
 
 # Период повторной отправки алертов о нагрузке по ресурсам (10 минут)
 ALERT_THROTTLE_INTERVAL = 600
 
-# Отслеживание времени начала высокой нагрузки по CPU/RAM: (vmid, metric) -> timestamp
+# Отслеживание времени начала высокой нагрузки по CPU/RAM: (state_key, metric) -> timestamp
 lxc_high_load_start = {}
 
+
+def _build_resource_alert_keyboard() -> InlineKeyboardMarkup:
+    """Формирует компактную клавиатуру перехода к Proxmox VE и статусу систем."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                build_inline_button(
+                    get_resource_text("btn_open_proxmox"),
+                    callback_data="proxmox_main",
+                    style="primary",
+                    emoji_key="server",
+                ),
+                build_inline_button(
+                    get_resource_text("btn_open_status"),
+                    callback_data="status_check",
+                    emoji_key="chart",
+                ),
+            ]
+        ]
+    )
+
+
 async def monitor_lxc_resources():
-    """Периодический опрос Proxmox для контроля статусов и ресурсов контейнеров."""
+    """Периодический опрос всех хостов Proxmox для контроля статусов и ресурсов контейнеров."""
     logging.info("lxc_resource_monitoring_started")
+    backoff = 30
     while True:
         try:
-            # Получаем все ноды
-            nodes = proxmox.get_nodes()
-            for node in nodes:
-                node_name = node['node']
-                if node['status'] != 'online':
+            clients = proxmox_manager.iter_clients()
+            multi = len(clients) > 1
+
+            for client in clients:
+                if not client.proxmox:
                     continue
-                
-                # Получаем все ВМ и LXC
-                vms = proxmox.get_vms(node_name)
-                for vm in vms:
-                    # Нас интересуют только LXC-контейнеры
-                    if vm.get('type') != 'lxc':
+                if not client.is_local:
+                    host_zero_key = proxmox_manager.state_key(client.host_id, 0)
+                    lxc_name_cache[host_zero_key] = get_resource_text("host_display_prefix", name=client.display_name)
+                    lxc_state_cache[host_zero_key] = "running"
+
+                nodes = await asyncio.to_thread(client.get_nodes)
+                for node in (nodes or []):
+                    node_name = node['node']
+                    if node.get('status') != 'online':
                         continue
-                    
-                    vmid = int(vm.get('vmid'))
-                    name = vm.get('name', 'Unknown')
-                    state = vm.get('status', 'stopped')
-                    
-                    # Обновляем кэш имен
-                    lxc_name_cache[vmid] = name
-                    
-                    # 1. Проверяем изменение состояния (запуск/остановка)
-                    prev_state = lxc_state_cache.get(vmid)
-                    if prev_state is not None and prev_state != state:
-                        lxc_state_cache[vmid] = state
-                        
-                        emoji = "🟢" if state == "running" else "🔴"
-                        status_text = "ЗАПУЩЕН" if state == "running" else "ОСТАНОВЛЕН"
-                        
-                        msg = get_lxc_state_alert(emoji, vmid, name, node_name, status_text)
-                        
-                        await send_alert_to_admins(msg, parse_mode="markdown")
-                        
-                        # Если это запуск доверенного VPN-контейнера, заново инициализируем внутренние правила
-                        from .trusted_vmids import is_vpn_vmid
-                        if is_vpn_vmid(vmid) and state == "running":
-                            setup_vpn_container_rules()
-                    elif prev_state is None:
-                        # Первичная инициализация кэша
-                        lxc_state_cache[vmid] = state
-                    
-                    # 2. Если контейнер работает, мониторим ресурсы
-                    if state == 'running':
-                        try:
-                            # Читаем подробный статус
-                            details = proxmox.get_vm_status(node_name, vmid, is_lxc=True)
-                            
-                            cpu = details.get('cpu', 0) * 100
-                            mem = details.get('mem', 0)
-                            maxmem = details.get('maxmem', 1)
-                            disk = details.get('disk', 0)
-                            maxdisk = details.get('maxdisk', 1)
-                            
-                            mem_pct = (mem / maxmem) * 100
-                            disk_pct = (disk / maxdisk) * 100
-                            
-                            now = time.time()
-                            
-                            # Проверка CPU
-                            if cpu > settings.monitor_lxc_cpu:
-                                if (vmid, 'cpu') not in lxc_high_load_start:
-                                    lxc_high_load_start[(vmid, 'cpu')] = now
-                                if now - lxc_high_load_start[(vmid, 'cpu')] >= 300:
-                                    last_alert = lxc_alert_throttle.get((vmid, 'cpu'), 0)
-                                    if now - last_alert > ALERT_THROTTLE_INTERVAL:
-                                        lxc_alert_throttle[(vmid, 'cpu')] = now
-                                        msg = get_lxc_cpu_alert(vmid, name, cpu)
-                                        await send_alert_to_admins(msg, parse_mode="markdown")
-                            else:
-                                lxc_high_load_start.pop((vmid, 'cpu'), None)
-                                lxc_alert_throttle.pop((vmid, 'cpu'), None)
-                                
-                            # Проверка RAM
-                            if mem_pct > settings.monitor_lxc_ram:
-                                if (vmid, 'ram') not in lxc_high_load_start:
-                                    lxc_high_load_start[(vmid, 'ram')] = now
-                                if now - lxc_high_load_start[(vmid, 'ram')] >= 300:
-                                    last_alert = lxc_alert_throttle.get((vmid, 'ram'), 0)
-                                    if now - last_alert > ALERT_THROTTLE_INTERVAL:
-                                        lxc_alert_throttle[(vmid, 'ram')] = now
-                                        msg = get_lxc_ram_alert(vmid, name, mem_pct, mem, maxmem)
-                                        await send_alert_to_admins(msg, parse_mode="markdown")
-                            else:
-                                lxc_high_load_start.pop((vmid, 'ram'), None)
-                                lxc_alert_throttle.pop((vmid, 'ram'), None)
-                                
-                            # Проверка Disk
-                            if disk_pct > settings.monitor_lxc_disk:
-                                last_alert = lxc_alert_throttle.get((vmid, 'disk'), 0)
-                                if now - last_alert > ALERT_THROTTLE_INTERVAL:
-                                    lxc_alert_throttle[(vmid, 'disk')] = now
-                                    msg = get_lxc_disk_alert(vmid, name, disk_pct, disk, maxdisk)
-                                    await send_alert_to_admins(msg, parse_mode="markdown")
-                            else:
-                                lxc_alert_throttle.pop((vmid, 'disk'), None)
-                                
-                        except Exception as ex:
-                            logging.error("failed_to_get_lxc_metrics", vmid, ex)
-                            
+
+                    node_display = f"[{client.display_name}] {node_name}" if multi else node_name
+                    vms = await asyncio.to_thread(client.get_vms, node_name)
+                    for vm in (vms or []):
+                        if vm.get('type') != 'lxc':
+                            continue
+
+                        vmid = int(vm.get('vmid'))
+                        name = vm.get('name', 'Unknown')
+                        state = vm.get('status', 'stopped')
+                        s_key = proxmox_manager.state_key(client.host_id, vmid)
+                        display_name = f"[{client.display_name}] {name}" if multi else name
+
+                        lxc_name_cache[s_key] = display_name
+
+                        # 1. Проверяем изменение состояния (запуск/остановка)
+                        prev_state = lxc_state_cache.get(s_key)
+                        if prev_state is not None and prev_state != state:
+                            lxc_state_cache[s_key] = state
+
+                            emoji = "🟢" if state == "running" else "🔴"
+                            status_text = get_resource_text("lxc_status_running" if state == "running" else "lxc_status_stopped")
+
+                            msg = get_lxc_state_alert(emoji, vmid, display_name, node_display, status_text)
+                            state_kb = _build_resource_alert_keyboard() if state != "running" else None
+                            await send_alert_to_admins(msg, parse_mode="markdown", reply_markup=state_kb)
+
+                            from .trusted_vmids import is_vpn_vmid
+                            if is_vpn_vmid(vmid, host_id=client.host_id) and state == "running":
+                                await ensure_vpn_container_rules_async(client.host_id, target_vmid=vmid)
+                        elif prev_state is None:
+                            lxc_state_cache[s_key] = state
+
+                        # 2. Если контейнер работает, мониторим ресурсы
+                        if state == 'running':
+                            try:
+                                details = await asyncio.to_thread(
+                                    client.get_vm_status, node_name, vmid, is_lxc=True
+                                )
+                                details = details or {}
+
+                                cpu = (details.get('cpu', 0) or 0) * 100
+                                mem = details.get('mem', 0) or 0
+                                maxmem = max(details.get('maxmem', 1) or 1, 1)
+                                disk = details.get('disk', 0) or 0
+                                maxdisk = max(details.get('maxdisk', 1) or 1, 1)
+
+                                mem_pct = (mem / maxmem) * 100
+                                disk_pct = (disk / maxdisk) * 100
+                                now = time.time()
+                                resource_kb = _build_resource_alert_keyboard()
+
+                                await handle_sustained_resource_alert(
+                                    cpu > settings.monitor_lxc_cpu,
+                                    (s_key, 'cpu'),
+                                    now,
+                                    lxc_high_load_start,
+                                    lxc_alert_throttle,
+                                    lambda v=vmid, n=display_name, c=cpu: get_lxc_cpu_alert(v, n, c),
+                                    throttle_interval=ALERT_THROTTLE_INTERVAL,
+                                    send_fn=send_alert_to_admins,
+                                    reply_markup=resource_kb,
+                                )
+                                await handle_sustained_resource_alert(
+                                    mem_pct > settings.monitor_lxc_ram,
+                                    (s_key, 'ram'),
+                                    now,
+                                    lxc_high_load_start,
+                                    lxc_alert_throttle,
+                                    lambda v=vmid, n=display_name, mp=mem_pct, m=mem, mm=maxmem: get_lxc_ram_alert(v, n, mp, m, mm),
+                                    throttle_interval=ALERT_THROTTLE_INTERVAL,
+                                    send_fn=send_alert_to_admins,
+                                    reply_markup=resource_kb,
+                                )
+                                await handle_throttled_resource_alert(
+                                    disk_pct > settings.monitor_lxc_disk,
+                                    (s_key, 'disk'),
+                                    now,
+                                    lxc_alert_throttle,
+                                    lambda v=vmid, n=display_name, dp=disk_pct, d=disk, md=maxdisk: get_lxc_disk_alert(v, n, dp, d, md),
+                                    throttle_interval=ALERT_THROTTLE_INTERVAL,
+                                    send_fn=send_alert_to_admins,
+                                    reply_markup=resource_kb,
+                                )
+
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as ex:
+                                logging.error("failed_to_get_lxc_metrics", vmid, ex)
+
+            backoff = 30
+            await asyncio.sleep(30)
+
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logging.error("error_in_lxc_resources_monitoring_loop", e)
-            
-        await asyncio.sleep(30)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 300)

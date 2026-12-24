@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import json
 import os
 import platform
 import re
@@ -12,7 +14,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 # ANSI Colors & Styles
 RESET = "\033[0m"
@@ -284,3 +286,220 @@ def run_command(
         text=True,
         timeout=timeout,
     )
+
+
+def get_platform_info() -> Dict[str, str]:
+    """Detects normalized OS name, CPU architecture, Xray arch alias, and library extension."""
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+
+    os_name = "linux"
+    if "darwin" in system:
+        os_name = "darwin"
+    elif "windows" in system:
+        os_name = "windows"
+
+    arch = "amd64"
+    arch_xray = "64"
+    if "aarch64" in machine or "arm64" in machine:
+        arch = "arm64"
+        arch_xray = "arm64-v8a"
+    elif "armv7" in machine or "armhf" in machine or "arm" in machine:
+        arch = "armv7"
+        arch_xray = "arm32-v7a"
+    elif "x86_64" in machine or "amd64" in machine:
+        arch = "amd64"
+        arch_xray = "64"
+
+    lib_ext = ".so"
+    if os_name == "windows":
+        lib_ext = ".dll"
+    elif os_name == "darwin":
+        lib_ext = ".dylib"
+
+    return {
+        "os_name": os_name,
+        "arch": arch,
+        "arch_xray": arch_xray,
+        "lib_ext": lib_ext,
+    }
+
+
+def install_interrupt_handler(cleanup_fn: Callable[[], Any]) -> None:
+    """Installs SIGINT/SIGTERM cleanup handlers that exit cleanly with status 130."""
+    def _cleanup_signal(signum, frame):
+        print(f"\n  {YELLOW}Прерывание процесса. Очистка ресурсов...{RESET}")
+        cleanup_fn()
+        sys.exit(130)
+
+    signal.signal(signal.SIGINT, _cleanup_signal)
+    signal.signal(signal.SIGTERM, _cleanup_signal)
+
+
+def log_git_head_revision(project_dir: str, label: str) -> None:
+    """Displays short Git HEAD revision when available."""
+    try:
+        head_proc = subprocess.run(
+            ["git", "-c", "safe.directory=*", "rev-parse", "--short", "HEAD"],
+            cwd=project_dir,
+            capture_output=True,
+            text=True,
+        )
+        if head_proc.returncode == 0 and head_proc.stdout.strip():
+            print(f"  📌 {label}: {BOLD}{head_proc.stdout.strip()}{RESET}\n")
+    except Exception:
+        pass
+
+
+def sync_git_and_bootstrap_self(
+    git_mgr: Any,
+    project_dir: str,
+    *,
+    skip_git: bool,
+    bootstrapped: bool,
+    post_update_message: str = "Кодовая база приложения обновлена. Продолжение процесса...",
+) -> None:
+    """Syncs repository via git_mgr and re-execs updater if update.sh or updater/ changed."""
+    old_head_env = os.getenv("SENTINEL_OLD_HEAD")
+    new_head_env = os.getenv("SENTINEL_NEW_HEAD")
+
+    if old_head_env and new_head_env and old_head_env != new_head_env:
+        log_success(f"Кодовая база обновлена: {BOLD}{old_head_env[:7]} → {new_head_env[:7]}{RESET}")
+        git_mgr.display_changelog(from_commit=old_head_env, to_commit=new_head_env)
+        return
+
+    if not skip_git and not bootstrapped:
+        updated = git_mgr.update_codebase(silent_if_uptodate=False)
+        if updated:
+            old_c = git_mgr.last_old_commit
+            new_c = git_mgr.last_new_commit
+            if old_c:
+                os.environ["SENTINEL_OLD_HEAD"] = old_c
+            if new_c:
+                os.environ["SENTINEL_NEW_HEAD"] = new_c
+
+            updater_diff = ""
+            if old_c and new_c and old_c != new_c:
+                updater_diff = run_command(
+                    ["git", "-c", "safe.directory=*", "diff", "--name-only", f"{old_c}..{new_c}", "--", "update.sh", "updater/"],
+                    cwd=project_dir,
+                    capture=True,
+                    check=False,
+                ).stdout.strip()
+
+            if updater_diff:
+                log_info("Обнаружены изменения в самом скрипте обновления. Перезапуск...")
+                os.environ["BOOTSTRAPPED"] = "1"
+                pass_args = [a for a in sys.argv[1:] if a not in ("--bootstrapped", "")]
+                update_sh = os.path.join(project_dir, "update.sh")
+                bash_bin = shutil.which("bash") or "/bin/bash"
+
+                if os.path.isfile(update_sh) and shutil.which("bash") and sys.platform != "win32":
+                    os.execv(bash_bin, ["bash", update_sh, "--bootstrapped"] + pass_args)
+                else:
+                    new_argv = [sys.executable, "-m", "updater.main", "--bootstrapped"] + pass_args
+                    os.execv(sys.executable, new_argv)
+            else:
+                log_success(post_update_message)
+            return
+
+    log_success("Кодовая база актуальна (Up to date).")
+    git_mgr.display_changelog(max_commits=3)
+
+
+def reload_enable_restart_systemd(service_name: str, *, warn_on_error: bool = False) -> bool:
+    """Runs daemon-reload, enable, and restart for a systemd service unit."""
+    try:
+        run_command(["systemctl", "daemon-reload"], check=False, timeout=10.0)
+        run_command(["systemctl", "enable", service_name], check=False, timeout=10.0)
+        res = run_command(["systemctl", "restart", service_name], check=False, timeout=25.0)
+        if res.returncode == 0:
+            log_success(f"Служба {BOLD}{service_name}.service{RESET} успешно перезапущена!")
+            return True
+        msg = f"Не удалось перезапустить {service_name}.service (код {res.returncode})"
+        if warn_on_error:
+            log_warn(msg)
+        else:
+            log_error(msg)
+        return False
+    except Exception as e:
+        msg = f"Ошибка управления службой {service_name}: {e}"
+        if warn_on_error:
+            log_warn(msg)
+        else:
+            log_error(msg)
+        return False
+
+
+def find_sentinel_core_shared_lib(bin_dir: str) -> Optional[str]:
+    """Locates libsentinel-core shared library inside bin_dir if present."""
+    if not bin_dir or not os.path.isdir(bin_dir):
+        return None
+    info = get_platform_info()
+    os_name = info["os_name"]
+    arch = info["arch"]
+    lib_ext = info["lib_ext"]
+    candidates = [
+        os.path.join(bin_dir, f"libsentinel-core-{os_name}-{arch}{lib_ext}"),
+        os.path.join(bin_dir, f"libsentinel-core{lib_ext}"),
+        os.path.join(bin_dir, "libsentinel-core.so"),
+    ]
+    for cand in dict.fromkeys(candidates):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def call_bin_core_ffi(
+    bin_dir: str,
+    func_name: str,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Calls a JSON-based sentinel-core C-FFI export inside bin_dir and frees returned C strings."""
+    lib_path = find_sentinel_core_shared_lib(bin_dir)
+    if not lib_path:
+        return None
+    ptr: Any = None
+    lib: Any = None
+    try:
+        lib = ctypes.CDLL(lib_path)
+        fn = getattr(lib, func_name, None)
+        if fn is None:
+            return None
+        free_fn = getattr(lib, "SentinelFreeString", None)
+        if free_fn is not None:
+            free_fn.argtypes = [ctypes.c_void_p]
+            free_fn.restype = None
+
+        if payload is not None:
+            fn.argtypes = [ctypes.c_char_p]
+            fn.restype = ctypes.c_void_p
+            ptr = fn(json.dumps(payload).encode("utf-8"))
+        else:
+            fn.argtypes = []
+            fn.restype = ctypes.c_void_p
+            ptr = fn()
+
+        if not ptr:
+            return None
+        if isinstance(ptr, (bytes, bytearray)):
+            raw_str = bytes(ptr).decode("utf-8", errors="replace")
+        elif isinstance(ptr, str):
+            raw_str = ptr
+        else:
+            raw_bytes = ctypes.cast(ctypes.c_void_p(ptr), ctypes.c_char_p).value
+            if not raw_bytes:
+                return None
+            raw_str = raw_bytes.decode("utf-8", errors="replace")
+        parsed = json.loads(raw_str)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+    finally:
+        if ptr and isinstance(ptr, int) and lib is not None:
+            free_fn = getattr(lib, "SentinelFreeString", None)
+            if free_fn is not None:
+                try:
+                    free_fn(ptr)
+                except Exception:
+                    pass

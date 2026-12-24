@@ -1,10 +1,11 @@
+import asyncio
 import logging
 
 from core.db import (
     approve_ip,
     cleanup_orphaned_approved_ips,
     execute_read_all,
-    execute_write,
+    execute_write_many,
     is_valid_ip_or_cidr,
 )
 from core.spectre_client import spectre_manager
@@ -18,13 +19,30 @@ async def approve_and_sync_ip(username: str, ip: str) -> bool:
 
     try:
         found_clients = await spectre_manager.search_client_all(username)
-        target_panel_names = {c.get("panel_name") for c in found_clients if c.get("panel_name")}
+        target_panel_names = {
+            c.get("panel_name")
+            for c in (found_clients or [])
+            if isinstance(c, dict) and c.get("panel_name")
+        }
         target_panels = [
             p for p in spectre_manager.iter_panels()
             if not target_panel_names or p.name in target_panel_names
         ]
-        for panel in target_panels:
-            await panel.request("POST", "/api/security/allow-ip", json={"ip": ip, "email": username})
+        if target_panels:
+            responses = await asyncio.gather(
+                *(
+                    panel.request("POST", "/api/security/allow-ip", json={"ip": ip, "email": username})
+                    for panel in target_panels
+                ),
+                return_exceptions=True,
+            )
+            for panel, result in zip(target_panels, responses):
+                if isinstance(result, Exception):
+                    logging.warning(f"Failed syncing allow-ip for {username} ({ip}) to {panel.name}: {result}")
+                    continue
+                res_ok, resp = result
+                if not res_ok or (isinstance(resp, dict) and resp.get("success") is False):
+                    logging.warning(f"Panel {panel.name} rejected allow-ip for {username} ({ip}): {resp}")
     except Exception as e:
         logging.error(f"Error syncing allow-ip to panel: {e}")
     return res
@@ -40,29 +58,36 @@ async def sync_approved_ips_to_panels() -> None:
         client_panels_map = {}
         active_emails = set()
         reachable_panels = set()
+        panel_by_name = {p.name: p for p in spectre_manager.iter_panels()}
+        pending_inserts = []
 
-        for c in all_clients:
-            c_info = c.get("client") or {}
+        for c in (all_clients or []):
+            if not isinstance(c, dict):
+                continue
+            c_info = c.get("client")
+            if not isinstance(c_info, dict):
+                c_info = {}
             email = c.get("email") or c_info.get("email")
             p_name = c.get("panel_name")
             if p_name:
                 reachable_panels.add(p_name)
             if email:
                 active_emails.add(email)
-                if p_name:
-                    for p in spectre_manager.iter_panels():
-                        if p.name == p_name:
-                            client_panels_map.setdefault(email.lower(), set()).add(p)
+                if p_name and p_name in panel_by_name:
+                    client_panels_map.setdefault(email.lower(), set()).add(panel_by_name[p_name])
 
                 allowed_ips_str = c_info.get("allowed_ips") or c_info.get("allowedIps") or ""
                 if allowed_ips_str:
                     for panel_ip in allowed_ips_str.split(","):
                         panel_ip = panel_ip.strip()
                         if panel_ip and is_valid_ip_or_cidr(panel_ip):
-                            await execute_write(
-                                "INSERT OR IGNORE INTO approved_ips (username, ip) VALUES (?, ?)",
-                                (email, panel_ip)
-                            )
+                            pending_inserts.append((email, panel_ip))
+
+        if pending_inserts:
+            await execute_write_many(
+                "INSERT OR IGNORE INTO approved_ips (username, ip) VALUES (?, ?)",
+                list(dict.fromkeys(pending_inserts)),
+            )
 
         total_configured_panels = spectre_manager.panel_count()
         if active_emails and len(reachable_panels) >= total_configured_panels:

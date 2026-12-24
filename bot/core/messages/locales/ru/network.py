@@ -1,36 +1,28 @@
 # Locale bundle: network (ru)
 
-translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
-                                 '---\n'
+translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Основной прокси не отвечает!\n'
                                  '\n'
-                                 '### ⚠️ [Proxy Monitor] Основной прокси не отвечает!\n'
-                                 '\n'
-                                 '🔄 Бот автоматически переключился на резервный канал связи.\n'
+                                 '<blockquote>🔄 Бот автоматически переключился на резервный канал связи.</blockquote>\n'
                                  '\n'
                                  '| Параметр | Значение |\n'
                                  '| :--- | :--- |\n'
                                  '| **❌ Основной прокси** | `{primary_proxy}` |\n'
                                  '| **🔄 Резервный канал** | `{new_proxy}` |\n'
                                  '| **🛡 Уровень резерва** | {tier_info} |\n',
-           'proxy_restored_alert': '# ✅ Proxy Restored\n'
-                                   '---\n'
+           'proxy_restored_alert': '# ✅ [Proxy Monitor] Основной прокси снова доступен!\n'
                                    '\n'
-                                   '### ✅ [Proxy Monitor] Основной прокси снова доступен!\n'
-                                   '\n'
-                                   '🔄 Успешно вернулись на основное подключение.\n'
+                                   '<blockquote>🔄 Успешно вернулись на основное подключение.</blockquote>\n'
                                    '\n'
                                    '| Параметр | Значение |\n'
                                    '| :--- | :--- |\n'
                                    '| **🔌 Подключение** | `{primary_proxy}` |\n'
                                    '| **ℹ️ Статус** | 🟢 В сети (Основной прокси) |\n'},
- 'router': {'router_recovery_alert': '# 🚨 Security Recovery\n'
-                                     '---\n'
+ 'router': {'router_recovery_alert': '# 🚨 Security Recovery · Автоспасение узла\n'
                                      '\n'
-                                     '### 🚨 КРИТИЧЕСКАЯ УГРОЗА: Восстановлен доступ для доверенного узла!\n'
-                                     '\n'
+                                     '<blockquote><b>КРИТИЧЕСКАЯ УГРОЗА: Восстановлен доступ для доверенного узла!</b>\n'
                                      'Бот обнаружил, что доверенный IP-адрес (хост Proxmox VE или телефон '
-                                     'администратора) был заблокирован на роутере! Блокировка была **автоматически '
-                                     'снята** ботом.\n'
+                                     'администратора) был заблокирован на роутере! Блокировка была <b>автоматически '
+                                     'снята</b> ботом.</blockquote>\n'
                                      '\n'
                                      '🌐 **Доверенный IP:** `{ip}`\n'
                                      '\n'
@@ -38,14 +30,10 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
                                      '  <summary>📋 <b>Показать найденные и удаленные правила</b></summary>\n'
                                      '  <pre><code>{rules_str}</code></pre>\n'
                                      '</details>',
-            'router_unknown_block_alert': '# ⚠️ Router Reconciliation\n'
-                                          '---\n'
+            'router_unknown_block_alert': '# ⚠️ Router Reconciliation · Неизвестная блокировка на роутере\n'
                                           '\n'
-                                          '### ⚠️ Обнаружена неизвестная блокировка на роутере!\n'
-                                          '\n'
-                                          'Бот обнаружил правила блокировки для IP, которых нет в базе данных '
-                                          'временных банов бота. В целях безопасности и синхронизации блокировка была '
-                                          'автоматически снята.\n'
+                                          '<blockquote>Бот обнаружил правила блокировки для IP, которых нет в базе '
+                                          'временных банов бота. В целях синхронизации блокировка была автоматически снята.</blockquote>\n'
                                           '\n'
                                           '🌐 **IP-адрес:** `{ip}`\n'
                                           '\n'
@@ -53,10 +41,9 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
                                           '  <summary>📋 <b>Показать найденные и удаленные правила</b></summary>\n'
                                           '  <pre><code>{rules_str}</code></pre>\n'
                                           '</details>',
-            'router_autoblock_alert': '# 🛑 Router Auto-Block\n'
-                                      '---\n'
+            'router_autoblock_alert': '# 🛑 [Router Security] Устройство заблокировано автоматически\n'
                                       '\n'
-                                      '### 🛑 [Router Security] Устройство заблокировано автоматически!\n'
+                                      '<blockquote>Лимит нарушений превышен — IP-адрес заблокирован на роутере.</blockquote>\n'
                                       '\n'
                                       '| Параметр | Значение |\n'
                                       '| :--- | :--- |\n'
@@ -65,10 +52,9 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
                                       '| **🧭 Последняя цель** | `{dst_host}:{dst_port}` (`{proto}`) |\n'
                                       '\n'
                                       '*Sentinel Security Guard • Время: {timestamp}*',
-            'router_port_alert': '# 🚨 Router {type_str} Alert\n'
-                                 '---\n'
+            'router_port_alert': '# ⚠️ Router Security: {type_str} · Доступ к чувствительному порту\n'
                                  '\n'
-                                 '### 🚨 [Router Security: {type_str}] Доступ к чувствительному порту!\n'
+                                 '<blockquote>Устройство в локальной сети обратилось к защищённому порту. Проверьте подключение или разрешите порт.</blockquote>\n'
                                  '\n'
                                  '| Параметр | Значение |\n'
                                  '| :--- | :--- |\n'
@@ -162,7 +148,51 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
             'ban_status_full': '🛑 Заблокирован полностью',
             'ban_status_ports': '🔒 Есть блокировки портов',
             'ban_status_none': '🟢 Доступ разрешен',
-            'client_active_rules_footer': '🔒 Всего активных правил: <b>{count}</b>'},
+            'client_active_rules_footer': '🔒 Всего активных правил: <b>{count}</b>',
+            'all_ports_label': 'Все порты',
+            'all_short_label': 'Все',
+            'reason_manual': 'Вручную',
+            'reason_manual_tg': 'Вручную из TG',
+            'reason_from_alert_tg': 'Из алерта TG',
+            'port_allowed_footer': '\n\n🟢 <b>Порт {port}/{proto} разрешен для клиента {ip}!</b>',
+            'btn_copy_ip': '📋 Скопировать IP',
+            'alert_port_reason': 'Порт {port} ({proto})',
+            'err_monitor_disabled_cfg': 'Мониторинг роутера отключен в конфиге',
+            'err_monitor_disabled': 'Мониторинг роутера отключен',
+            'err_ssh_timeout': 'Таймаут выполнения команды на роутере ({timeout}с)',
+            'err_invalid_ip': 'Некорректный IP-адрес: {err}',
+            'err_invalid_ban_params': 'Некорректные параметры блокировки: {err}',
+            'err_invalid_unban_params': 'Некорректные параметры разблокировки: {err}',
+            'err_invalid_allow_params': 'Некорректные параметры разрешения: {err}',
+            'err_invalid_disallow_params': 'Некорректные параметры отзыва разрешения: {err}',
+            'desc_ban_nftables': 'Добавлено правило блокировки nftables (FORWARD + INPUT)',
+            'desc_ban_iptables_comment': 'Добавлено правило блокировки iptables с комментом (FORWARD + INPUT)',
+            'desc_ban_iptables_plain': 'Добавлено правило блокировки iptables без коммента (FORWARD + INPUT)',
+            'desc_openwrt_err': 'Ошибка OpenWrt: {desc}',
+            'desc_ban_keenetic': 'Добавлено правило блокировки Keenetic (FORWARD + INPUT)',
+            'desc_ban_generic': 'Добавлено правило блокировки (FORWARD + INPUT)',
+            'desc_unban_failed': 'Не удалось выполнить команду разблокировки на роутере',
+            'desc_unban_success': 'Блокировка успешно снята',
+            'hostname_unknown': 'Неизвестно',
+            'desc_ban_port_nft': 'Заблокирован порт {port}/{proto} (nftables)',
+            'desc_ban_port_ipt_comment': 'Заблокирован порт {port}/{proto} (iptables с комментом)',
+            'desc_ban_port_ipt_plain': 'Заблокирован порт {port}/{proto} (iptables без комментария)',
+            'desc_ban_port_generic': 'Заблокирован порт {port}/{proto}',
+            'desc_err_prefix': 'Ошибка: {desc}',
+            'desc_unban_port_failed': 'Не удалось снять блокировку порта на роутере',
+            'desc_unban_port_success': 'Блокировка порта успешно снята',
+            'desc_allow_db_only': 'Разрешение добавлено в базу данных',
+            'desc_allow_all_nft': 'Все порты разрешены (nftables)',
+            'desc_allow_all_ipt_comment': 'Все порты разрешены (iptables с комментом)',
+            'desc_allow_all_ipt': 'Все порты разрешены (iptables)',
+            'desc_allow_all_generic': 'Все порты разрешены',
+            'desc_allow_port_nft': 'Порт {port}/{proto} разрешен (nftables)',
+            'desc_allow_port_ipt_comment': 'Порт {port}/{proto} разрешен (iptables с комментом)',
+            'desc_allow_port_ipt': 'Порт {port}/{proto} разрешен (iptables)',
+            'desc_allow_port_generic': 'Порт {port}/{proto} разрешен',
+            'desc_disallow_db_only': 'Разрешение удалено из базы данных',
+            'desc_disallow_failed': 'Не удалось снять разрешение порта на роутере',
+            'desc_disallow_success': 'Разрешение порта успешно снято'},
  'whitelist': {'whitelist_view_title': '📁 Белый список: {node_label}',
                'whitelist_empty': '<tr><td colspan="2" style="padding: 8px; color: #a6adc8; text-align: '
                                   'center;"><i>Правил в белом списке для этого узла нет. Все соединения проверяются '
@@ -238,4 +268,42 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
                'qwl_added_success': '🟢 Успешно добавлено в белый список {label}: {val}',
                'qwl_added_msg': '\n\n✅ <b>Добавлено в белый список ({label}):</b> <code>{val}</code>',
                'qwl_already_whitelisted': 'ℹ️ Уже находится в белом списке {label}.',
-               'qwl_save_error': '❌ Произошла ошибка при сохранении.'}}
+               'qwl_save_error': '❌ Произошла ошибка при сохранении.',
+               'btn_trusted_containers': '🌐 Доверенные контейнеры',
+               'trusted_menu_header': '🌐 <b>Доверенные LXC контейнеры</b>\n'
+                                      '⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n'
+                                      'Контейнерам из этого списка <b>разрешены любые исходящие порты</b> '
+                                      '(для P2P, торрентов, стриминга, панелей любого типа и транзита).\n'
+                                      'При этом любые попытки доступа на <b>sensitive порты</b> '
+                                      '(SSH 22, БД, Proxmox 8006) продолжают строго отслеживаться и пресекаться Active IPS.\n\n',
+               'trusted_active_header': '<b>Активные доверенные контейнеры:</b>\n',
+               'trusted_item_line': '• {host_tag}<b>LXC {vmid}</b>{name} — <i>доверенный режим активен</i>\n',
+               'trusted_empty': '<i>В списке пока нет доверенных контейнеров.</i>\n',
+               'btn_add_trusted': '➕ Добавить контейнер в доверенные',
+               'btn_remove_trusted': '🗑 Убрать {host_tag}LXC {vmid}{name} из доверенных',
+               'btn_back_short': '⬅️ Назад',
+               'btn_cancel_short': '⬅️ Отмена',
+               'btn_enter_vmid_manual': '✏️ Ввести VMID вручную',
+               'trusted_add_title': '➕ <b>Добавить LXC контейнер в доверенные</b>\n'
+                                    '⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n'
+                                    'Выберите любой контейнер или панель из Proxmox или введите VMID вручную:\n',
+               'trusted_added_menu_alert': '✅ {tag}LXC {vmid} добавлен в доверенные!',
+               'trusted_add_error': 'Ошибка при добавлении контейнера',
+               'trusted_enter_vmid_prompt': '✏️ <b>Введите VMID контейнера (например: <code>102</code> или <code>pve2:102</code>):</b>',
+               'trusted_invalid_vmid_format': '❌ <b>Неверный формат VMID.</b> Пожалуйста, введите число '
+                                              '(например: <code>102</code> или <code>pve2:102</code>).',
+               'btn_to_trusted_containers': '🌐 К доверенным контейнерам',
+               'trusted_added_manual_msg': '✅ <b>{tag}LXC {vmid} успешно добавлен в доверенные контейнеры!</b>\n'
+                                           'Исходящие соединения на нетипичные порты больше не будут вызывать предупреждений.',
+               'trusted_added_alert': '✅ {tag}LXC {vmid} добавлен в доверенные узлы (VPN/P2P)!\n'
+                                      'Все порты разрешены, кроме sensitive.',
+               'trusted_added_footer': '\n\n🌐 <b>{tag}LXC {vmid} переведен в доверенный режим (VPN/P2P)</b>',
+               'trusted_add_alert_error': 'Ошибка при добавлении контейнера в доверенные',
+               'trusted_removed_alert': '⚠️ {tag}LXC {vmid} удален из доверенных узлов. Включен строгий режим мониторинга.',
+               'trusted_removed_footer': '\n\n⚠️ <b>{tag}LXC {vmid} удален из доверенных (строгий режим)</b>',
+               'trusted_remove_error': 'Ошибка при удалении контейнера из доверенных',
+               'qblock_invalid_format': 'Ошибка формата блокировки IP',
+               'qblock_reason': 'Быстрая блокировка из алерта',
+               'qblock_success_alert': '🚫 IP {ip}{host_suffix} заблокирован на 1 час (iptables DROP)',
+               'qblock_success_footer': '\n\n🚫 <b>IP {ip}{host_suffix} заблокирован на 1 час (iptables DROP)</b>',
+               'qblock_error': 'Ошибка при блокировке IP'}}

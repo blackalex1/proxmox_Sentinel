@@ -6,6 +6,11 @@ from typing import List, Dict, Any, Optional
 from core.config import settings
 from core.messages.i18n import _
 
+
+def get_router_text(key: str, **kwargs) -> str:
+    """Возвращает локализованный текст или подпись кнопки из namespace `router`."""
+    return _("router", key, **kwargs)
+
 def get_router_recovery_alert(ip, rules_str):
     return _(
         "router", "router_recovery_alert",
@@ -69,11 +74,14 @@ def get_router_client_details_card(
     total_rules = bans_count + len(allowed_ports_list)
     
     if any(p.get('port') == 0 or p.get('protocol') == 'all' for p in allowed_ports_list):
-        allowed_str = _("router", "allowed_ports_all", "🌐 Все порты (Доверенный)")
+        allowed_str = _("router", "allowed_ports_all")
     elif allowed_ports_list:
-        allowed_str = ", ".join(f"<code>{p.get('port')}/{p.get('protocol')}</code>" for p in allowed_ports_list)
+        allowed_str = ", ".join(
+            f"<code>{html.escape(str(p.get('port')))}/{html.escape(str(p.get('protocol')))}</code>"
+            for p in allowed_ports_list
+        )
     else:
-        allowed_str = _("router", "allowed_ports_none", "По умолчанию")
+        allowed_str = _("router", "allowed_ports_none")
     
     rows = []
     rows.append('<table bordered striped compact>')
@@ -101,7 +109,7 @@ def get_router_client_details_card(
     rows.append(f'    <td align="left">{ban_status}</td>')
     rows.append('  </tr>')
     rows.append('  <tr>')
-    rows.append(f'    <td align="left"><b>{_("router", "col_allowed_ports", "Разрешенные порты")}</b></td>')
+    rows.append(f'    <td align="left"><b>{_("router", "col_allowed_ports")}</b></td>')
     rows.append(f'    <td align="left">{allowed_str}</td>')
     rows.append('  </tr>')
     rows.append('</table>\n')
@@ -139,28 +147,28 @@ def get_router_active_bans_text(
         port_bans = full_ban
         full_ban = None
 
-    text = _("router", "active_bans_header", ip=ip)
+    text = _("router", "active_bans_header", ip=html.escape(str(ip)))
     if full_ban:
         expire = full_ban.get('expire_time')
         expire_label = expire.split(".")[0].replace("T", " ") if expire else _("router", "dur_forever")
-        text += _("router", "active_ban_ip_item", expire=expire_label)
+        text += _("router", "active_ban_ip_item", expire=html.escape(str(expire_label)))
         
     for pb in (port_bans or []):
-        p = pb.get('port')
-        proto = pb.get('protocol')
+        p = html.escape(str(pb.get('port')))
+        proto = html.escape(str(pb.get('protocol')))
         expire = pb.get('expire_time')
         expire_label = expire.split(".")[0].replace("T", " ") if expire and expire != "never" else _("router", "dur_forever")
-        text += _("router", "active_ban_port_item", port=p, proto=proto, expire=expire_label)
+        text += _("router", "active_ban_port_item", port=p, proto=proto, expire=html.escape(str(expire_label)))
         
     allowed_ports_list = allowed_ports if isinstance(allowed_ports, list) else []
     if allowed_ports_list:
-        text += f"\n\n🟢 <b>{_('router', 'col_allowed_ports', 'Разрешенные порты')}:</b>\n"
+        text += f"\n\n🟢 <b>{_('router', 'col_allowed_ports')}:</b>\n"
         for ap in allowed_ports_list:
-            p = ap.get('port')
-            proto = ap.get('protocol')
-            reason = ap.get('reason', 'Вручную')
-            if p == 0 or proto == 'all':
-                text += f"  • 🌐 <b>{_('router', 'allowed_ports_all', 'Все порты (Доверенный)')}</b> ({reason})\n"
+            p = html.escape(str(ap.get('port')))
+            proto = html.escape(str(ap.get('protocol')))
+            reason = html.escape(str(ap.get('reason') or _('router', 'reason_manual')))
+            if str(ap.get('port')) == "0" or ap.get('protocol') == 'all':
+                text += f"  • 🌐 <b>{_('router', 'allowed_ports_all')}</b> ({reason})\n"
             else:
                 text += f"  • <code>{p}/{proto}</code> ({reason})\n"
 

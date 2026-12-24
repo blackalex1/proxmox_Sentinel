@@ -184,7 +184,7 @@ async def test_real_panel_disable_and_enable_client(live_spectre_panel):
     panel_name, success, msg = results_ban[0]
     assert panel_name == "Real-Panel-VPS"
     assert success is True
-    assert "blocked" in msg.lower() or "disabled" in msg.lower() or "terminated" in msg.lower()
+    assert any(k in msg.lower() for k in ("blocked", "disabled", "terminated", "заблокирован"))
 
     # 2. Проверяем состояние в БД панели напрямую
     from backend.database import db_session
@@ -193,7 +193,7 @@ async def test_real_panel_disable_and_enable_client(live_spectre_panel):
         client_db = session.query(ClientStats).filter_by(email="attacker@spectre.com").first()
         assert client_db is not None
         assert client_db.enable == 0
-        assert client_db.block_reason == "IPS Auto-blocked"
+        assert client_db.block_reason in ("IPS Auto-blocked", "Автоблокировка IPS")
 
     # 3. Запрос на разблокировку клиента
     results_unban = await manager.enable_client_everywhere("attacker@spectre.com")

@@ -1,78 +1,37 @@
 import sys
 import os
 import logging
-from core.config import settings, env_path, ensure_utf8_env
+from core.config import settings, env_path
+from core.env_utils import echo_lang, print_lang, read_env_file, set_env_value
 from core.messages.i18n import _
 
-def echo_lang(ru, en):
-    return ru if settings.bot_language == 'ru' else en
-
-def print_lang(ru, en):
-    print(echo_lang(ru, en))
 
 def prompt_variable(key, description, default=""):
     # Read current value from env_path if exists
-    current_val = ""
-    if os.path.exists(env_path):
-        with open(env_path, 'r', encoding='utf-8') as f:
-            for line in f:
-                if line.strip().startswith(f"{key}="):
-                    current_val = line.strip().split('=', 1)[1]
-                    current_val = current_val.strip("'\"")
-                    break
-    if not current_val:
-        current_val = default
+    current_val = read_env_file(env_path).get(key, "") or default
 
     prompt_msg = f"\n👉 {description}"
     if current_val:
-        if settings.bot_language == 'ru':
-            print(f"{prompt_msg}\n   [Текущее значение / По умолчанию: {current_val}]")
-        else:
-            print(f"{prompt_msg}\n   [Current Value / Default: {current_val}]")
+        print(f"{prompt_msg}\n   " + echo_lang(
+            f"[Текущее значение / По умолчанию: {current_val}]",
+            f"[Current Value / Default: {current_val}]",
+        ))
     else:
         print(prompt_msg)
 
     try:
-        if settings.bot_language == 'ru':
-            user_input = input("   Введите значение (нажмите Enter для сохранения текущего): ").strip()
-        else:
-            user_input = input("   Enter value (press Enter to keep current): ").strip()
+        user_input = input(echo_lang(
+            "   Введите значение (нажмите Enter для сохранения текущего): ",
+            "   Enter value (press Enter to keep current): ",
+        )).strip()
     except (KeyboardInterrupt, EOFError):
         user_input = ""
 
     if not user_input:
         user_input = current_val
 
-    # Write/update in .env
-    ensure_utf8_env(env_path)
-    lines = []
-    found = False
-    if os.path.exists(env_path):
-        with open(env_path, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
-
-    new_lines = []
-    for line in lines:
-        if line.strip().startswith(f"{key}="):
-            new_lines.append(f"{key}={user_input}\n")
-            found = True
-        else:
-            new_lines.append(line)
-
-    if not found:
-        if new_lines and not new_lines[-1].endswith('\n'):
-            new_lines[-1] += '\n'
-        new_lines.append(f"{key}={user_input}\n")
-
-    tmp_path = f"{env_path}.tmp"
-    with open(tmp_path, 'w', encoding='utf-8') as f:
-        f.writelines(new_lines)
-    os.replace(tmp_path, env_path)
-        
-    if settings.bot_language == 'ru':
-        print(f"   ✓ Сохранено: {key}={user_input}")
-    else:
-        print(f"   ✓ Saved: {key}={user_input}")
+    set_env_value(env_path, key, user_input, create_if_missing=True)
+    print_lang(f"   ✓ Сохранено: {key}={user_input}", f"   ✓ Saved: {key}={user_input}")
     return user_input
 
 def verify_env_configuration():
@@ -96,9 +55,12 @@ def verify_env_configuration():
         if not settings.has_admins():
             missing.append(_("logs", "env_verifier_admin_ids"))
             
-        # 3. Мониторинг Proxmox
+        # 3. Мониторинг Proxmox (одиночный хост или PROXMOX_HOSTS_JSON)
         proxmox_fields = [settings.proxmox_host, settings.proxmox_user, settings.proxmox_token_id, settings.proxmox_token_secret]
-        has_all_proxmox = all(proxmox_fields)
+        has_all_proxmox = all(proxmox_fields) or any(
+            all([h.get("host"), h.get("user"), h.get("token_id"), h.get("token_secret")])
+            for h in settings.get_proxmox_hosts()
+        )
         if not has_all_proxmox:
             missing.append(_("logs", "env_verifier_proxmox"))
             
@@ -139,7 +101,7 @@ def verify_env_configuration():
             logging.warning(f"  - {item}")
             
         # If interactive, prompt to configure
-        if sys.stdin.isatty():
+        if sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("ENV_NON_INTERACTIVE") != "1":
             try:
                 if settings.bot_language == 'ru':
                     print("\n⚠️ В конфигурации .env обнаружены недостающие или незаполненные важные параметры:")

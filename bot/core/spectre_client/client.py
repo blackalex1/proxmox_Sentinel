@@ -4,22 +4,9 @@ import aiohttp
 import json
 from typing import Optional, Tuple
 
+from core.env_utils import parse_env_content
+
 logger = logging.getLogger(__name__)
-
-
-def parse_env_content(content: str) -> dict:
-    """
-    Парсит содержимое .env файла в словарь.
-    """
-    result = {}
-    for line in content.splitlines():
-        line = line.strip()
-        if not line or line.startswith('#'):
-            continue
-        if '=' in line:
-            k, v = line.split('=', 1)
-            result[k.strip()] = v.strip().strip('"').strip("'")
-    return result
 
 
 async def probe_panel_url(ip: str, port: str) -> str:
@@ -67,7 +54,18 @@ class SpectrePanelInstance:
     """
     Представляет инстанс Spectre Panel (локальный LXC или удаленный VPS).
     """
-    def __init__(self, name: str, url: str, token: str, secret_path: str, source_type: str, identifier: str, env_path: str = None):
+    def __init__(
+        self,
+        name: str,
+        url: str,
+        token: str,
+        secret_path: str,
+        source_type: str,
+        identifier: str,
+        env_path: str = None,
+        verify_ssl: bool = False,
+        pve_host_id: Optional[str] = None,
+    ):
         self.name = name
         self.url = url.rstrip('/')
         self.token = token
@@ -75,57 +73,68 @@ class SpectrePanelInstance:
         self.source_type = source_type  # 'lxc' или 'vps'
         self.identifier = identifier    # VMID для LXC, IP для VPS
         self.env_path = env_path
-        
+        self.verify_ssl = verify_ssl
+        self.pve_host_id = pve_host_id
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._session_loop = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        loop = asyncio.get_running_loop()
+        if (
+            self._session is None
+            or self._session.closed
+            or self._session_loop is not loop
+        ):
+            if self._session is not None and not self._session.closed:
+                try:
+                    await self._session.close()
+                except Exception:
+                    pass
+            ssl_opt = None if self.verify_ssl else False
+            connector = aiohttp.TCPConnector(ssl=ssl_opt)
+            self._session = aiohttp.ClientSession(connector=connector)
+            self._session_loop = loop
+        return self._session
+
+    async def close(self) -> None:
+        """Закрывает переиспользуемую HTTP-сессию экземпляра панели."""
+        if self._session is not None and not self._session.closed:
+            try:
+                await self._session.close()
+            except Exception:
+                pass
+        self._session = None
+        self._session_loop = None
+
+    async def _parse_json_or_raw(self, response: aiohttp.ClientResponse) -> dict:
+        try:
+            data = await response.json()
+            return data if isinstance(data, dict) else {"raw_content": data}
+        except Exception:
+            text = await response.text()
+            try:
+                parsed = json.loads(text)
+                return parsed if isinstance(parsed, dict) else {"raw_content": parsed}
+            except Exception:
+                return {"raw_content": text}
+
     async def request(self, method: str, path: str, **kwargs) -> Tuple[bool, dict]:
         """
         Выполняет авторизованный запрос к API панели.
         """
         url = f"{self.url}/{path.lstrip('/')}"
-        headers = kwargs.pop('headers', {})
+        headers = dict(kwargs.pop('headers', {}) or {})
         headers['Authorization'] = f"Bearer {self.token}"
-        
-        # Для безопасности отключаем жесткую проверку SSL на самоподписанных сертификатах
-        connector = aiohttp.TCPConnector(ssl=False)
+        timeout = kwargs.pop('timeout', 5)
+
         try:
-            async with aiohttp.ClientSession(connector=connector) as session:
-                async with session.request(method, url, headers=headers, timeout=5, **kwargs) as response:
-                    if response.status == 200:
-                        try:
-                            data = await response.json()
-                            return True, data
-                        except Exception:
-                            # Для бэкапа (может возвращать JSON или файл)
-                            text = await response.text()
-                            try:
-                                return True, json.loads(text)
-                            except Exception:
-                                return True, {"raw_content": text}
-                    else:
-                        text = await response.text()
-                        logging.warning("spectre_api_error", self.name, response.status, text[:200])
-                        return False, {"error": f"HTTP {response.status}", "details": text}
-        except (aiohttp.ClientConnectorError, aiohttp.ClientSSLError, aiohttp.ServerDisconnectedError) as e:
-            # Резервная попытка с альтернативным протоколом (http <-> https)
-            alt_scheme = "http" if self.url.startswith("https://") else "https"
-            alt_url = f"{alt_scheme}://{self.url.split('://', 1)[1]}"
-            alt_full_url = f"{alt_url}/{path.lstrip('/')}"
-            try:
-                async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as alt_session:
-                    async with alt_session.request(method, alt_full_url, headers=headers, timeout=5, **kwargs) as response:
-                        if response.status == 200:
-                            self.url = alt_url
-                            try:
-                                return True, await response.json()
-                            except Exception:
-                                text = await response.text()
-                                try:
-                                    return True, json.loads(text)
-                                except Exception:
-                                    return True, {"raw_content": text}
-            except Exception:
-                pass
-            logging.error("spectre_api_exception_during_request", self.name, e)
-            return False, {"error": str(e)}
+            session = await self._get_session()
+            async with session.request(method, url, headers=headers, timeout=timeout, **kwargs) as response:
+                if response.status == 200:
+                    return True, await self._parse_json_or_raw(response)
+                text = await response.text()
+                logging.warning("spectre_api_error", self.name, response.status, text[:200])
+                return False, {"error": f"HTTP {response.status}", "details": text}
         except Exception as e:
             logging.error("spectre_api_exception_during_request", self.name, e)
             return False, {"error": str(e)}

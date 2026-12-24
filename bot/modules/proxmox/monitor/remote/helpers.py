@@ -1,6 +1,7 @@
 import os
 import logging
 
+import core.sys_utils as _sys_utils
 from core.sys_utils import (
     bot_public_ip,
     decode_hex_ip,
@@ -23,20 +24,24 @@ async def refresh_remote_key_cache(server):
             logging.error("remote_key_cache_error_updating_key_cache", server['ip'], stderr)
             return
             
-        new_cache = {}
-        for line in stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            parts = line.split()
-            if len(parts) >= 3:
-                fingerprint = parts[1]
-                comment_parts = parts[2:-1]
-                if not comment_parts:
-                    comment_parts = parts[2:]
-                comment = " ".join(comment_parts).strip()
-                if comment:
-                    new_cache[fingerprint] = comment
+        from core import sentinel_core_bridge
+
+        new_cache = sentinel_core_bridge.parse_ssh_keygen_list(stdout)
+        if new_cache is None:
+            new_cache = {}
+            for line in stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) >= 3:
+                    fingerprint = parts[1]
+                    comment_parts = parts[2:-1]
+                    if not comment_parts:
+                        comment_parts = parts[2:]
+                    comment = " ".join(comment_parts).strip()
+                    if comment:
+                        new_cache[fingerprint] = comment
                     
         global remote_key_caches
         remote_key_caches[server['ip']] = new_cache
@@ -63,15 +68,27 @@ def get_active_ssh_ports_for_vps(vps_ip):
     # 2. Проверяем все сокеты процесса бота и его дочерних процессов
     try:
         my_pid = os.getpid()
+        helpers_unpatched = (
+            get_child_pids is _sys_utils.get_child_pids
+            and get_process_socket_inodes is _sys_utils.get_process_socket_inodes
+            and parse_tcp_file is _sys_utils.parse_tcp_file
+        )
+        if helpers_unpatched:
+            from core import sentinel_core_bridge
+            go_ports = sentinel_core_bridge.find_local_bot_socket_ports(my_pid, str(vps_ip or ""), "")
+            if go_ports is not None:
+                ports.extend(go_ports)
+                return list(set(ports))
+
         child_pids = get_child_pids(my_pid)
         all_pids = [my_pid] + child_pids
-        
+
         for pid in all_pids:
             try:
                 process_inodes = get_process_socket_inodes(pid)
                 if not process_inodes:
                     continue
-                    
+
                 for tcp_file in [f"/proc/{pid}/net/tcp", f"/proc/{pid}/net/tcp6"]:
                     conns = parse_tcp_file(tcp_file)
                     for local_port, remote_ip, remote_port, inode in conns:

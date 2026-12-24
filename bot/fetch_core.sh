@@ -96,13 +96,19 @@ esac
 
 REPO="blackalex1/sentinel-core"
 
-# Determine target binary & library names
+# Determine target binary & library names matching release artifacts
 if [ "$OS" = "windows" ]; then
     BIN_NAME="sentinel-core-windows-${ARCH}.exe"
     DEST_BIN="$BIN_DIR/sentinel-core.exe"
-    LIB_NAME="sentinel-core-windows-${ARCH}.dll"
-    DEST_LIB="$BIN_DIR/sentinel-core.dll"
-    ALT_LIB="$BIN_DIR/libsentinel-core.dll"
+    LIB_NAME="libsentinel-core-windows-${ARCH}.dll"
+    DEST_LIB="$BIN_DIR/libsentinel-core.dll"
+    ALT_LIB="$BIN_DIR/sentinel-core.dll"
+elif [ "$OS" = "darwin" ]; then
+    BIN_NAME="sentinel-core-darwin-${ARCH}"
+    DEST_BIN="$BIN_DIR/sentinel-core"
+    LIB_NAME="libsentinel-core-darwin-${ARCH}.dylib"
+    DEST_LIB="$BIN_DIR/libsentinel-core.dylib"
+    ALT_LIB="$BIN_DIR/sentinel-core.dylib"
 else
     BIN_NAME="sentinel-core-${OS}-${ARCH}"
     DEST_BIN="$BIN_DIR/sentinel-core"
@@ -140,7 +146,7 @@ API_URLS=(
 )
 
 if command -v curl &>/dev/null; then
-    API_CURL_OPTS=("-fsSL" "-k" "-H" "User-Agent: SentinelController/1.0" "--connect-timeout" "5" "--max-time" "10")
+    API_CURL_OPTS=("-fsSL" "-H" "User-Agent: SentinelController/1.0" "--connect-timeout" "5" "--max-time" "10")
     if [ -n "$VALID_PROXY" ]; then
         PROXY_ARG="$VALID_PROXY"
         [[ "$PROXY_ARG" =~ ^socks5:// ]] && PROXY_ARG="socks5h://${PROXY_ARG#socks5://}"
@@ -234,9 +240,10 @@ echo "[+] Выбранная версия Sentinel-Core: $SELECTED_TAG"
 # 5. Fetch asset digests from GitHub API
 DIGEST_FILE="/tmp/sentinel_core_digests.$$"
 rm -f "$DIGEST_FILE"
+trap 'rm -f "$DIGEST_FILE"' EXIT
 
 if command -v curl &>/dev/null; then
-    DIG_CURL_OPTS=("-fsSL" "-k" "--connect-timeout" "5" "--max-time" "10")
+    DIG_CURL_OPTS=("-fsSL" "--connect-timeout" "5" "--max-time" "10")
     if [ -n "$VALID_PROXY" ]; then
         PROXY_ARG="$VALID_PROXY"
         [[ "$PROXY_ARG" =~ ^socks5:// ]] && PROXY_ARG="socks5h://${PROXY_ARG#socks5://}"
@@ -329,7 +336,7 @@ download_asset() {
         echo "  ➜ Попытка загрузки $ASSET_NAME из $HOST_LABEL..."
 
         if command -v curl &>/dev/null; then
-            local OPTS=("-fsSL" "-k")
+            local OPTS=("-fsSL")
             if [ -n "$VALID_PROXY" ]; then
                 local PROXY_ARG="$VALID_PROXY"
                 [[ "$PROXY_ARG" =~ ^socks5:// ]] && PROXY_ARG="socks5h://${PROXY_ARG#socks5://}"
@@ -343,7 +350,7 @@ download_asset() {
         fi
 
         if [ ! -s "$TMP_FILE" ] && command -v wget &>/dev/null; then
-            local WGET_OPTS=(-q --no-check-certificate -T 10 -t 1)
+            local WGET_OPTS=(-q -T 10 -t 1)
             if [ "$IS_MIRROR" -eq 0 ] && [ -n "$VALID_PROXY" ]; then
                 WGET_OPTS+=("-e" "http_proxy=$VALID_PROXY" "-e" "https_proxy=$VALID_PROXY")
             fi
@@ -351,20 +358,18 @@ download_asset() {
         fi
 
         if [ ! -s "$TMP_FILE" ] && command -v python3 &>/dev/null; then
-            python3 -c "
-import urllib.request, ssl
+            DL_URL="$URL" DL_TMP="$TMP_FILE" DL_PROXY=$([ "$IS_MIRROR" -eq 0 ] && echo "$VALID_PROXY" || echo "") python3 -c "
+import os, ssl, urllib.request
 ctx = ssl.create_default_context()
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
 https_handler = urllib.request.HTTPSHandler(context=ctx)
-proxy = '$VALID_PROXY' if $IS_MIRROR == 0 else ''
+proxy = os.environ.get('DL_PROXY', '')
 handlers = [https_handler]
 if proxy:
     handlers.append(urllib.request.ProxyHandler({'http': proxy, 'https': proxy}))
 opener = urllib.request.build_opener(*handlers)
-req = urllib.request.Request('$URL', headers={'User-Agent': 'SentinelController/1.0'})
+req = urllib.request.Request(os.environ['DL_URL'], headers={'User-Agent': 'SentinelController/1.0'})
 try:
-    with opener.open(req, timeout=15) as r, open('$TMP_FILE', 'wb') as f:
+    with opener.open(req, timeout=15) as r, open(os.environ['DL_TMP'], 'wb') as f:
         f.write(r.read())
 except Exception:
     pass
@@ -378,17 +383,20 @@ except Exception:
                 continue
             fi
 
-            # Digest check
+            # Digest check (mandatory when release digests were fetched)
             local EXPECTED_ENTRY=""
-            if [ -f "$DIGEST_FILE" ]; then
+            if [ -s "$DIGEST_FILE" ]; then
                 EXPECTED_ENTRY=$(grep -E "^${ASSET_NAME}=" "$DIGEST_FILE" 2>/dev/null | head -n 1)
-            fi
-            local EXPECTED_DIGEST=$(echo "$EXPECTED_ENTRY" | cut -d'=' -f2 | tr -d '\r\n ')
-            local EXPECTED_HASH="${EXPECTED_DIGEST#sha256:}"
-            if [ -n "$EXPECTED_HASH" ]; then
+                local EXPECTED_DIGEST=$(echo "$EXPECTED_ENTRY" | cut -d'=' -f2 | tr -d '\r\n ')
+                local EXPECTED_HASH="${EXPECTED_DIGEST#sha256:}"
+                if [ -z "$EXPECTED_HASH" ]; then
+                    echo "[-] В релизе отсутствует SHA-256 для $ASSET_NAME, пропуск..."
+                    rm -f "$TMP_FILE"
+                    continue
+                fi
                 local ACTUAL_HASH
                 ACTUAL_HASH=$(calc_sha256 "$TMP_FILE")
-                if [ -n "$ACTUAL_HASH" ] && [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
+                if [ -z "$ACTUAL_HASH" ] || [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
                     echo "[-] Несовпадение SHA-256 для $ASSET_NAME. Пробуем следующее зеркало..."
                     rm -f "$TMP_FILE"
                     continue
@@ -409,7 +417,6 @@ except Exception:
         rm -f "$TMP_FILE"
     done
 
-    rm -f "$DIGEST_FILE"
     if [ "$SUCCESS" -eq 0 ]; then
         if [ -f "$DEST_PATH" ]; then
             echo "[-] Не удалось загрузить $ASSET_NAME из релиза. Сохранена локальная копия."

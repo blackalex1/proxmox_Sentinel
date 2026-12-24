@@ -1,28 +1,5 @@
-import datetime
-import re
 from typing import Optional, List, Tuple
 from core import sentinel_core_bridge
-
-def parse_xray_timestamp(line: str) -> Optional[datetime.datetime]:
-    """Парсинг временной метки Xray/Sing-box."""
-    try:
-        match = re.search(r"(\d{4}[/-]\d{2}[/-]\d{2}[ T]\d{2}:\d{2}:\d{2})", line)
-        if match:
-            t_str = match.group(1).replace("/", "-").replace("T", " ")
-            return datetime.datetime.strptime(t_str, "%Y-%m-%d %H:%M:%S")
-    except Exception:
-        pass
-    return None
-
-def parse_hysteria_timestamp(line: str) -> Optional[datetime.datetime]:
-    """Парсинг временной метки Hysteria 2."""
-    try:
-        match = re.search(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", line)
-        if match:
-            return datetime.datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S")
-    except Exception:
-        pass
-    return None
 
 def find_email_in_hysteria_log(
     lines: List[str],

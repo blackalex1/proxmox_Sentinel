@@ -37,38 +37,98 @@ translations = {'ansible': {'missing_dir': '🛠 <b>Ansible Control:</b>\n'
              'reboot_success': '✅ Reboot command sent successfully to <b>{host_name}</b>!',
              'reboot_failed': '❌ Failed to reboot hosts <b>{host_name}</b>:\n<pre><code>{error_msg}</code></pre>',
              'target_all_hosts': 'on <b>all hosts</b>',
-             'target_host': 'on host: <b>{host}</b>'},
- 'nodes': {'vps_offline_alert': '# ⚠️ VPS Offline\n'
-                                '---\n'
+             'target_host': 'on host: <b>{host}</b>',
+             'btn_setup_env': '🔑 Setup Environment',
+             'btn_refresh_list': '🔄 Refresh List',
+             'btn_back_to_menu': '🔙 Back to Main Menu',
+             'btn_setup_host': '🖥 Setup on Proxmox Host',
+             'btn_setup_lxc': '📦 Setup in all active LXC',
+             'btn_setup_vps': '🌐 Setup on all remote VPS',
+             'btn_back': '🔙 Back',
+             'btn_run_selected': '▶️ Run on selected ({count})',
+             'btn_run_all': '🌍 Run everywhere (All)',
+             'btn_cancel': '🔙 Cancel',
+             'btn_reboot_host': '{emoji} 🔄 Reboot {host}',
+             'btn_reboot_selected': '▶️ Reboot selected ({count})',
+             'playbook_not_found': 'Playbook file not found!',
+             'no_hosts_selected': 'No hosts selected!',
+             'no_reboot_hosts_selected': 'No hosts selected for reboot!',
+             'checking_hosts_status': 'Checking host status...',
+             'setup_hosts_multi_header': '<b>Proxmox VE Hosts:</b>\n',
+             'setup_hosts_single_header': '<b>Proxmox VE Host:</b>\n',
+             'setup_lxc_header': '<b>LXC Containers:</b>\n',
+             'setup_lxc_empty': '<b>LXC Containers:</b>\n<i>No active containers</i>\n\n',
+             'setup_vps_header': '<b>Remote VPS Servers:</b>\n',
+             'setup_vps_empty': '<b>Remote VPS Servers:</b>\n<i>No configured VPS servers</i>\n\n',
+             'exec_invalid_param': '❌ <b>Invalid Ansible run parameter:</b> <code>{err}</code>',
+             'exec_invalid_host': '❌ <b>Invalid hostname:</b> <code>{err}</code>',
+             'exec_starting_toast': 'Starting...',
+             'exec_status_success': '✅ Success',
+             'exec_status_failed': '❌ Error (Code: {code})',
+             'exec_full_log_caption': '📝 Full log <b>{filename}</b> {target_text}.\nStatus: {status}',
+             'exec_report_text': '📝 Report for <b>{filename}</b> {target_text}\nStatus: {status}\n'
+                                 '<pre><code class=\'language-bash\'>{log}</code></pre>',
+             'exec_reboot_required': '\n\n⚠️ <b>Reboot required for:</b>\n{hosts}',
+             'exec_system_error': '❌ System error initializing Ansible:\n'
+                                  'Make sure \'ansible-playbook\' is installed.\n'
+                                  '<code>{err}</code>',
+             'col_server': 'Server',
+             'col_status': 'Status',
+             'col_action': 'Action',
+             'reboot_status_critical_pve': '🔴 Critical (PVE)',
+             'reboot_status_pending': '⚠️ Reboot needed',
+             'reboot_status_rebooting': '⏳ Rebooting',
+             'reboot_status_done': '✅ Rebooted',
+             'reboot_status_failed': '❌ Failed',
+             'btn_table_reboot': 'Reboot',
+             'btn_table_reboot_critical': 'Reboot (risk)',
+             'btn_table_rebooting': 'Rebooting...',
+             'btn_table_rebooted': 'Sent',
+             'btn_table_retry': 'Retry',
+             'btn_reboot_safe_all': 'Reboot safe ({count})',
+             'btn_reboot_all': 'Reboot ALL ({count})',
+             'btn_all_rebooted': 'All rebooted',
+             'btn_reboot_host_critical': '{emoji} ⚠️ {host} (Critical PVE)',
+             'btn_select_safe': 'Safe only ({count})',
+             'btn_select_all': 'Select all ({count})',
+             'btn_clear_selection': 'Clear selection',
+             'critical_node_warning_prefix': '🔴 Critical node ({hosts}): ',
+             'critical_node_warning_body': 'rebooting the Proxmox hypervisor will temporarily stop all running LXC/VMs and this bot.',
+             'details_log_summary': '📋 Playbook execution log (expand)',
+             'doc_log_caption': '📄 Full log {filename} ({size} chars)',
+             'rich_report_heading': '📝 Report for {filename}',
+             'rich_report_target_line': 'Target: {target_text} · Status: {status}',
+             'toast_rebooting_host': '⏳ Rebooting {host}...',
+             'toast_rebooting_critical': '⚠️ Rebooting critical node {host}...',
+             'toast_rebooting_safe': '⏳ Rebooting safe hosts ({count})...',
+             'toast_rebooting_all': '⚠️ Rebooting ALL hosts ({count})...',
+             'toast_already_rebooted': 'Host {host} is already rebooting or rebooted',
+             'toast_reboot_session_expired': 'List expired — please re-run the playbook.',
+             'toast_no_safe_hosts': 'No non-critical hosts available',
+             'toast_no_pending_hosts': 'All hosts are already rebooted'},
+ 'nodes': {'vps_offline_alert': '# ⚠️ [Remote Monitor] Remote VPS server is offline!\n'
                                 '\n'
-                                '### ⚠️ [Remote Monitor] Remote VPS server is offline!\n'
+                                '<blockquote>SSH port stopped responding during scheduled health check.</blockquote>\n'
                                 '\n'
                                 '| Parameter | Value |\n'
                                 '| :--- | :--- |\n'
                                 '| **🌐 IP Address** | `{ip}` |\n'
                                 '| **🔌 Status** | 🔴 Offline (SSH port closed) |\n',
-           'vps_online_alert': '# ✅ VPS Online\n'
-                               '---\n'
-                               '\n'
-                               '### ✅ [Remote Monitor] Connection with VPS restored!\n'
+           'vps_online_alert': '# ✅ [Remote Monitor] Connection with VPS restored!\n'
                                '\n'
                                '| Parameter | Value |\n'
                                '| :--- | :--- |\n'
                                '| **🌐 IP Address** | `{ip}` |\n'
                                '| **🔌 Status** | 🟢 Online (Connection restored) |\n',
-           'node_offline_alert': '# ⚠️ Node Offline\n'
-                                 '---\n'
+           'node_offline_alert': '# ⚠️ [Cluster Monitor] Server is offline!\n'
                                  '\n'
-                                 '### ⚠️ [Cluster Monitor] Server is offline!\n'
+                                 '<blockquote>Proxmox cluster node transitioned to offline status.</blockquote>\n'
                                  '\n'
                                  '| Parameter | Value |\n'
                                  '| :--- | :--- |\n'
                                  '| **🖥 Server** | **{node_name}** |\n'
                                  '| **🔌 Status** | 🔴 {status} |\n',
-           'node_online_alert': '# ✅ Node Online\n'
-                                '---\n'
-                                '\n'
-                                '### ✅ [Cluster Monitor] Server is back online!\n'
+           'node_online_alert': '# ✅ [Cluster Monitor] Server is back online!\n'
                                 '\n'
                                 '| Parameter | Value |\n'
                                 '| :--- | :--- |\n'
@@ -115,10 +175,10 @@ translations = {'ansible': {'missing_dir': '🛠 <b>Ansible Control:</b>\n'
              'back_to_vm_btn': '🔙 Back to VM',
              'refresh_traffic_btn': '🔄 Refresh Activity',
              'back_to_panel_btn': '🔙 Back to Panel',
-             'confirm_host_reboot_title': '⚠️ <b>WARNING! Host Reboot ({node_name})</b>\n'
+             'confirm_host_reboot_title': '<b>⚠️ WARNING! Host Reboot ({node_name})</b>\n'
                                           '\n'
-                                          'Are you sure you want to reboot hypervisor <b>{node_name}</b>?\n'
-                                          '<i>This will stop all running VMs and LXC containers on this host!</i>',
+                                          '<blockquote>Are you sure you want to reboot hypervisor <b>{node_name}</b>?\n'
+                                          'This will stop all running VMs and LXC containers on this host!</blockquote>',
              'confirm_host_reboot_yes': '⚠️ Yes, Reboot Host!',
              'confirm_host_reboot_cancel': '❌ Cancel',
              'host_reboot_initiated': '⏳ Host reboot request sent for {node_name}!',
@@ -167,37 +227,37 @@ translations = {'ansible': {'missing_dir': '🛠 <b>Ansible Control:</b>\n'
              'traffic_truncated': '\n\n<i>... [Part of activity truncated due to Telegram size limits] ...</i>',
              'traffic_actual': 'Activity is up to date',
              'traffic_error': 'Error retrieving network activity: {err_msg}'},
- 'resources': {'vps_cpu_alert': '# ⚠️ CPU High Load\n'
-                                '---\n'
+ 'resources': {'vps_cpu_alert': '# ⚠️ [VPS Monitor] High CPU load (>5 min)!\n'
                                 '\n'
-                                '### ⚠️ [VPS Monitor] High CPU load (more than 5 minutes)!\n'
-                                '\n'
-                                '| Parameter | Value |\n'
-                                '| :--- | :--- |\n'
-                                '| **🌐 VPS IP** | `{ip}` |\n'
-                                '| **🔴 CPU load** | **{cpu:.1f}%** (Threshold: {threshold}%) |\n',
-               'vps_ram_alert': '# ⚠️ RAM High Usage\n'
-                                '---\n'
-                                '\n'
-                                '### ⚠️ [VPS Monitor] High RAM usage (more than 5 minutes)!\n'
+                                '<blockquote>CPU usage exceeds the {threshold}% threshold. Inspect active processes.</blockquote>\n'
                                 '\n'
                                 '| Parameter | Value |\n'
                                 '| :--- | :--- |\n'
                                 '| **🌐 VPS IP** | `{ip}` |\n'
-                                '| **🔴 RAM load** | **{ram_pct:.1f}%** (Threshold: {threshold}%) |\n',
-               'vps_disk_alert': '# ⚠️ Disk Full Alert\n'
-                                 '---\n'
+                                '| **🔴 CPU load** | **{cpu:.1f}%** (Threshold: {threshold}%) |\n'
+                                '\n'
+                                '*Sentinel Resource Monitor*',
+               'vps_ram_alert': '# ⚠️ [VPS Monitor] High RAM usage (>5 min)!\n'
+                                '\n'
+                                '<blockquote>Memory consumption exceeds the {threshold}% threshold.</blockquote>\n'
+                                '\n'
+                                '| Parameter | Value |\n'
+                                '| :--- | :--- |\n'
+                                '| **🌐 VPS IP** | `{ip}` |\n'
+                                '| **🔴 RAM load** | **{ram_pct:.1f}%** (Threshold: {threshold}%) |\n'
+                                '\n'
+                                '*Sentinel Resource Monitor*',
+               'vps_disk_alert': '# ⚠️ [VPS Monitor] VPS Disk space running low!\n'
                                  '\n'
-                                 '### ⚠️ [VPS Monitor] VPS Disk space running low!\n'
+                                 '<blockquote>Root filesystem disk usage exceeds {threshold}%. Clean up logs or cache.</blockquote>\n'
                                  '\n'
                                  '| Parameter | Value |\n'
                                  '| :--- | :--- |\n'
                                  '| **🌐 VPS IP** | `{ip}` |\n'
-                                 '| **🔴 Disk usage** | **{disk_pct:.1f}%** (Threshold: {threshold}%) |\n',
-               'lxc_state_alert': '# {emoji} VM Status Alert\n'
-                                  '---\n'
-                                  '\n'
-                                  '### {emoji} LXC Container status changed!\n'
+                                 '| **🔴 Disk usage** | **{disk_pct:.1f}%** (Threshold: {threshold}%) |\n'
+                                 '\n'
+                                 '*Sentinel Resource Monitor*',
+               'lxc_state_alert': '# {emoji} LXC {vmid} ({name}) Status Changed\n'
                                   '\n'
                                   '| Parameter | Value |\n'
                                   '| :--- | :--- |\n'
@@ -205,32 +265,40 @@ translations = {'ansible': {'missing_dir': '🛠 <b>Ansible Control:</b>\n'
                                   '| **🏷 Name** | `{name}` |\n'
                                   '| **⚡️ Server** | `{node_name}` |\n'
                                   '| **ℹ️ Status** | **{status_text}** |\n',
-               'lxc_cpu_alert': '# ⚠️ CPU Load Alert\n'
-                                '---\n'
+               'lxc_cpu_alert': '# ⚠️ [LXC Monitor] High CPU load (>5 min)!\n'
                                 '\n'
-                                '### ⚠️ [LXC Monitor] High CPU load (more than 5 minutes)!\n'
+                                '<blockquote>Container CPU usage exceeds the {threshold}% threshold.</blockquote>\n'
                                 '\n'
                                 '| Parameter | Value |\n'
                                 '| :--- | :--- |\n'
                                 '| **📦 LXC Container** | {vmid} (`{name}`) |\n'
-                                '| **🔴 CPU load** | **{cpu:.1f}%** (Threshold: {threshold}%) |\n',
-               'lxc_ram_alert': '# ⚠️ RAM Load Alert\n'
-                                '---\n'
+                                '| **🔴 CPU load** | **{cpu:.1f}%** (Threshold: {threshold}%) |\n'
                                 '\n'
-                                '### ⚠️ [LXC Monitor] High RAM usage (more than 5 minutes)!\n'
+                                '*Sentinel Resource Monitor*',
+               'lxc_ram_alert': '# ⚠️ [LXC Monitor] High RAM usage (>5 min)!\n'
+                                '\n'
+                                '<blockquote>Container memory usage exceeds the {threshold}% threshold.</blockquote>\n'
                                 '\n'
                                 '| Parameter | Value |\n'
                                 '| :--- | :--- |\n'
                                 '| **📦 LXC Container** | {vmid} (`{name}`) |\n'
                                 '| **🔴 RAM usage** | **{mem_pct:.1f}%** ({mem:.1f} / {maxmem:.1f} GB) (Threshold: '
-                                '{threshold}%) |\n',
-               'lxc_disk_alert': '# ⚠️ Disk Full Alert\n'
-                                 '---\n'
+                                '{threshold}%) |\n'
+                                '\n'
+                                '*Sentinel Resource Monitor*',
+               'lxc_disk_alert': '# ⚠️ [LXC Monitor] LXC Disk space running low!\n'
                                  '\n'
-                                 '### ⚠️ [LXC Monitor] LXC Disk space running low!\n'
+                                 '<blockquote>Container disk usage exceeds the {threshold}% threshold.</blockquote>\n'
                                  '\n'
                                  '| Parameter | Value |\n'
                                  '| :--- | :--- |\n'
                                  '| **📦 LXC Container** | {vmid} (`{name}`) |\n'
                                  '| **🔴 Disk usage** | **{disk_pct:.1f}%** ({disk:.1f} / {maxdisk:.1f} GB) (Threshold: '
-                                 '{threshold}%) |\n'}}
+                                 '{threshold}%) |\n'
+                                 '\n'
+                                 '*Sentinel Resource Monitor*',
+               'lxc_status_running': 'RUNNING',
+               'lxc_status_stopped': 'STOPPED',
+               'host_display_prefix': 'Host {name}',
+               'btn_open_proxmox': '🖥️ Open Proxmox VE',
+               'btn_open_status': '📊 System Status'}}

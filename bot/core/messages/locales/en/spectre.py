@@ -418,6 +418,50 @@ translation = {
     "timeline_disconnect": "🔴 [{timestamp}] Disconnected {ip} — {duration}",
     "duration_sec": "{val} sec",
     "duration_min_sec": "{min} min {sec} sec",
-    "duration_hour_min": "{hour} h {min} min"
+    "duration_hour_min": "{hour} h {min} min",
+    "geo_label": "🗺️ Geo",
+    "isp_label": "🏢 ISP",
+    "geo_unknown": "Unknown",
+    "uptime_format": "{days}d {hours}h {minutes}m",
+    "btn_block_ip": "❌ Deny and Block",
+    "btn_unban_audit": "🔓 Unblock",
+    "btn_ctrl_term_sess": "❌ Terminate Session",
+    "btn_ctrl_reset_pwd": "🔑 Reset Password",
+    "auto_backup_caption": "📥 <b>Automatic Spectre Panel Backup</b>\nServer: <code>{name}</code>",
+    "tg_2fa_warning_marker": "\n\n⚠️ Are you sure?",
+    "invalid_data_format_alert": "Data format error",
+    "panel_not_found_alert": "Control panel not found",
+    "request_error_fallback": "Request error",
+    "ip_blocked_msg": (
+        "🛑 <b>IP Connection Blocked!</b>\n\n"
+        "👤 <b>User:</b> <code>{username}</code>\n"
+        "📍 <b>IP Address:</b> <code>{ip}</code>\n\n"
+        "<i>IP added to firewall blacklist; active connections across all cores (Xray, Hysteria 2, Sing-box) forcefully terminated.</i>"
+    ),
+    "ip_blocked_toast": "IP address successfully blocked!",
+    "ip_block_failed_toast": "Failed to block IP: {err}",
+    "ip_approved_msg": (
+        "✅ <b>Connection Allowed</b>\n\n"
+        "👤 <b>User:</b> <code>{username}</code>\n"
+        "📍 <b>IP Address:</b> <code>{ip}</code>\n\n"
+        "<i>IP address confirmed as trusted.</i>"
+    ),
+    "allow_ip_usage": (
+        "<b>Usage:</b> <code>/allow_ip &lt;email&gt; &lt;ip&gt;</code>\n"
+        "Example: <code>/allow_ip Den_double_v2 198.51.100.1</code>"
+    ),
+    "no_panels_connected": "❌ No control panels connected to controller.",
+    "allow_ip_success": "✅ <b>IP {ip} successfully bound/approved for <code>{username}</code>!</b>",
+    "allow_ip_failed": "❌ Failed to update allowed IPs on panels.",
+    "top_period_month_keyword": "month",
+    "mgr_connection_error": "Connection error",
+    "mgr_status_banned": "🟢 <b>Blocked</b>",
+    "mgr_status_unbanned": "🟢 <b>Unblocked</b>",
+    "mgr_status_success": "🟢 <b>Success</b>",
+    "mgr_status_not_required": "⚪ <b>Not required</b>",
+    "mgr_client_missing_note": " <i>(Client missing)</i>",
+    "mgr_status_error": "🔴 <b>Error</b>",
+    "mgr_action_detail_line": "  • <b>{panel_name}</b>: {status_text} <i>({msg})</i>",
+    "mgr_action_missing_line": "  • <b>{panel_name}</b>: {status_text}{missing_note}",
 }
 

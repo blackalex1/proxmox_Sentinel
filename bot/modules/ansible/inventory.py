@@ -49,7 +49,6 @@ def generate_ansible_hosts_ini(directory: str) -> bool:
     Группы автогенерации отключены по запросу пользователя. Пользовательские группы сохраняются.
     """
     from modules.proxmox.api import proxmox
-    from core.config import settings
     from modules.ansible.parser import parse_ansible_inventory
     
     directory = os.path.abspath(directory)
@@ -119,32 +118,58 @@ def generate_ansible_hosts_ini(directory: str) -> bool:
         
     hosts_list = []
     
-    # 3. Добавляем Proxmox Hypervisor
-    pve_ip = "127.0.0.1"
-    if settings.proxmox_host:
-        pve_ip = settings.proxmox_host.split(':')[0]
-    
-    pve_name = ip_to_name.get(pve_ip, "proxmox")
-    hosts_list.append((pve_name, pve_ip, "Proxmox Host"))
-    
-    # 4. Добавляем запущенные LXC контейнеры
-    if proxmox.proxmox:
-        try:
-            resources = proxmox.proxmox.cluster.resources.get(type='vm')
-            for res in resources:
-                if res.get('type') == 'lxc' and res.get('status') == 'running':
+    # 3. Добавляем все настроенные Proxmox Hypervisors и их работающие LXC контейнеры
+    from modules.proxmox.api import proxmox_manager
+    multi_pve = proxmox_manager.has_multiple_hosts()
+    used_names = set()
+    used_ips = set()
+
+    def _alloc_unique_name(base: str) -> str:
+        clean = base.lower().replace('-', '_').replace(' ', '_')
+        if clean not in used_names:
+            used_names.add(clean)
+            return clean
+        idx = 2
+        while f"{clean}_{idx}" in used_names:
+            idx += 1
+        final = f"{clean}_{idx}"
+        used_names.add(final)
+        return final
+
+    for client in proxmox_manager.iter_clients():
+        pve_ip = ""
+        if client.host:
+            raw = client.host.strip()
+            pve_ip = raw[1:raw.index("]")] if raw.startswith("[") and "]" in raw else (raw.split(":", 1)[0] if raw.count(":") == 1 else raw)
+        elif client.is_local:
+            pve_ip = "127.0.0.1"
+
+        if pve_ip and pve_ip not in used_ips:
+            default_pve_name = "proxmox" if (client.is_local or not multi_pve) else f"proxmox_{client.host_id}"
+            pve_name = _alloc_unique_name(ip_to_name.get(pve_ip, default_pve_name))
+            used_ips.add(pve_ip)
+            hosts_list.append((pve_name, pve_ip, f"Proxmox Host ({client.display_name})"))
+
+        if client.proxmox:
+            try:
+                lxcs = client.get_all_lxcs()
+                for res in (lxcs or []):
+                    if res.get('status') != 'running':
+                        continue
                     vmid = res.get('vmid')
-                    name = res.get('name')
+                    name = res.get('name') or f"lxc_{vmid}"
                     node = res.get('node')
-                    
-                    # Получаем IP адрес контейнера
-                    ip = proxmox.get_lxc_ip(node, vmid)
-                    if ip:
-                        # Используем красивое имя из маппинга или имя из Proxmox
-                        host_name = ip_to_name.get(ip, name.lower().replace('-', '_').replace(' ', '_'))
-                        hosts_list.append((host_name, ip, f"LXC {vmid}: {name}"))
-        except Exception as e:
-            logging.error(f"Error fetching PVE resources for inventory: {e}")
+                    ip = client.get_lxc_ip(node, vmid)
+                    if ip and ip not in used_ips:
+                        base_name = ip_to_name.get(ip, name)
+                        if multi_pve and ip not in ip_to_name:
+                            base_name = f"{client.host_id}_{base_name}"
+                        host_name = _alloc_unique_name(base_name)
+                        used_ips.add(ip)
+                        prefix = f"[{client.display_name}] " if multi_pve else ""
+                        hosts_list.append((host_name, ip, f"{prefix}LXC {vmid}: {name}"))
+            except Exception as e:
+                logging.error(f"Error fetching PVE ({client.host_id}) resources for inventory: {e}")
             
     # 5. Добавляем удаленные VPS
     for server in settings.get_remote_servers():

@@ -91,3 +91,59 @@ def test_monitors_use_core_sender_and_messages():
                         if not rel_path.endswith("sender.py") and not rel_path.endswith("outbox.py"):
                             pytest.fail(f"{rel_path}:{node.lineno} Direct call to bot.send_message found in monitor. Must use send_alert_to_admins or send_rich_message from core.sender.")
 
+
+def _is_docstring_node(parent_map, node):
+    parent = parent_map.get(node)
+    if isinstance(parent, ast.Expr):
+        grandparent = parent_map.get(parent)
+        if isinstance(grandparent, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and grandparent.body and grandparent.body[0] is parent:
+            return True
+    return False
+
+
+def _is_logging_call(parent_map, node):
+    cur = node
+    while cur in parent_map:
+        cur = parent_map[cur]
+        if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+            if cur.func.attr in ("info", "warning", "error", "debug", "critical", "exception"):
+                return True
+    return False
+
+
+def test_no_scattered_ui_strings_or_direct_i18n_in_handlers_and_modules():
+    """
+    Guarantees all Telegram UI strings live in core.messages without direct _() calls
+    or hardcoded Cyrillic strings in handlers/, modules/, and services/.
+    """
+    import re
+    cyrillic_re = re.compile(r"[\u0400-\u04ff]")
+
+    target_files = (
+        get_python_files(os.path.join(BASE_DIR, "handlers"))
+        + get_python_files(os.path.join(BASE_DIR, "modules"))
+        + get_python_files(os.path.join(BASE_DIR, "services"))
+    )
+
+    violations = []
+    for file_path in target_files:
+        rel_path = os.path.relpath(file_path, BASE_DIR).replace("\\", "/")
+        if rel_path.endswith("modules/deck_api/broadcaster.py"):
+            # Contains severity classifier keywords for incoming notifications, not message templates
+            continue
+
+        with open(file_path, "r", encoding="utf-8") as f:
+            source = f.read()
+        tree = ast.parse(source, filename=file_path)
+        parent_map = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_":
+                violations.append(f"{rel_path}:{node.lineno} Direct _() call bypassing core.messages facade")
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and cyrillic_re.search(node.value):
+                if _is_docstring_node(parent_map, node) or _is_logging_call(parent_map, node):
+                    continue
+                violations.append(f"{rel_path}:{node.lineno} Hardcoded Cyrillic string outside core.messages: {node.value[:60]!r}")
+
+    assert not violations, "Found scattered UI strings or direct _() calls outside core.messages:\n" + "\n".join(violations)
+

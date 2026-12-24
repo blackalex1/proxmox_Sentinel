@@ -58,10 +58,15 @@ def test_bridge_find_hysteria_client_email():
     import datetime
     now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     lines = [
-        f'{{"time":"{now_str}","id":"tunnel_user","reqAddr":"13.251.130.193:22"}}'
+        f'{{"time":"{now_str}","id":"tunnel_user","reqAddr":"13.251.130.193:22"}}',
+        f'{{"time":"{now_str}","auth":"tunnel_user","addr":"198.51.100.77:54321"}}',
     ]
     email = sentinel_core_bridge.find_hysteria_client_email(lines, dst_ip="13.251.130.193", dst_port=22)
     assert email == "tunnel_user"
+    assert sentinel_core_bridge.find_hysteria_client_email(lines, dst_ip="203.0.113.1", dst_port=22) is None
+    ip = sentinel_core_bridge.find_client_ip_for_email_in_hysteria_log(lines, "tunnel_user")
+    assert ip == "198.51.100.77"
+    assert sentinel_core_bridge.find_client_ip_for_email_in_hysteria_log(lines, "unknown_user") is None
 
 def test_bridge_parse_auth_line():
     ssh_line = "May 30 16:45:10 proxmox sshd[12345]: Accepted publickey for root from 198.51.100.22 port 54321 ssh2: RSA SHA256:abc123xyz"
@@ -74,6 +79,43 @@ def test_bridge_parse_auth_line():
     assert ev["pid"] == 12345
     assert ev["auth_method"] == "publickey"
     assert ev["key_fingerprint"] == "SHA256:abc123xyz"
+
+
+def test_bridge_parse_sudo_variants_and_fallback():
+    from unittest.mock import patch
+
+    sudo_pid_line = "Dec 17 21:00:00 vps1 sudo[12345]:  ansible : PWD=/home/ansible ; USER=root ; COMMAND=/usr/bin/apt update"
+    ev = sentinel_core_bridge.parse_auth_line(sudo_pid_line)
+    assert ev is not None
+    assert ev["type"] == "SUDO_EXEC"
+    assert ev["user"] == "ansible"
+    assert ev["run_as"] == "root"
+    assert ev["command"] == "/usr/bin/apt update"
+
+    denied_line = "Dec 17 21:01:00 vps1 sudo[999]:   mallory : user NOT in sudoers ; TTY=pts/0 ; PWD=/home/mallory ; USER=root ; COMMAND=/bin/su"
+    ev_denied = sentinel_core_bridge.parse_auth_line(denied_line)
+    assert ev_denied is not None
+    assert ev_denied["type"] == "SUDO_EXEC"
+    assert ev_denied["user"] == "mallory"
+    assert ev_denied["reason"] == "user NOT in sudoers"
+
+    # Verify fallback when an older native .so/.dll returns None for sudo[PID]:
+    calls = []
+
+    def fake_ffi(func_name, line):
+        calls.append(line)
+        if "sudo[123]:" in line:
+            return None
+        return {"type": "SUDO_EXEC", "user": "ubuntu", "run_as": "root", "command": "/bin/id"}
+
+    with patch("core.sentinel_core_bridge._ffi_call_json", side_effect=fake_ffi):
+        ev_fb = sentinel_core_bridge.parse_auth_line(
+            "Dec 17 21:02:00 vps1 sudo[123]:   ubuntu : user NOT in sudoers ; USER=root ; COMMAND=/bin/id"
+        )
+    assert len(calls) == 2
+    assert ev_fb is not None
+    assert ev_fb["user"] == "ubuntu"
+    assert ev_fb["reason"] == "user NOT in sudoers"
 
 def test_bridge_parse_router():
     ct_line = "[NEW] tcp      6 120 SYN_SENT src=192.168.1.100 dst=5.255.255.242 sport=33296 dport=443 [UNREPLIED]"

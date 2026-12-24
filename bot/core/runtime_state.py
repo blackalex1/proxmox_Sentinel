@@ -1,9 +1,27 @@
-from collections import deque, defaultdict
+from collections import deque, defaultdict, OrderedDict
 from contextlib import asynccontextmanager
 import time
 
+
+class GoSyncedThrottleDict(dict):
+    """Словарь троттлинга с автоматическим сбросом состояния соответствующих namespace в Go-ядре при clear()."""
+
+    def __init__(self, namespaces: tuple[str, ...], *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._namespaces = tuple(namespaces)
+
+    def clear(self) -> None:
+        super().clear()
+        try:
+            from core import sentinel_core_bridge
+            for ns in self._namespaces:
+                sentinel_core_bridge.reset_alert_throttle(ns)
+        except Exception:
+            pass
+
+
 # Общие runtime-буферы и троттлинг (без зависимостей от modules/)
-lxc_alert_throttle = {}    # (vmid, metric) -> timestamp or (vmid, 'threat', label, dst, dpt) -> timestamp
+lxc_alert_throttle = GoSyncedThrottleDict(("pve", "router"))    # (vmid, metric) -> timestamp or (vmid, 'threat', label, dst, dpt) -> timestamp
 
 # Rolling буфер для регистрации недавних исходящих портов самого бота (для мгновенного вайтлиста)
 recent_bot_ports = deque(maxlen=200)
@@ -13,6 +31,28 @@ active_proxy_checks = defaultdict(int)
 
 # Временный набор IP-адресов, на которых сейчас активно выполняется ansible-playbook
 active_ansible_targets = set()
+
+# Состояния интерактивных карточек перезагрузки Ansible: (chat_id, message_id) -> session dict
+ansible_reboot_sessions: OrderedDict = OrderedDict()
+MAX_ANSIBLE_REBOOT_SESSIONS = 100
+
+
+def register_ansible_reboot_session(chat_id: int, message_id: int, session_data: dict) -> None:
+    """Сохраняет состояние интерактивной таблицы перезагрузки с ограничением размера кэша."""
+    key = (int(chat_id), int(message_id))
+    ansible_reboot_sessions[key] = session_data
+    ansible_reboot_sessions.move_to_end(key)
+    while len(ansible_reboot_sessions) > MAX_ANSIBLE_REBOOT_SESSIONS:
+        ansible_reboot_sessions.popitem(last=False)
+
+
+def get_ansible_reboot_session(chat_id: int, message_id: int) -> dict | None:
+    """Возвращает состояние интерактивной таблицы перезагрузки по (chat_id, message_id)."""
+    key = (int(chat_id), int(message_id))
+    session = ansible_reboot_sessions.get(key)
+    if session is not None:
+        ansible_reboot_sessions.move_to_end(key)
+    return session
 
 # Флаг и таймстемп активного окна подбора/тестирования прокси ботом
 is_proxy_selection_active = False

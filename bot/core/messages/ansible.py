@@ -4,7 +4,134 @@
 """
 
 import html
+from typing import Any, List, Tuple
 from core.messages.i18n import _
+
+
+def get_ansible_text(key: str, **kwargs) -> str:
+    """Возвращает локализованную строку или подпись кнопки из namespace `ansible`."""
+    return _("ansible", key, **kwargs)
+
+
+def get_ansible_invalid_param_text(err: Any) -> str:
+    """Возвращает сообщение о недопустимом параметре запуска Ansible."""
+    return _("ansible", "exec_invalid_param", err=html.escape(str(err)))
+
+
+def get_ansible_invalid_host_text(err: Any) -> str:
+    """Возвращает сообщение о недопустимом имени хоста."""
+    return _("ansible", "exec_invalid_host", err=html.escape(str(err)))
+
+
+def get_ansible_setup_status_text(
+    host_results: List[Tuple[Any, bool]],
+    lxc_results: List[Tuple[Any, bool]],
+    vps_results: List[Tuple[Any, bool]],
+    multi_pve: bool,
+    fallback_pve_ip: str,
+) -> str:
+    """Формирует сводный блок статуса готовности хостов, LXC и VPS для меню настройки Ansible."""
+    status_text = ""
+
+    if host_results:
+        status_text += _("ansible", "setup_hosts_multi_header" if multi_pve else "setup_hosts_single_header")
+        for pve_client, h_ok in host_results:
+            pve_ip = (pve_client.host or "127.0.0.1").split(":")[0]
+            host_emoji = "🟢" if h_ok else "🔴"
+            h_name = html.escape(pve_client.display_name if multi_pve else "proxmox")
+            status_text += f"{host_emoji} {h_name} ({html.escape(pve_ip)})\n"
+        status_text += "\n"
+    else:
+        status_text += _("ansible", "setup_hosts_single_header")
+        status_text += f"🔴 proxmox ({html.escape(fallback_pve_ip)})\n\n"
+
+    if lxc_results:
+        status_text += _("ansible", "setup_lxc_header")
+        for l_host, is_ok in lxc_results:
+            emoji = "🟢" if is_ok else "🔴"
+            host_tag = f"[{html.escape(str(l_host.get('host_label') or l_host.get('host_id')))}] " if multi_pve else ""
+            status_text += f"{emoji} {host_tag}LXC {html.escape(str(l_host['vmid']))} ({html.escape(str(l_host.get('name') or ''))})\n"
+        status_text += "\n"
+    else:
+        status_text += _("ansible", "setup_lxc_empty")
+
+    if vps_results:
+        status_text += _("ansible", "setup_vps_header")
+        for v_host, is_ok in vps_results:
+            emoji = "🟢" if is_ok else "🔴"
+            label = html.escape(str(v_host.get("label") or "VPS"))
+            status_text += f"{emoji} {label} ({html.escape(str(v_host.get('ip') or ''))})\n"
+        status_text += "\n"
+    else:
+        status_text += _("ansible", "setup_vps_empty")
+
+    return status_text
+
+
+def _get_ansible_exec_status(returncode: int) -> str:
+    if returncode == 0:
+        return _("ansible", "exec_status_success")
+    return _("ansible", "exec_status_failed", code=returncode)
+
+
+def get_ansible_rich_report_heading_text(filename: str) -> str:
+    """Возвращает заголовок Rich-отчёта выполнения плейбука Ansible."""
+    return _("ansible", "rich_report_heading", filename=html.escape(filename or ""))
+
+
+def get_ansible_rich_report_summary_text(target_text: str, returncode: int) -> str:
+    """Возвращает строку сводки (цель и статус) для Rich-отчёта выполнения плейбука."""
+    return _("ansible", "rich_report_target_line", target_text=target_text, status=_get_ansible_exec_status(returncode))
+
+
+def _get_ansible_reboot_notice(reboot_hosts: List[str]) -> str:
+    if not reboot_hosts:
+        return ""
+    hosts_str = "\n".join(f"• {html.escape(h)}" for h in reboot_hosts)
+    return _("ansible", "exec_reboot_required", hosts=hosts_str)
+
+
+def get_ansible_exec_caption_text(
+    filename: str,
+    target_text: str,
+    returncode: int,
+    reboot_hosts: List[str],
+) -> str:
+    """Формирует подпись документа с полным логом выполнения плейбука."""
+    status = _get_ansible_exec_status(returncode)
+    caption = _(
+        "ansible",
+        "exec_full_log_caption",
+        filename=html.escape(filename or ""),
+        target_text=html.escape(target_text),
+        status=status,
+    )
+    return caption + _get_ansible_reboot_notice(reboot_hosts)
+
+
+def get_ansible_exec_report_text(
+    filename: str,
+    target_text: str,
+    returncode: int,
+    full_log_escaped: str,
+    reboot_hosts: List[str],
+) -> str:
+    """Формирует текстовый отчёт выполнения плейбука Ansible."""
+    status = _get_ansible_exec_status(returncode)
+    text = _(
+        "ansible",
+        "exec_report_text",
+        filename=html.escape(filename or ""),
+        target_text=html.escape(target_text),
+        status=status,
+        log=full_log_escaped,
+    )
+    return text + _get_ansible_reboot_notice(reboot_hosts)
+
+
+def get_ansible_exec_system_error_text(err: Any) -> str:
+    """Возвращает сообщение о системной ошибке инициализации Ansible."""
+    return _("ansible", "exec_system_error", err=html.escape(str(err)))
 
 
 def get_ansible_missing_dir_text(playbooks_dir: str) -> str:

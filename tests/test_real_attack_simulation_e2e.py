@@ -154,7 +154,7 @@ async def test_simulate_xray_remote_vps_attack_autoban(live_spectre_attack_panel
         client = session.query(ClientStats).filter_by(email="xray_attacker@attack.com").first()
         assert client is not None
         assert client.enable == 0, "Xray клиент должен быть заблокирован в БД панели"
-        assert client.block_reason == "IPS Auto-blocked"
+        assert client.block_reason in ("IPS Auto-blocked", "Автоблокировка IPS")
 
 
 @pytest.mark.asyncio
@@ -224,7 +224,7 @@ async def test_simulate_lxc_singbox_attack_autoban(live_spectre_attack_panel):
         client = session.query(ClientStats).filter_by(email="singbox_attacker@attack.com").first()
         assert client is not None
         assert client.enable == 0, "Sing-box клиент должен быть автоматически заблокирован на панели"
-        assert client.block_reason == "IPS Auto-blocked"
+        assert client.block_reason in ("IPS Auto-blocked", "Автоблокировка IPS")
 
 
 @pytest.mark.asyncio
@@ -337,7 +337,7 @@ async def test_simulate_cascaded_tunnel_investigation_live(live_spectre_attack_p
 
         assert phone_client is not None
         assert phone_client.enable == 0, "Реальный нарушитель (phone) должен быть заблокирован"
-        assert phone_client.block_reason == "IPS Auto-blocked"
+        assert phone_client.block_reason in ("IPS Auto-blocked", "Автоблокировка IPS")
 
         assert tunnel_client is not None
         assert tunnel_client.enable == 1, "Транзитный канал (user_8324) ДОЛЖЕН оставаться активным"

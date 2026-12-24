@@ -2,16 +2,16 @@
 
 # ==============================================================================
 # Sing-box & Xray-Core Proxy Engine Downloader for Controller Bot
-# Fetches official Sing-box (primary) and Xray-core binaries for current OS/Arch
-# Supports HTTP/HTTPS/SOCKS5 Proxies, VPN, and GitHub Fast Mirrors
+# Delegates directly to sentinel-core artifacts-download and geo-download
 # ==============================================================================
+
+set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$SCRIPT_DIR/bin"
 AUTO_MODE=0
 PROXY_URL=""
 
-# Colors for interactive UI
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
@@ -41,7 +41,7 @@ done
 
 mkdir -p "$BIN_DIR"
 
-# Check PROXY_URL from .env if not set via CLI
+# Read PROXY_URL from .env or environment if not passed via CLI
 if [ -z "$PROXY_URL" ]; then
     for env_file in "$SCRIPT_DIR/config/.env" "$SCRIPT_DIR/../bot/config/.env" "$SCRIPT_DIR/../.env" ".env"; do
         if [ -f "$env_file" ]; then
@@ -58,51 +58,36 @@ if [ -z "$PROXY_URL" ]; then
 fi
 
 VALID_PROXY=""
-CURL_OPTS=("-fsSL" "--connect-timeout" "8" "--max-time" "30" "--speed-limit" "1024" "--speed-time" "6" "--retry" "1")
-
-if [ -n "$PROXY_URL" ]; then
-    if [[ "$PROXY_URL" =~ ^(http|https|socks4|socks5|socks5h):// ]]; then
-        VALID_PROXY="$PROXY_URL"
-        echo -e "${CYAN}[+] Использование прокси для Sing-box & Xray: $VALID_PROXY${NC}"
-        export http_proxy="$VALID_PROXY"
-        export https_proxy="$VALID_PROXY"
-        export all_proxy="$VALID_PROXY"
-        export HTTP_PROXY="$VALID_PROXY"
-        export HTTPS_PROXY="$VALID_PROXY"
-        export ALL_PROXY="$VALID_PROXY"
-        CURL_OPTS+=("-x" "$VALID_PROXY")
-    fi
+if [ -n "$PROXY_URL" ] && [[ "$PROXY_URL" =~ ^(http|https|socks4|socks5|socks5h):// ]]; then
+    VALID_PROXY="$PROXY_URL"
+    echo -e "${CYAN}[+] Использование прокси для Sing-box & Xray: $VALID_PROXY${NC}"
 fi
 
-# 1. Detect OS
+# Detect OS / Arch
 OS_TYPE="$(uname -s | tr '[:upper:]' '[:lower:]')"
 case "$OS_TYPE" in
     linux*)   OS="linux" ;;
-    darwin*)  OS="macos" ;;
+    darwin*)  OS="darwin" ;;
     msys*|mingw*|cygwin*) OS="windows" ;;
     *)        OS="linux" ;;
 esac
 
-# 2. Detect Architecture
 ARCH_RAW="$(uname -m | tr '[:upper:]' '[:lower:]')"
 case "$ARCH_RAW" in
-    x86_64|amd64)   ARCH_SINGBOX="amd64"; ARCH_XRAY="64" ;;
-    aarch64|arm64)  ARCH_SINGBOX="arm64"; ARCH_XRAY="arm64-v8a" ;;
-    armv7*|armhf)   ARCH_SINGBOX="armv7"; ARCH_XRAY="arm32-v7a" ;;
-    *)              ARCH_SINGBOX="amd64"; ARCH_XRAY="64" ;;
+    x86_64|amd64)   ARCH="amd64" ;;
+    aarch64|arm64)  ARCH="arm64" ;;
+    armv7*|armhf)   ARCH="armv7" ;;
+    *)              ARCH="amd64" ;;
 esac
 
-# 3. Detect current installed versions
+# Detect current installed versions
 SB_INSTALLED="Не установлено"
 if [ -x "$BIN_DIR/sing-box" ] || [ -f "$BIN_DIR/sing-box.exe" ]; then
     SB_EXEC="$BIN_DIR/sing-box"
     [ -f "$BIN_DIR/sing-box.exe" ] && SB_EXEC="$BIN_DIR/sing-box.exe"
     SB_VER=$("$SB_EXEC" version 2>/dev/null | head -n 1 | awk '{print $3}' || true)
-    if [ -n "$SB_VER" ]; then
-        SB_INSTALLED="Установлено (${SB_VER})"
-    else
-        SB_INSTALLED="Установлено"
-    fi
+    SB_INSTALLED="${SB_VER:+Установлено (${SB_VER})}"
+    SB_INSTALLED="${SB_INSTALLED:-Установлено}"
 fi
 
 XRAY_INSTALLED="Не установлено"
@@ -110,177 +95,104 @@ if [ -x "$BIN_DIR/xray" ] || [ -f "$BIN_DIR/xray.exe" ]; then
     XRAY_EXEC="$BIN_DIR/xray"
     [ -f "$BIN_DIR/xray.exe" ] && XRAY_EXEC="$BIN_DIR/xray.exe"
     XRAY_VER=$("$XRAY_EXEC" version 2>/dev/null | head -n 1 | awk '{print $2}' || true)
-    if [ -n "$XRAY_VER" ]; then
-        XRAY_INSTALLED="Установлено (${XRAY_VER})"
-    else
-        XRAY_INSTALLED="Установлено"
-    fi
+    XRAY_INSTALLED="${XRAY_VER:+Установлено (${XRAY_VER})}"
+    XRAY_INSTALLED="${XRAY_INSTALLED:-Установлено}"
 fi
 
-fetch_singbox() {
-    echo -e "${CYAN}[+] Загрузка Sing-box из официального репозитория SagerNet/sing-box...${NC}"
-    local SB_TAG=""
-    if command -v python3 &>/dev/null; then
-        SB_TAG=$(python3 -c "
-import urllib.request, json, os
-urls = [
-    'https://api.github.com/repos/SagerNet/sing-box/releases/latest',
-    'https://ghproxy.net/https://api.github.com/repos/SagerNet/sing-box/releases/latest',
-    'https://gh-proxy.com/https://api.github.com/repos/SagerNet/sing-box/releases/latest'
-]
-proxy = '$VALID_PROXY'
-handlers = [urllib.request.ProxyHandler({'http': proxy, 'https': proxy})] if proxy else []
-opener = urllib.request.build_opener(*handlers)
-for u in urls:
-    try:
-        req = urllib.request.Request(u, headers={'User-Agent': 'SentinelController'})
-        with opener.open(req, timeout=6) as r:
-            tag = json.loads(r.read().decode('utf-8'))['tag_name']
-            if tag:
-                print(tag)
-                exit(0)
-    except Exception:
-        continue
-" 2>/dev/null)
-    fi
-
-    if [ -z "$SB_TAG" ]; then
-        SB_TAG="v1.11.4"
-    fi
-    local VER_NUM="${SB_TAG#v}"
-
-    local SB_FILENAME=""
-    if [ "$OS" = "windows" ]; then
-        SB_FILENAME="sing-box-${VER_NUM}-windows-${ARCH_SINGBOX}.zip"
-    elif [ "$OS" = "macos" ]; then
-        SB_FILENAME="sing-box-${VER_NUM}-darwin-${ARCH_SINGBOX}.tar.gz"
-    else
-        SB_FILENAME="sing-box-${VER_NUM}-linux-${ARCH_SINGBOX}.tar.gz"
-    fi
-
-    local SB_CANDIDATES=(
-        "https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/${SB_FILENAME}"
-        "https://ghproxy.net/https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/${SB_FILENAME}"
-        "https://gh-proxy.com/https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/${SB_FILENAME}"
-        "https://mirror.ghproxy.com/https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/${SB_FILENAME}"
-    )
-
-    local TMP_ARCHIVE="/tmp/singbox_latest.tar.gz"
-    if [[ "$SB_FILENAME" == *.zip ]]; then
-        TMP_ARCHIVE="/tmp/singbox_latest.zip"
-    fi
-
-    for URL in "${SB_CANDIDATES[@]}"; do
-        rm -f "$TMP_ARCHIVE"
-        if curl "${CURL_OPTS[@]}" -o "$TMP_ARCHIVE" "$URL" 2>/dev/null; then
-            if [ -s "$TMP_ARCHIVE" ] && ! head -n 1 "$TMP_ARCHIVE" | grep -iqE "<!DOCTYPE|<html|404: Not Found|\{\"message\":"; then
-                if [[ "$TMP_ARCHIVE" == *.tar.gz ]]; then
-                    tar -xzf "$TMP_ARCHIVE" --strip-components=1 -C "$BIN_DIR" 2>/dev/null || tar -xzf "$TMP_ARCHIVE" -C "$BIN_DIR"
-                elif command -v unzip &>/dev/null; then
-                    unzip -q -o "$TMP_ARCHIVE" -d "/tmp/sb_extract" 2>/dev/null && cp /tmp/sb_extract/*/sing-box* "$BIN_DIR/" 2>/dev/null && rm -rf /tmp/sb_extract
-                elif command -v python3 &>/dev/null; then
-                    python3 -c "import zipfile; zipfile.ZipFile('$TMP_ARCHIVE').extractall('$BIN_DIR')"
-                fi
-                chmod +x "$BIN_DIR/sing-box" 2>/dev/null || true
-                rm -f "$TMP_ARCHIVE"
-                echo -e "${GREEN}✓ Sing-box успешно установлен в $BIN_DIR${NC}"
-                return 0
-            fi
+find_sentinel_core_bin() {
+    for cand in \
+        "$BIN_DIR/sentinel-core-${OS}-${ARCH}" \
+        "$BIN_DIR/sentinel-core-windows-${ARCH}.exe" \
+        "$BIN_DIR/sentinel-core" \
+        "$BIN_DIR/sentinel-core.exe"; do
+        if [ -x "$cand" ] || [ -f "$cand" ]; then
+            echo "$cand"
+            return 0
         fi
     done
+    return 1
+}
 
-    echo -e "${RED}⚠️ Не удалось загрузить Sing-box${NC}"
+ensure_sentinel_core_bin() {
+    local SC_BIN
+    SC_BIN="$(find_sentinel_core_bin)" || true
+    if [ -z "$SC_BIN" ] && [ -f "$SCRIPT_DIR/fetch_core.sh" ]; then
+        local CORE_ARGS=("$BIN_DIR")
+        [ -n "$VALID_PROXY" ] && CORE_ARGS+=("--proxy" "$VALID_PROXY")
+        bash "$SCRIPT_DIR/fetch_core.sh" "${CORE_ARGS[@]}" || return 1
+        SC_BIN="$(find_sentinel_core_bin)" || true
+    fi
+    if [ -z "$SC_BIN" ]; then
+        echo -e "${RED}✗ Бинарник sentinel-core не найден в $BIN_DIR.${NC}"
+        return 1
+    fi
+    if [ "$OS" != "windows" ]; then
+        chmod +x "$SC_BIN" 2>/dev/null || true
+    fi
+    echo "$SC_BIN"
+    return 0
+}
+
+run_core_download() {
+    local TARGET="$1"
+    local SC_BIN
+    SC_BIN="$(ensure_sentinel_core_bin)" || return 1
+
+    local ARGS=()
+    if [ "$TARGET" = "geo" ]; then
+        ARGS=("geo-download" "--bin-dir" "$BIN_DIR")
+    else
+        ARGS=("artifacts-download" "--target" "$TARGET" "--bin-dir" "$BIN_DIR" "--force")
+    fi
+    [ -n "$VALID_PROXY" ] && ARGS+=("--proxy" "$VALID_PROXY")
+
+    "$SC_BIN" "${ARGS[@]}"
+}
+
+fetch_singbox() {
+    echo -e "${CYAN}[+] Загрузка Sing-box напрямую через sentinel-core (с проверкой SHA-256)...${NC}"
+    if run_core_download "sing-box"; then
+        [ "$OS" != "windows" ] && chmod +x "$BIN_DIR/sing-box" 2>/dev/null || true
+        echo -e "${GREEN}✓ Sing-box успешно установлен в $BIN_DIR${NC}"
+        return 0
+    fi
+    echo -e "${RED}✗ Не удалось загрузить Sing-box через sentinel-core.${NC}"
     return 1
 }
 
 fetch_xray() {
-    echo -e "${CYAN}[+] Загрузка Xray-core из официального репозитория XTLS/Xray-core...${NC}"
-    local XRAY_FILENAME=""
-    if [ "$OS" = "windows" ]; then
-        XRAY_FILENAME="Xray-windows-${ARCH_XRAY}.zip"
-    elif [ "$OS" = "macos" ]; then
-        XRAY_FILENAME="Xray-macos-${ARCH_XRAY}.zip"
-    else
-        XRAY_FILENAME="Xray-linux-${ARCH_XRAY}.zip"
+    echo -e "${CYAN}[+] Загрузка Xray-core напрямую через sentinel-core (с проверкой SHA-256)...${NC}"
+    if run_core_download "xray"; then
+        [ "$OS" != "windows" ] && chmod +x "$BIN_DIR/xray" 2>/dev/null || true
+        echo -e "${GREEN}✓ Xray-core успешно установлен в $BIN_DIR${NC}"
+        return 0
     fi
-
-    local XRAY_CANDIDATES=(
-        "https://github.com/XTLS/Xray-core/releases/latest/download/${XRAY_FILENAME}"
-        "https://ghproxy.net/https://github.com/XTLS/Xray-core/releases/latest/download/${XRAY_FILENAME}"
-        "https://gh-proxy.com/https://github.com/XTLS/Xray-core/releases/latest/download/${XRAY_FILENAME}"
-        "https://mirror.ghproxy.com/https://github.com/XTLS/Xray-core/releases/latest/download/${XRAY_FILENAME}"
-    )
-
-    local TMP_ZIP="/tmp/xray_latest.zip"
-    if [ "$OS" = "windows" ]; then
-        TMP_ZIP="$BIN_DIR/xray_temp.zip"
-    fi
-
-    for URL in "${XRAY_CANDIDATES[@]}"; do
-        rm -f "$TMP_ZIP"
-        if curl "${CURL_OPTS[@]}" -o "$TMP_ZIP" "$URL" 2>/dev/null; then
-            if [ -s "$TMP_ZIP" ] && ! head -n 1 "$TMP_ZIP" | grep -iqE "<!DOCTYPE|<html|404: Not Found|\{\"message\":"; then
-                if command -v unzip &>/dev/null; then
-                    unzip -q -o "$TMP_ZIP" -d "$BIN_DIR" xray xray.exe geoip.dat geosite.dat 2>/dev/null || unzip -q -o "$TMP_ZIP" -d "$BIN_DIR"
-                    chmod +x "$BIN_DIR/xray" 2>/dev/null || true
-                    rm -f "$TMP_ZIP"
-                    echo -e "${GREEN}✓ Xray-core успешно установлен в $BIN_DIR${NC}"
-                    return 0
-                elif command -v python3 &>/dev/null; then
-                    python3 -c "import zipfile; zipfile.ZipFile('$TMP_ZIP').extractall('$BIN_DIR')"
-                    chmod +x "$BIN_DIR/xray" 2>/dev/null || true
-                    rm -f "$TMP_ZIP"
-                    echo -e "${GREEN}✓ Xray-core успешно распакован в $BIN_DIR${NC}"
-                    return 0
-                fi
-            fi
-        fi
-    done
-
-    echo -e "${RED}⚠️ Не удалось загрузить Xray-core напрямую${NC}"
+    echo -e "${RED}✗ Не удалось загрузить Xray-core через sentinel-core.${NC}"
     return 1
 }
 
 fetch_geodata() {
     if [ ! -f "$BIN_DIR/geoip.dat" ] || [ ! -f "$BIN_DIR/geosite.dat" ]; then
-        local GEOIP_URLS=(
-            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
-            "https://gh-proxy.com/https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
-            "https://ghfast.top/https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
-        )
-        local GEOSITE_URLS=(
-            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
-            "https://gh-proxy.com/https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
-            "https://ghfast.top/https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
-        )
-        if [ ! -f "$BIN_DIR/geoip.dat" ]; then
-            for u in "${GEOIP_URLS[@]}"; do
-                if curl "${CURL_OPTS[@]}" -o "$BIN_DIR/geoip.dat" "$u" 2>/dev/null && [ -s "$BIN_DIR/geoip.dat" ]; then
-                    break
-                fi
-            done
+        echo -e "${CYAN}[+] Загрузка GeoIP/GeoSite баз напрямую через sentinel-core...${NC}"
+        if run_core_download "geo"; then
+            echo -e "${GREEN}✓ Geo-базы успешно установлены в $BIN_DIR${NC}"
+            return 0
         fi
-        if [ ! -f "$BIN_DIR/geosite.dat" ]; then
-            for u in "${GEOSITE_URLS[@]}"; do
-                if curl "${CURL_OPTS[@]}" -o "$BIN_DIR/geosite.dat" "$u" 2>/dev/null && [ -s "$BIN_DIR/geosite.dat" ]; then
-                    break
-                fi
-            done
-        fi
+        echo -e "${RED}✗ Не удалось загрузить geoip.dat/geosite.dat через sentinel-core.${NC}"
+        return 1
     fi
+    return 0
 }
 
 if [ "$AUTO_MODE" -eq 1 ]; then
-    # In auto mode, ensure Sing-box and Xray are installed as needed
     if [ "$SB_INSTALLED" = "Не установлено" ]; then
-        fetch_singbox || true
+        fetch_singbox || exit 1
     fi
     if [ "$XRAY_INSTALLED" = "Не установлено" ]; then
-        fetch_xray || true
+        fetch_xray || exit 1
     fi
-    fetch_geodata || true
+    fetch_geodata || exit 1
 else
-    # Interactive menu
     DEFAULT_PROXY_CHOICE="1"
     if [ "$SB_INSTALLED" != "Не установлено" ] || [ "$XRAY_INSTALLED" != "Не установлено" ]; then
         DEFAULT_PROXY_CHOICE="4"
@@ -303,11 +215,11 @@ else
     PROXY_CHOICE="${PROXY_CHOICE:-$DEFAULT_PROXY_CHOICE}"
 
     case "$PROXY_CHOICE" in
-        1) fetch_singbox ;;
-        2) fetch_xray; fetch_geodata ;;
-        3) fetch_singbox; fetch_xray; fetch_geodata ;;
+        1) fetch_singbox || exit 1 ;;
+        2) fetch_xray || exit 1; fetch_geodata || exit 1 ;;
+        3) fetch_singbox || exit 1; fetch_xray || exit 1; fetch_geodata || exit 1 ;;
         4) echo -e "${GREEN}[+] Обновление прокси-движков пропущено.${NC}" ;;
-        *) [ "$DEFAULT_PROXY_CHOICE" = "4" ] && echo -e "${GREEN}[+] Обновление прокси-движков пропущено.${NC}" || fetch_singbox ;;
+        *) [ "$DEFAULT_PROXY_CHOICE" = "4" ] && echo -e "${GREEN}[+] Обновление прокси-движков пропущено.${NC}" || { fetch_singbox || exit 1; } ;;
     esac
 fi
 

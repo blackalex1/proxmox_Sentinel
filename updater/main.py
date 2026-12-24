@@ -12,7 +12,6 @@ if __package__ is None or __package__ == "":
     if pkg_dir not in sys.path:
         sys.path.insert(0, pkg_dir)
     from updater.config import TARGET, TargetType
-    from updater.controller.runner import ControllerRunner
     from updater.core.common import (
         BOLD,
         CYAN,
@@ -29,10 +28,8 @@ if __package__ is None or __package__ == "":
     )
     from updater.core.git import GitManager
     from updater.detector import detect_target, prompt_target_selection
-    from updater.panel.runner import PanelRunner
 else:
     from .config import TARGET, TargetType
-    from .controller.runner import ControllerRunner
     from .core.common import (
         BOLD,
         CYAN,
@@ -49,7 +46,24 @@ else:
     )
     from .core.git import GitManager
     from .detector import detect_target, prompt_target_selection
-    from .panel.runner import PanelRunner
+
+
+def _import_controller_runner():
+    """Import ControllerRunner lazily only when updating the controller."""
+    if __package__ is None or __package__ == "":
+        from updater.controller.runner import ControllerRunner
+    else:
+        from .controller.runner import ControllerRunner
+    return ControllerRunner
+
+
+def _import_panel_runner():
+    """Import PanelRunner lazily only when updating the panel."""
+    if __package__ is None or __package__ == "":
+        from updater.panel.runner import PanelRunner
+    else:
+        from .panel.runner import PanelRunner
+    return PanelRunner
 
 
 def parse_args() -> argparse.Namespace:
@@ -180,6 +194,7 @@ def main() -> int:
             if os.path.isdir(cand):
                 controller_dir = cand
 
+        ControllerRunner = _import_controller_runner()
         runner = ControllerRunner(
             project_dir=controller_dir,
             proxy_arg=args.proxy,
@@ -203,6 +218,7 @@ def main() -> int:
             if os.path.isdir(cand):
                 panel_dir = cand
 
+        PanelRunner = _import_panel_runner()
         runner = PanelRunner(
             project_dir=panel_dir,
             proxy_arg=args.proxy,
@@ -237,6 +253,7 @@ def main() -> int:
                     break
 
         # Run Controller
+        ControllerRunner = _import_controller_runner()
         c_runner = ControllerRunner(
             project_dir=controller_dir,
             proxy_arg=args.proxy,
@@ -253,6 +270,7 @@ def main() -> int:
         c_code = c_runner.run()
 
         # Run Panel
+        PanelRunner = _import_panel_runner()
         p_runner = PanelRunner(
             project_dir=panel_dir,
             proxy_arg=args.proxy,

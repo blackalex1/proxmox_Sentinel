@@ -1,36 +1,27 @@
 # Locale bundle: network (en)
 
-translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
-                                 '---\n'
+translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Primary proxy is not responding!\n'
                                  '\n'
-                                 '### ⚠️ [Proxy Monitor] Primary proxy is not responding!\n'
-                                 '\n'
-                                 '🔄 Bot has automatically switched to backup connection channel.\n'
+                                 '<blockquote>🔄 Bot has automatically switched to backup connection channel.</blockquote>\n'
                                  '\n'
                                  '| Parameter | Value |\n'
                                  '| :--- | :--- |\n'
                                  '| **❌ Primary Proxy** | `{primary_proxy}` |\n'
                                  '| **🔄 Backup Channel** | `{new_proxy}` |\n'
                                  '| **🛡 Failover Tier** | {tier_info} |\n',
-           'proxy_restored_alert': '# ✅ Proxy Restored\n'
-                                   '---\n'
+           'proxy_restored_alert': '# ✅ [Proxy Monitor] Primary proxy is back online!\n'
                                    '\n'
-                                   '### ✅ [Proxy Monitor] Primary proxy is back online!\n'
-                                   '\n'
-                                   '🔄 Successfully reverted to primary connection.\n'
+                                   '<blockquote>🔄 Successfully reverted to primary connection.</blockquote>\n'
                                    '\n'
                                    '| Parameter | Value |\n'
                                    '| :--- | :--- |\n'
                                    '| **🔌 Connection** | `{primary_proxy}` |\n'
                                    '| **ℹ️ Status** | 🟢 Online (Primary Proxy) |\n'},
- 'router': {'router_recovery_alert': '# 🚨 Security Recovery\n'
-                                     '---\n'
+ 'router': {'router_recovery_alert': '# 🚨 Security Recovery · Trusted Node Access Restored\n'
                                      '\n'
-                                     '### 🚨 CRITICAL THREAT: Access restored for trusted node!\n'
-                                     '\n'
-                                     "The bot detected that a trusted IP address (Proxmox VE host or administrator's "
-                                     'phone) was blocked on the router! The block was **automatically lifted** by the '
-                                     'bot.\n'
+                                     '<blockquote>The bot detected that a trusted IP address (Proxmox VE host or '
+                                     "administrator's phone) was blocked on the router! The block was <b>automatically "
+                                     'lifted</b> by the bot.</blockquote>\n'
                                      '\n'
                                      '🌐 **Trusted IP:** `{ip}`\n'
                                      '\n'
@@ -38,14 +29,10 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
                                      '  <summary>📋 <b>Show found and removed rules</b></summary>\n'
                                      '  <pre><code>{rules_str}</code></pre>\n'
                                      '</details>',
-            'router_unknown_block_alert': '# ⚠️ Router Reconciliation\n'
-                                          '---\n'
+            'router_unknown_block_alert': '# ⚠️ Router Reconciliation · Unknown Block Detected\n'
                                           '\n'
-                                          '### ⚠️ Unknown block detected on the router!\n'
-                                          '\n'
-                                          "The bot detected blocking rules for IPs that are not in the bot's temporary "
-                                          'bans database. For security and synchronization purposes, the block was '
-                                          'automatically lifted.\n'
+                                          '<blockquote>The bot detected blocking rules for IPs that are not in the '
+                                          'temporary bans database. For synchronization, the block was automatically lifted.</blockquote>\n'
                                           '\n'
                                           '🌐 **IP Address:** `{ip}`\n'
                                           '\n'
@@ -53,10 +40,9 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
                                           '  <summary>📋 <b>Show found and removed rules</b></summary>\n'
                                           '  <pre><code>{rules_str}</code></pre>\n'
                                           '</details>',
-            'router_autoblock_alert': '# 🛑 Router Auto-Block\n'
-                                      '---\n'
+            'router_autoblock_alert': '# 🛑 [Router Security] Device Automatically Blocked\n'
                                       '\n'
-                                      '### 🛑 [Router Security] Device automatically blocked!\n'
+                                      '<blockquote>Violation threshold exceeded — device IP blocked on the router.</blockquote>\n'
                                       '\n'
                                       '| Parameter | Value |\n'
                                       '| :--- | :--- |\n'
@@ -65,10 +51,9 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
                                       '| **🧭 Last Target** | `{dst_host}:{dst_port}` (`{proto}`) |\n'
                                       '\n'
                                       '*Sentinel Security Guard • Time: {timestamp}*',
-            'router_port_alert': '# 🚨 Router {type_str} Alert\n'
-                                 '---\n'
+            'router_port_alert': '# ⚠️ Router Security: {type_str} · Sensitive Port Access\n'
                                  '\n'
-                                 '### 🚨 [Router Security: {type_str}] Access to sensitive port!\n'
+                                 '<blockquote>Local device accessed a protected port. Review the connection or whitelist the port.</blockquote>\n'
                                  '\n'
                                  '| Parameter | Value |\n'
                                  '| :--- | :--- |\n'
@@ -160,7 +145,51 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
             'ban_status_full': '🛑 Fully Blocked',
             'ban_status_ports': '🔒 Port Restrictions Active',
             'ban_status_none': '🟢 Access Allowed',
-            'client_active_rules_footer': '🔒 Active rules count: <b>{count}</b>'},
+            'client_active_rules_footer': '🔒 Active rules count: <b>{count}</b>',
+            'all_ports_label': 'All ports',
+            'all_short_label': 'All',
+            'reason_manual': 'Manual',
+            'reason_manual_tg': 'Manual from TG',
+            'reason_from_alert_tg': 'From TG alert',
+            'port_allowed_footer': '\n\n🟢 <b>Port {port}/{proto} allowed for client {ip}!</b>',
+            'btn_copy_ip': '📋 Copy IP',
+            'alert_port_reason': 'Port {port} ({proto})',
+            'err_monitor_disabled_cfg': 'Router monitoring is disabled in config',
+            'err_monitor_disabled': 'Router monitoring is disabled',
+            'err_ssh_timeout': 'Router command timeout ({timeout}s)',
+            'err_invalid_ip': 'Invalid IP address: {err}',
+            'err_invalid_ban_params': 'Invalid block parameters: {err}',
+            'err_invalid_unban_params': 'Invalid unblock parameters: {err}',
+            'err_invalid_allow_params': 'Invalid allow parameters: {err}',
+            'err_invalid_disallow_params': 'Invalid disallow parameters: {err}',
+            'desc_ban_nftables': 'Added nftables block rule (FORWARD + INPUT)',
+            'desc_ban_iptables_comment': 'Added iptables block rule with comment (FORWARD + INPUT)',
+            'desc_ban_iptables_plain': 'Added iptables block rule without comment (FORWARD + INPUT)',
+            'desc_openwrt_err': 'OpenWrt error: {desc}',
+            'desc_ban_keenetic': 'Added Keenetic block rule (FORWARD + INPUT)',
+            'desc_ban_generic': 'Added block rule (FORWARD + INPUT)',
+            'desc_unban_failed': 'Failed to execute unblock command on router',
+            'desc_unban_success': 'Block successfully removed',
+            'hostname_unknown': 'Unknown',
+            'desc_ban_port_nft': 'Blocked port {port}/{proto} (nftables)',
+            'desc_ban_port_ipt_comment': 'Blocked port {port}/{proto} (iptables with comment)',
+            'desc_ban_port_ipt_plain': 'Blocked port {port}/{proto} (iptables without comment)',
+            'desc_ban_port_generic': 'Blocked port {port}/{proto}',
+            'desc_err_prefix': 'Error: {desc}',
+            'desc_unban_port_failed': 'Failed to remove port block on router',
+            'desc_unban_port_success': 'Port block successfully removed',
+            'desc_allow_db_only': 'Allow rule added to database',
+            'desc_allow_all_nft': 'All ports allowed (nftables)',
+            'desc_allow_all_ipt_comment': 'All ports allowed (iptables with comment)',
+            'desc_allow_all_ipt': 'All ports allowed (iptables)',
+            'desc_allow_all_generic': 'All ports allowed',
+            'desc_allow_port_nft': 'Port {port}/{proto} allowed (nftables)',
+            'desc_allow_port_ipt_comment': 'Port {port}/{proto} allowed (iptables with comment)',
+            'desc_allow_port_ipt': 'Port {port}/{proto} allowed (iptables)',
+            'desc_allow_port_generic': 'Port {port}/{proto} allowed',
+            'desc_disallow_db_only': 'Allow rule removed from database',
+            'desc_disallow_failed': 'Failed to revoke port permission on router',
+            'desc_disallow_success': 'Port permission successfully revoked'},
  'whitelist': {'whitelist_view_title': '📁 Whitelist: {node_label}',
                'whitelist_empty': '<tr><td colspan="2" style="padding: 8px; color: #a6adc8; text-align: center;"><i>No '
                                   'rules in the whitelist for this node. All connections are filtered by standard IPS '
@@ -238,4 +267,42 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ Proxy Switch Alert\n'
                'qwl_added_success': '🟢 Successfully added to whitelist {label}: {val}',
                'qwl_added_msg': '\n\n✅ <b>Added to whitelist ({label}):</b> <code>{val}</code>',
                'qwl_already_whitelisted': 'ℹ️ Already exists in the whitelist of {label}.',
-               'qwl_save_error': '❌ An error occurred during saving.'}}
+               'qwl_save_error': '❌ An error occurred during saving.',
+               'btn_trusted_containers': '🌐 Trusted Containers',
+               'trusted_menu_header': '🌐 <b>Trusted LXC Containers</b>\n'
+                                      '⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n'
+                                      'Containers in this list are <b>allowed any outbound ports</b> '
+                                      '(for P2P, torrents, streaming, panels, and transit).\n'
+                                      'At the same time, any attempts to access <b>sensitive ports</b> '
+                                      '(SSH 22, DBs, Proxmox 8006) continue to be strictly monitored and blocked by Active IPS.\n\n',
+               'trusted_active_header': '<b>Active trusted containers:</b>\n',
+               'trusted_item_line': '• {host_tag}<b>LXC {vmid}</b>{name} — <i>trusted mode active</i>\n',
+               'trusted_empty': '<i>There are no trusted containers in the list yet.</i>\n',
+               'btn_add_trusted': '➕ Add Trusted Container',
+               'btn_remove_trusted': '🗑 Remove {host_tag}LXC {vmid}{name} from trusted',
+               'btn_back_short': '⬅️ Back',
+               'btn_cancel_short': '⬅️ Cancel',
+               'btn_enter_vmid_manual': '✏️ Enter VMID Manually',
+               'trusted_add_title': '➕ <b>Add LXC Container to Trusted</b>\n'
+                                    '⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n'
+                                    'Select any container or panel from Proxmox or enter VMID manually:\n',
+               'trusted_added_menu_alert': '✅ {tag}LXC {vmid} added to trusted!',
+               'trusted_add_error': 'Error adding container',
+               'trusted_enter_vmid_prompt': '✏️ <b>Enter container VMID (e.g., <code>102</code> or <code>pve2:102</code>):</b>',
+               'trusted_invalid_vmid_format': '❌ <b>Invalid VMID format.</b> Please enter a number '
+                                              '(e.g., <code>102</code> or <code>pve2:102</code>).',
+               'btn_to_trusted_containers': '🌐 To Trusted Containers',
+               'trusted_added_manual_msg': '✅ <b>{tag}LXC {vmid} successfully added to trusted containers!</b>\n'
+                                           'Outbound connections to unusual ports will no longer trigger warnings.',
+               'trusted_added_alert': '✅ {tag}LXC {vmid} added to trusted nodes (VPN/P2P)!\n'
+                                      'All ports allowed except sensitive ones.',
+               'trusted_added_footer': '\n\n🌐 <b>{tag}LXC {vmid} switched to trusted mode (VPN/P2P)</b>',
+               'trusted_add_alert_error': 'Error adding container to trusted',
+               'trusted_removed_alert': '⚠️ {tag}LXC {vmid} removed from trusted nodes. Strict monitoring mode enabled.',
+               'trusted_removed_footer': '\n\n⚠️ <b>{tag}LXC {vmid} removed from trusted (strict mode)</b>',
+               'trusted_remove_error': 'Error removing container from trusted',
+               'qblock_invalid_format': 'Invalid IP block format',
+               'qblock_reason': 'Quick block from alert',
+               'qblock_success_alert': '🚫 IP {ip}{host_suffix} blocked for 1 hour (iptables DROP)',
+               'qblock_success_footer': '\n\n🚫 <b>IP {ip}{host_suffix} blocked for 1 hour (iptables DROP)</b>',
+               'qblock_error': 'Error blocking IP'}}

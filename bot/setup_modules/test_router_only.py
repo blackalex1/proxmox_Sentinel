@@ -6,45 +6,20 @@ import os
 # Добавляем родительскую директорию в sys.path, чтобы импортировать core и modules
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-def get_lang():
-    try:
-        from core.config import settings
-        return settings.bot_language
-    except Exception:
-        return 'en'
-
-def echo_lang(ru, en):
-    return ru if get_lang() == 'ru' else en
-
-def print_lang(ru, en):
-    print(echo_lang(ru, en))
+from core.env_utils import get_lang, echo_lang, print_lang
 
 def update_env_file(key, value):
     from core.config import base_dir
+    from core.env_utils import set_env_value
     env_path = os.path.abspath(os.path.join(base_dir, 'config', '.env'))
     if not os.path.exists(env_path):
         print_lang(f"⚠️ Файл конфигурации не найден по пути: {env_path}", f"⚠️ Configuration file not found at: {env_path}")
         return False
-    
-    with open(env_path, 'r', encoding='utf-8') as f:
-        lines = f.readlines()
-        
-    updated = False
-    new_lines = []
-    for line in lines:
-        if line.strip().startswith(f"{key}="):
-            new_lines.append(f"{key}={value}\n")
-            updated = True
-        else:
-            new_lines.append(line)
-            
-    if not updated:
-        new_lines.append(f"{key}={value}\n")
-        
-    with open(env_path, 'w', encoding='utf-8') as f:
-        f.writelines(new_lines)
-    print_lang(f"   \033[0;32m✓ Записано в .env: {key}={value}\033[0m", f"   \033[0;32m✓ Saved to .env: {key}={value}\033[0m")
-    return True
+
+    ok = set_env_value(env_path, key, str(value))
+    if ok:
+        print_lang(f"   \033[0;32m✓ Записано в .env: {key}={value}\033[0m", f"   \033[0;32m✓ Saved to .env: {key}={value}\033[0m")
+    return ok
 
 async def test_router():
     try:

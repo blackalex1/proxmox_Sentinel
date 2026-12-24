@@ -2,19 +2,17 @@ import os
 import shutil
 import asyncio
 
+from core.sys_utils import run_local_cmd
 from setup_modules.utils import print_header, print_success, print_warning, print_error, print_info
 
 async def check_systemd_service():
     """Check if the proxmox-lxc-bot systemd service is active."""
     print_header("Проверка службы Systemd")
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "systemctl", "is-active", "proxmox-lxc-bot.service",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+        _, status, _, _ = await run_local_cmd(
+            ["systemctl", "is-active", "proxmox-lxc-bot.service"],
+            strip=True,
         )
-        stdout_bytes, _ = await proc.communicate()
-        status = stdout_bytes.decode('utf-8').strip()
         
         if status == "active":
             print_success("Служба proxmox-lxc-bot.service АКТИВНА.")
@@ -31,13 +29,10 @@ async def check_sysctl():
     """Verify net.bridge.bridge-nf-call-iptables sysctl configuration."""
     print_header("Проверка конфигурации моста ядра (Sysctl)")
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "sysctl", "-n", "net.bridge.bridge-nf-call-iptables",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+        _, val, _, _ = await run_local_cmd(
+            ["sysctl", "-n", "net.bridge.bridge-nf-call-iptables"],
+            strip=True,
         )
-        stdout_bytes, _ = await proc.communicate()
-        val = stdout_bytes.decode('utf-8').strip()
         
         if val == "1":
             print_success("net.bridge.bridge-nf-call-iptables установлен в 1 (трафик моста идет через iptables).")
@@ -58,13 +53,8 @@ async def get_running_containers():
         return []
         
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "pct", "list",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        stdout_bytes, _ = await proc.communicate()
-        lines = stdout_bytes.decode('utf-8').splitlines()
+        _, out_s, _, _ = await run_local_cmd(["pct", "list"])
+        lines = out_s.splitlines()
         
         running_vmids = []
         # Пропускаем заголовок pct list
@@ -91,13 +81,8 @@ async def get_running_vms():
     if not shutil.which("qm"):
         return []
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "qm", "list",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        stdout_bytes, _ = await proc.communicate()
-        lines = stdout_bytes.decode('utf-8').splitlines()
+        _, out_s, _, _ = await run_local_cmd(["qm", "list"])
+        lines = out_s.splitlines()
         
         running_vms = []
         for line in lines[1:]:

@@ -1,25 +1,59 @@
 import asyncio
+import ipaddress
 import logging
 import asyncssh
 import os
+from typing import Optional
 from core.config import settings
+from core.messages.router import get_router_text
+from core.firewall_common import validate_ip_no_zone
+
+
+def _validate_port(port, allow_zero: bool = False) -> int:
+    try:
+        p = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid port: {port}") from exc
+    min_p = 0 if allow_zero else 1
+    if p < min_p or p > 65535:
+        raise ValueError(f"Port out of range: {port}")
+    return p
+
+
+def _validate_proto(proto: str, allow_all: bool = False) -> str:
+    p = str(proto or "").strip().lower()
+    allowed = {"tcp", "udp", "all"} if allow_all else {"tcp", "udp"}
+    if p not in allowed:
+        raise ValueError(f"Invalid protocol: {proto}")
+    return p
+
+
+def _ip_family_cmds(ip_str: str) -> tuple[str, str]:
+    """Return (nft_family_prefix, iptables_bin) for validated IPv4/IPv6."""
+    if ipaddress.ip_address(ip_str).version == 6:
+        return "ip6", "ip6tables"
+    return "ip", "iptables"
+
+
+async def _run_router_steps(steps: list[tuple[str, str]]) -> tuple[bool, str]:
+    """Execute fallback shell command steps in order until one succeeds."""
+    last_err = ""
+    for cmd, success_desc in steps:
+        ok, _, stderr = await run_router_ssh_cmd(cmd)
+        if ok:
+            return True, success_desc
+        last_err = stderr or "Command failed"
+    return False, last_err
 
 async def run_router_ssh_cmd(command, timeout=15):
     """Выполняет SSH-команду на роутере с поддержкой авторизации по паролю или ключу."""
     if not settings.router_monitor_enable:
-        return False, "", "Мониторинг роутера отключен в конфиге"
+        return False, "", get_router_text("err_monitor_disabled_cfg")
         
     try:
         # Находим полный абсолютный путь к SSH-ключу роутера
-        key_path = settings.router_ssh_key
-        if key_path and not os.path.isabs(key_path):
-            from core.config import base_dir
-            candidate = os.path.abspath(os.path.join(base_dir, key_path))
-            if not os.path.exists(candidate):
-                config_candidate = os.path.abspath(os.path.join(base_dir, 'config', key_path))
-                if os.path.exists(config_candidate):
-                    candidate = config_candidate
-            key_path = candidate
+        from core.config import resolve_config_path
+        key_path = resolve_config_path(settings.router_ssh_key)
 
         connect_kwargs = {
             'host': settings.router_ssh_host,
@@ -50,63 +84,49 @@ async def run_router_ssh_cmd(command, timeout=15):
             
     except asyncio.TimeoutError:
         logging.error("router_ssh_command_execution_timeout", f"Command timed out after {timeout}s: {command[:80]}")
-        return False, "", f"Таймаут выполнения команды на роутере ({timeout}с)"
+        return False, "", get_router_text("err_ssh_timeout", timeout=timeout)
     except Exception as e:
         err_msg = str(e) or type(e).__name__
         logging.error("router_ssh_command_execution_error", err_msg)
         return False, "", err_msg
 
-async def ban_router_ip(ip, delay=3600, reason="Вручную"):
+async def ban_router_ip(ip, delay=3600, reason=None):
     """Блокирует весь входящий и исходящий трафик для указанного локального IP-адреса на роутере."""
     if not settings.router_monitor_enable:
-        return False, "Мониторинг роутера отключен"
-        
-    success = False
-    desc = ""
-    
+        return False, get_router_text("err_monitor_disabled")
+    try:
+        ip = validate_ip_no_zone(ip)
+    except ValueError as err:
+        return False, get_router_text("err_invalid_ip", err=err)
+    nft_fam, ipt_bin = _ip_family_cmds(ip)
     if settings.router_type == 'openwrt':
-        # Пробуем современный nftables (OpenWrt 22+)
-        # Добавляем правила блокировки в цепочки форвардинга и входящих соединений роутера (для блокировки прокси)
-        nft_cmd = (
-            f"nft add rule inet fw4 forward ip saddr {ip} drop comment \"ROUTER-IPS-BLOCK\" && "
-            f"nft add rule inet fw4 input ip saddr {ip} drop comment \"ROUTER-IPS-BLOCK\""
+        steps = [
+            (
+                f"nft add rule inet fw4 forward {nft_fam} saddr {ip} drop comment \"ROUTER-IPS-BLOCK\" && "
+                f"nft add rule inet fw4 input {nft_fam} saddr {ip} drop comment \"ROUTER-IPS-BLOCK\"",
+                get_router_text("desc_ban_nftables"),
+            ),
+            (
+                f"{ipt_bin} -I FORWARD -s {ip} -j DROP -m comment --comment \"ROUTER-IPS-BLOCK\" && "
+                f"{ipt_bin} -I INPUT -s {ip} -j DROP -m comment --comment \"ROUTER-IPS-BLOCK\"",
+                get_router_text("desc_ban_iptables_comment"),
+            ),
+            (
+                f"{ipt_bin} -I FORWARD -s {ip} -j DROP && {ipt_bin} -I INPUT -s {ip} -j DROP",
+                get_router_text("desc_ban_iptables_plain"),
+            ),
+        ]
+        success, desc = await _run_router_steps(steps)
+        if not success:
+            desc = get_router_text("desc_openwrt_err", desc=desc)
+    else:
+        ipt_cmd = (
+            f"({ipt_bin} -w -I FORWARD -s {ip} -j DROP 2>/dev/null || {ipt_bin} -I FORWARD -s {ip} -j DROP) && "
+            f"({ipt_bin} -w -I INPUT -s {ip} -j DROP 2>/dev/null || {ipt_bin} -I INPUT -s {ip} -j DROP)"
         )
-        ok, stdout, stderr = await run_router_ssh_cmd(nft_cmd)
-        if ok:
-            success, desc = True, "Добавлено правило блокировки nftables (FORWARD + INPUT)"
-        else:
-            # Если nftables недоступен, пробуем классический iptables с комментом в обе цепочки
-            ipt_cmd = (
-                f"iptables -I FORWARD -s {ip} -j DROP -m comment --comment \"ROUTER-IPS-BLOCK\" && "
-                f"iptables -I INPUT -s {ip} -j DROP -m comment --comment \"ROUTER-IPS-BLOCK\""
-            )
-            ok, stdout, stderr = await run_router_ssh_cmd(ipt_cmd)
-            if ok:
-                success, desc = True, "Добавлено правило блокировки iptables с комментом (FORWARD + INPUT)"
-            else:
-                # Резервный вариант: чистый iptables без комментариев в обе цепочки
-                ipt_plain_cmd = f"iptables -I FORWARD -s {ip} -j DROP && iptables -I INPUT -s {ip} -j DROP"
-                ok, stdout, stderr = await run_router_ssh_cmd(ipt_plain_cmd)
-                if ok:
-                    success, desc = True, "Добавлено правило блокировки iptables без коммента (FORWARD + INPUT)"
-                else:
-                    success, desc = False, f"Ошибка OpenWrt: {stderr}"
-        
-    elif settings.router_type == 'keenetic':
-        ipt_cmd = f"(iptables -w -I FORWARD -s {ip} -j DROP 2>/dev/null || iptables -I FORWARD -s {ip} -j DROP) && (iptables -w -I INPUT -s {ip} -j DROP 2>/dev/null || iptables -I INPUT -s {ip} -j DROP)"
-        ok, stdout, stderr = await run_router_ssh_cmd(ipt_cmd)
-        if ok:
-            success, desc = True, "Добавлено правило блокировки Keenetic (FORWARD + INPUT)"
-        else:
-            success, desc = False, stderr
-        
-    else: # generic
-        ipt_cmd = f"(iptables -w -I FORWARD -s {ip} -j DROP 2>/dev/null || iptables -I FORWARD -s {ip} -j DROP) && (iptables -w -I INPUT -s {ip} -j DROP 2>/dev/null || iptables -I INPUT -s {ip} -j DROP)"
-        ok, stdout, stderr = await run_router_ssh_cmd(ipt_cmd)
-        if ok:
-            success, desc = True, "Добавлено правило блокировки (FORWARD + INPUT)"
-        else:
-            success, desc = False, stderr
+        ok, _, stderr = await run_router_ssh_cmd(ipt_cmd)
+        ok_desc = get_router_text("desc_ban_keenetic" if settings.router_type == 'keenetic' else "desc_ban_generic")
+        success, desc = (True, ok_desc) if ok else (False, stderr)
             
     if success:
         try:
@@ -115,7 +135,7 @@ async def ban_router_ip(ip, delay=3600, reason="Вручную"):
             expire_time = (datetime.datetime.now() + datetime.timedelta(seconds=delay)).isoformat()
             await execute_write(
                 "INSERT OR REPLACE INTO temp_bans (server_ip, dst_ip, expire_time, reason) VALUES (?, ?, ?, ?)",
-                ("router", ip, expire_time, reason or "Вручную")
+                ("router", ip, expire_time, reason or get_router_text("reason_manual"))
             )
             logging.info("router_ban_temporary_block_of_on_router", ip, delay)
         except Exception as db_err:
@@ -126,34 +146,32 @@ async def ban_router_ip(ip, delay=3600, reason="Вручную"):
 async def unban_router_ip(ip):
     """Снимает блокировку для указанного локального IP-адреса на роутере."""
     if not settings.router_monitor_enable:
-        return False, "Мониторинг роутера отключен"
-        
-    success = False
-    desc = ""
-    
+        return False, get_router_text("err_monitor_disabled")
+    try:
+        ip = validate_ip_no_zone(ip)
+    except ValueError as err:
+        return False, get_router_text("err_invalid_ip", err=err)
+    nft_fam, ipt_bin = _ip_family_cmds(ip)
     if settings.router_type == 'openwrt':
-        # Объединяем все команды удаления в одно SSH-подключение для десятикратного ускорения работы!
         combined_cmd = (
-            f"iptables -D FORWARD -s {ip} -j DROP -m comment --comment \"ROUTER-IPS-BLOCK\" 2>/dev/null; "
-            f"iptables -D INPUT -s {ip} -j DROP -m comment --comment \"ROUTER-IPS-BLOCK\" 2>/dev/null; "
-            f"iptables -D FORWARD -s {ip} -j DROP 2>/dev/null; "
-            f"iptables -D INPUT -s {ip} -j DROP 2>/dev/null; "
-            f"nft delete rule inet fw4 forward ip saddr {ip} drop 2>/dev/null; "
-            f"nft delete rule inet fw4 input ip saddr {ip} drop 2>/dev/null; "
+            f"{ipt_bin} -D FORWARD -s {ip} -j DROP -m comment --comment \"ROUTER-IPS-BLOCK\" 2>/dev/null; "
+            f"{ipt_bin} -D INPUT -s {ip} -j DROP -m comment --comment \"ROUTER-IPS-BLOCK\" 2>/dev/null; "
+            f"{ipt_bin} -D FORWARD -s {ip} -j DROP 2>/dev/null; "
+            f"{ipt_bin} -D INPUT -s {ip} -j DROP 2>/dev/null; "
+            f"nft delete rule inet fw4 forward {nft_fam} saddr {ip} drop 2>/dev/null; "
+            f"nft delete rule inet fw4 input {nft_fam} saddr {ip} drop 2>/dev/null; "
             "true"
         )
-        await run_router_ssh_cmd(combined_cmd)
-        success, desc = True, "Блокировка успешно снята"
-        
-    else: # keenetic / generic
-        # Безопасное удаление правил блокировки с ограничением до 3 повторов (без бесконечных циклов)
+    else:
         combined_cmd = (
-            f"for i in 1 2 3; do iptables -w -D FORWARD -s {ip} -j DROP 2>/dev/null || iptables -D FORWARD -s {ip} -j DROP 2>/dev/null || break; done; "
-            f"for i in 1 2 3; do iptables -w -D INPUT -s {ip} -j DROP 2>/dev/null || iptables -D INPUT -s {ip} -j DROP 2>/dev/null || break; done; "
+            f"for i in 1 2 3; do {ipt_bin} -w -D FORWARD -s {ip} -j DROP 2>/dev/null || {ipt_bin} -D FORWARD -s {ip} -j DROP 2>/dev/null || break; done; "
+            f"for i in 1 2 3; do {ipt_bin} -w -D INPUT -s {ip} -j DROP 2>/dev/null || {ipt_bin} -D INPUT -s {ip} -j DROP 2>/dev/null || break; done; "
             "true"
         )
-        await run_router_ssh_cmd(combined_cmd)
-        success, desc = True, "Блокировка успешно снята"
+    ok, _, stderr = await run_router_ssh_cmd(combined_cmd)
+    if not ok:
+        return False, stderr or get_router_text("desc_unban_failed")
+    success, desc = True, get_router_text("desc_unban_success")
         
     if success:
         try:
@@ -211,7 +229,7 @@ async def get_router_clients():
             ip = tokens[2]
             hostname = tokens[3]
             if hostname == '*':
-                hostname = 'Неизвестно'
+                hostname = get_router_text("hostname_unknown")
             if ip.startswith("169.254.") or ip == "0.0.0.0":
                 continue
             clients[ip] = {
@@ -244,7 +262,7 @@ async def get_router_clients():
                 if ip.startswith("169.254.") or ip == "0.0.0.0":
                     continue
                 if not hostname or hostname == "*":
-                    hostname = 'Неизвестно'
+                    hostname = get_router_text("hostname_unknown")
                 clients[ip] = {
                     'ip': ip,
                     'mac': mac,
@@ -275,7 +293,7 @@ async def get_router_clients():
                 clients[ip] = {
                     'ip': ip,
                     'mac': mac,
-                    'hostname': 'Неизвестно',
+                    'hostname': get_router_text("hostname_unknown"),
                     'active': is_active
                 }
         else:
@@ -296,7 +314,7 @@ async def get_router_clients():
                     clients[ip] = {
                         'ip': ip,
                         'mac': mac,
-                        'hostname': 'Неизвестно',
+                        'hostname': get_router_text("hostname_unknown"),
                         'active': is_active
                     }
                     
@@ -307,49 +325,46 @@ async def get_router_clients():
     return sorted(list(clients.values()), key=lambda c: c['ip'])
 
 
-async def ban_router_port(ip, port, proto='tcp', delay=3600, reason="Вручную"):
+async def ban_router_port(ip, port, proto='tcp', delay=3600, reason=None):
     """Блокирует конкретный порт (TCP или UDP) для определенного IP на роутере."""
     if not settings.router_monitor_enable:
-        return False, "Мониторинг роутера отключен"
-        
-    proto = proto.lower()
-    success = False
-    desc = ""
-    
+        return False, get_router_text("err_monitor_disabled")
+
+    try:
+        ip = validate_ip_no_zone(ip)
+        port = _validate_port(port, allow_zero=False)
+        proto = _validate_proto(proto, allow_all=False)
+    except ValueError as err:
+        return False, get_router_text("err_invalid_ban_params", err=err)
+
+    nft_fam, ipt_bin = _ip_family_cmds(ip)
+
     if settings.router_type == 'openwrt':
-        # nftables
-        nft_cmd = (
-            f"nft add rule inet fw4 forward ip saddr {ip} {proto} dport {port} drop comment \"SENTINEL-PORT-BLOCK\" && "
-            f"nft add rule inet fw4 input ip saddr {ip} {proto} dport {port} drop comment \"SENTINEL-PORT-BLOCK\""
-        )
-        ok, stdout, stderr = await run_router_ssh_cmd(nft_cmd)
-        if ok:
-            success, desc = True, f"Заблокирован порт {port}/{proto} (nftables)"
-        else:
-            # iptables
-            ipt_cmd = (
-                f"iptables -I FORWARD -s {ip} -p {proto} --dport {port} -j DROP -m comment --comment \"SENTINEL-PORT-BLOCK\" && "
-                f"iptables -I INPUT -s {ip} -p {proto} --dport {port} -j DROP -m comment --comment \"SENTINEL-PORT-BLOCK\""
-            )
-            ok, stdout, stderr = await run_router_ssh_cmd(ipt_cmd)
-            if ok:
-                success, desc = True, f"Заблокирован порт {port}/{proto} (iptables с комментом)"
-            else:
-                ipt_plain_cmd = f"iptables -I FORWARD -s {ip} -p {proto} --dport {port} -j DROP && iptables -I INPUT -s {ip} -p {proto} --dport {port} -j DROP"
-                ok, stdout, stderr = await run_router_ssh_cmd(ipt_plain_cmd)
-                if ok:
-                    success, desc = True, f"Заблокирован порт {port}/{proto} (iptables без комментария)"
-                else:
-                    success, desc = False, f"Ошибка: {stderr}"
-                    
-    else: # keenetic / generic
-        ipt_cmd = f"iptables -I FORWARD -s {ip} -p {proto} --dport {port} -j DROP && iptables -I INPUT -s {ip} -p {proto} --dport {port} -j DROP"
-        ok, stdout, stderr = await run_router_ssh_cmd(ipt_cmd)
-        if ok:
-            success, desc = True, f"Заблокирован порт {port}/{proto}"
-        else:
-            success, desc = False, stderr
-            
+        steps = [
+            (
+                f"nft add rule inet fw4 forward {nft_fam} saddr {ip} {proto} dport {port} drop comment \"SENTINEL-PORT-BLOCK\" && "
+                f"nft add rule inet fw4 input {nft_fam} saddr {ip} {proto} dport {port} drop comment \"SENTINEL-PORT-BLOCK\"",
+                get_router_text("desc_ban_port_nft", port=port, proto=proto),
+            ),
+            (
+                f"{ipt_bin} -I FORWARD -s {ip} -p {proto} --dport {port} -j DROP -m comment --comment \"SENTINEL-PORT-BLOCK\" && "
+                f"{ipt_bin} -I INPUT -s {ip} -p {proto} --dport {port} -j DROP -m comment --comment \"SENTINEL-PORT-BLOCK\"",
+                get_router_text("desc_ban_port_ipt_comment", port=port, proto=proto),
+            ),
+            (
+                f"{ipt_bin} -I FORWARD -s {ip} -p {proto} --dport {port} -j DROP && "
+                f"{ipt_bin} -I INPUT -s {ip} -p {proto} --dport {port} -j DROP",
+                get_router_text("desc_ban_port_ipt_plain", port=port, proto=proto),
+            ),
+        ]
+        success, desc = await _run_router_steps(steps)
+        if not success:
+            desc = get_router_text("desc_err_prefix", desc=desc)
+    else:
+        ipt_cmd = f"{ipt_bin} -I FORWARD -s {ip} -p {proto} --dport {port} -j DROP && {ipt_bin} -I INPUT -s {ip} -p {proto} --dport {port} -j DROP"
+        ok, _, stderr = await run_router_ssh_cmd(ipt_cmd)
+        success, desc = (True, get_router_text("desc_ban_port_generic", port=port, proto=proto)) if ok else (False, stderr)
+
     if success:
         try:
             import datetime
@@ -357,70 +372,86 @@ async def ban_router_port(ip, port, proto='tcp', delay=3600, reason="Вручн�
             expire_time = (datetime.datetime.now() + datetime.timedelta(seconds=delay)).isoformat() if delay > 0 else "never"
             await execute_write(
                 "INSERT OR REPLACE INTO temp_port_bans (server_ip, client_ip, port, protocol, expire_time, reason) VALUES (?, ?, ?, ?, ?, ?)",
-                ("router", ip, int(port), proto, expire_time, reason)
+                ("router", ip, port, proto, expire_time, reason or get_router_text("reason_manual"))
             )
             logging.info(f"Port block {port}/{proto} of client {ip} successfully saved to DB")
         except Exception as db_err:
             logging.error(f"Error writing port block to DB: {db_err}")
-            
+
     return success, desc
 
 
 async def unban_router_port(ip, port, proto='tcp'):
     """Снимает блокировку конкретного порта для указанного IP на роутере."""
     if not settings.router_monitor_enable:
-        return False, "Мониторинг роутера отключен"
-        
-    proto = proto.lower()
-    success = False
-    desc = ""
-    
+        return False, get_router_text("err_monitor_disabled")
+
+    try:
+        ip = validate_ip_no_zone(ip)
+        port = _validate_port(port, allow_zero=False)
+        proto = _validate_proto(proto, allow_all=False)
+    except ValueError as err:
+        return False, get_router_text("err_invalid_unban_params", err=err)
+
+    nft_fam, ipt_bin = _ip_family_cmds(ip)
+
     if settings.router_type == 'openwrt':
         combined_cmd = (
-            f"iptables -D FORWARD -s {ip} -p {proto} --dport {port} -j DROP -m comment --comment \"SENTINEL-PORT-BLOCK\" 2>/dev/null; "
-            f"iptables -D INPUT -s {ip} -p {proto} --dport {port} -j DROP -m comment --comment \"SENTINEL-PORT-BLOCK\" 2>/dev/null; "
-            f"iptables -D FORWARD -s {ip} -p {proto} --dport {port} -j DROP 2>/dev/null; "
-            f"iptables -D INPUT -s {ip} -p {proto} --dport {port} -j DROP 2>/dev/null; "
-            f"nft delete rule inet fw4 forward ip saddr {ip} {proto} dport {port} drop 2>/dev/null; "
-            f"nft delete rule inet fw4 input ip saddr {ip} {proto} dport {port} drop 2>/dev/null; "
+            f"{ipt_bin} -D FORWARD -s {ip} -p {proto} --dport {port} -j DROP -m comment --comment \"SENTINEL-PORT-BLOCK\" 2>/dev/null; "
+            f"{ipt_bin} -D INPUT -s {ip} -p {proto} --dport {port} -j DROP -m comment --comment \"SENTINEL-PORT-BLOCK\" 2>/dev/null; "
+            f"{ipt_bin} -D FORWARD -s {ip} -p {proto} --dport {port} -j DROP 2>/dev/null; "
+            f"{ipt_bin} -D INPUT -s {ip} -p {proto} --dport {port} -j DROP 2>/dev/null; "
+            f"nft delete rule inet fw4 forward {nft_fam} saddr {ip} {proto} dport {port} drop 2>/dev/null; "
+            f"nft delete rule inet fw4 input {nft_fam} saddr {ip} {proto} dport {port} drop 2>/dev/null; "
             "true"
         )
-        await run_router_ssh_cmd(combined_cmd)
-        success, desc = True, "Блокировка порта успешно снята"
     else:
-        for _ in range(10):
-            success_f, _, _ = await run_router_ssh_cmd(f"iptables -D FORWARD -s {ip} -p {proto} --dport {port} -j DROP")
-            success_i, _, _ = await run_router_ssh_cmd(f"iptables -D INPUT -s {ip} -p {proto} --dport {port} -j DROP")
-            if not success_f and not success_i:
-                break
-        success, desc = True, "Блокировка порта успешно снята"
-        
-    if success:
-        try:
-            from core.db import execute_write
-            await execute_write(
-                "DELETE FROM temp_port_bans WHERE server_ip = ? AND client_ip = ? AND port = ? AND protocol = ?",
-                ("router", ip, int(port), proto)
-            )
-            logging.info(f"Port block {port}/{proto} of client {ip} successfully removed from DB")
-        except Exception as db_err:
-            logging.error(f"Error removing port block from DB: {db_err}")
-            
+        combined_cmd = (
+            f"for i in 1 2 3; do {ipt_bin} -D FORWARD -s {ip} -p {proto} --dport {port} -j DROP 2>/dev/null || break; done; "
+            f"for i in 1 2 3; do {ipt_bin} -D INPUT -s {ip} -p {proto} --dport {port} -j DROP 2>/dev/null || break; done; "
+            "true"
+        )
+
+    ok, _, stderr = await run_router_ssh_cmd(combined_cmd)
+    if not ok:
+        return False, stderr or get_router_text("desc_unban_port_failed")
+
+    success, desc = True, get_router_text("desc_unban_port_success")
+    try:
+        from core.db import execute_write
+        await execute_write(
+            "DELETE FROM temp_port_bans WHERE server_ip = ? AND client_ip = ? AND port = ? AND protocol = ?",
+            ("router", ip, port, proto)
+        )
+        logging.info(f"Port block {port}/{proto} of client {ip} successfully removed from DB")
+    except Exception as db_err:
+        logging.error(f"Error removing port block from DB: {db_err}")
+
     return success, desc
 
 
-async def allow_router_port(ip: str, port: int, proto: str = 'tcp', reason: str = "Вручную"):
+async def allow_router_port(ip: str, port: int, proto: str = 'tcp', reason: Optional[str] = None):
     """
     Разрешает порт (или все порты при port=0) для указанного клиента на роутере.
     Снимает существующие блокировки на данный порт и добавляет правило ACCEPT на роутере.
     """
+    try:
+        ip = validate_ip_no_zone(ip)
+        port = _validate_port(port, allow_zero=True)
+        proto = _validate_proto(proto, allow_all=True)
+        if port > 0 and proto == "all":
+            raise ValueError("Protocol 'all' requires port=0")
+    except ValueError as err:
+        return False, get_router_text("err_invalid_allow_params", err=err)
+
+    actual_reason = reason or get_router_text("reason_manual")
+
     if not settings.router_monitor_enable:
         from core.db import add_router_allowed_port
-        await add_router_allowed_port(ip, int(port), protocol=proto, reason=reason)
-        return True, "Разрешение добавлено в базу данных"
+        await add_router_allowed_port(ip, port, protocol=proto, reason=actual_reason)
+        return True, get_router_text("desc_allow_db_only")
 
-    proto = proto.lower()
-    port = int(port)
+    nft_fam, ipt_bin = _ip_family_cmds(ip)
 
     # 1. Если был заблокирован этот порт (или все порты), снимаем блокировку
     if port == 0:
@@ -428,69 +459,57 @@ async def allow_router_port(ip: str, port: int, proto: str = 'tcp', reason: str 
     else:
         await unban_router_port(ip, port, proto=proto)
 
-    success = False
-    desc = ""
-
+    is_all = (port == 0 or proto == 'all')
     if settings.router_type == 'openwrt':
-        if port == 0 or proto == 'all':
-            # Разрешаем весь трафик клиента
-            nft_cmd = (
-                f"nft insert rule inet fw4 forward ip saddr {ip} accept comment \"SENTINEL-PORT-ALLOW\" && "
-                f"nft insert rule inet fw4 input ip saddr {ip} accept comment \"SENTINEL-PORT-ALLOW\""
-            )
-            ok, stdout, stderr = await run_router_ssh_cmd(nft_cmd)
-            if ok:
-                success, desc = True, "Все порты разрешены (nftables)"
-            else:
-                ipt_cmd = (
-                    f"iptables -I FORWARD 1 -s {ip} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" && "
-                    f"iptables -I INPUT 1 -s {ip} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\""
-                )
-                ok, stdout, stderr = await run_router_ssh_cmd(ipt_cmd)
-                if ok:
-                    success, desc = True, "Все порты разрешены (iptables с комментом)"
-                else:
-                    ipt_plain = f"iptables -I FORWARD 1 -s {ip} -j ACCEPT && iptables -I INPUT 1 -s {ip} -j ACCEPT"
-                    ok, stdout, stderr = await run_router_ssh_cmd(ipt_plain)
-                    success, desc = (True, "Все порты разрешены (iptables)") if ok else (False, stderr)
+        if is_all:
+            steps = [
+                (
+                    f"nft insert rule inet fw4 forward {nft_fam} saddr {ip} accept comment \"SENTINEL-PORT-ALLOW\" && "
+                    f"nft insert rule inet fw4 input {nft_fam} saddr {ip} accept comment \"SENTINEL-PORT-ALLOW\"",
+                    get_router_text("desc_allow_all_nft"),
+                ),
+                (
+                    f"{ipt_bin} -I FORWARD 1 -s {ip} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" && "
+                    f"{ipt_bin} -I INPUT 1 -s {ip} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\"",
+                    get_router_text("desc_allow_all_ipt_comment"),
+                ),
+                (
+                    f"{ipt_bin} -I FORWARD 1 -s {ip} -j ACCEPT && {ipt_bin} -I INPUT 1 -s {ip} -j ACCEPT",
+                    get_router_text("desc_allow_all_ipt"),
+                ),
+            ]
         else:
-            # Разрешаем конкретный порт/протокол
-            nft_cmd = (
-                f"nft insert rule inet fw4 forward ip saddr {ip} {proto} dport {port} accept comment \"SENTINEL-PORT-ALLOW\" && "
-                f"nft insert rule inet fw4 input ip saddr {ip} {proto} dport {port} accept comment \"SENTINEL-PORT-ALLOW\""
-            )
-            ok, stdout, stderr = await run_router_ssh_cmd(nft_cmd)
-            if ok:
-                success, desc = True, f"Порт {port}/{proto} разрешен (nftables)"
-            else:
-                ipt_cmd = (
-                    f"iptables -I FORWARD 1 -s {ip} -p {proto} --dport {port} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" && "
-                    f"iptables -I INPUT 1 -s {ip} -p {proto} --dport {port} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\""
-                )
-                ok, stdout, stderr = await run_router_ssh_cmd(ipt_cmd)
-                if ok:
-                    success, desc = True, f"Порт {port}/{proto} разрешен (iptables с комментом)"
-                else:
-                    ipt_plain = (
-                        f"iptables -I FORWARD 1 -s {ip} -p {proto} --dport {port} -j ACCEPT && "
-                        f"iptables -I INPUT 1 -s {ip} -p {proto} --dport {port} -j ACCEPT"
-                    )
-                    ok, stdout, stderr = await run_router_ssh_cmd(ipt_plain)
-                    success, desc = (True, f"Порт {port}/{proto} разрешен (iptables)") if ok else (False, stderr)
-
-    else: # keenetic / generic
-        if port == 0 or proto == 'all':
-            ipt_cmd = f"iptables -I FORWARD 1 -s {ip} -j ACCEPT && iptables -I INPUT 1 -s {ip} -j ACCEPT"
-            ok, stdout, stderr = await run_router_ssh_cmd(ipt_cmd)
-            success, desc = (True, "Все порты разрешены") if ok else (False, stderr)
+            steps = [
+                (
+                    f"nft insert rule inet fw4 forward {nft_fam} saddr {ip} {proto} dport {port} accept comment \"SENTINEL-PORT-ALLOW\" && "
+                    f"nft insert rule inet fw4 input {nft_fam} saddr {ip} {proto} dport {port} accept comment \"SENTINEL-PORT-ALLOW\"",
+                    get_router_text("desc_allow_port_nft", port=port, proto=proto),
+                ),
+                (
+                    f"{ipt_bin} -I FORWARD 1 -s {ip} -p {proto} --dport {port} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" && "
+                    f"{ipt_bin} -I INPUT 1 -s {ip} -p {proto} --dport {port} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\"",
+                    get_router_text("desc_allow_port_ipt_comment", port=port, proto=proto),
+                ),
+                (
+                    f"{ipt_bin} -I FORWARD 1 -s {ip} -p {proto} --dport {port} -j ACCEPT && "
+                    f"{ipt_bin} -I INPUT 1 -s {ip} -p {proto} --dport {port} -j ACCEPT",
+                    get_router_text("desc_allow_port_ipt", port=port, proto=proto),
+                ),
+            ]
+        success, desc = await _run_router_steps(steps)
+    else:
+        if is_all:
+            ipt_cmd = f"{ipt_bin} -I FORWARD 1 -s {ip} -j ACCEPT && {ipt_bin} -I INPUT 1 -s {ip} -j ACCEPT"
+            ok_msg = get_router_text("desc_allow_all_generic")
         else:
-            ipt_cmd = f"iptables -I FORWARD 1 -s {ip} -p {proto} --dport {port} -j ACCEPT && iptables -I INPUT 1 -s {ip} -p {proto} --dport {port} -j ACCEPT"
-            ok, stdout, stderr = await run_router_ssh_cmd(ipt_cmd)
-            success, desc = (True, f"Порт {port}/{proto} разрешен") if ok else (False, stderr)
+            ipt_cmd = f"{ipt_bin} -I FORWARD 1 -s {ip} -p {proto} --dport {port} -j ACCEPT && {ipt_bin} -I INPUT 1 -s {ip} -p {proto} --dport {port} -j ACCEPT"
+            ok_msg = get_router_text("desc_allow_port_generic", port=port, proto=proto)
+        ok, _, stderr = await run_router_ssh_cmd(ipt_cmd)
+        success, desc = (True, ok_msg) if ok else (False, stderr)
 
     if success:
         from core.db import add_router_allowed_port
-        await add_router_allowed_port(ip, port, protocol=proto, reason=reason)
+        await add_router_allowed_port(ip, port, protocol=proto, reason=actual_reason)
         logging.info(f"Port {port}/{proto} for router client {ip} successfully allowed and saved to DB")
 
     return success, desc
@@ -501,55 +520,64 @@ async def disallow_router_port(ip: str, port: int, proto: str = 'tcp'):
     Отзывает разрешение порта для указанного клиента на роутере.
     Удаляет ACCEPT-правила и удаляет запись из базы данных и кэша.
     """
+    try:
+        ip = validate_ip_no_zone(ip)
+        port = _validate_port(port, allow_zero=True)
+        proto = _validate_proto(proto, allow_all=True)
+        if port > 0 and proto == "all":
+            raise ValueError("Protocol 'all' requires port=0")
+    except ValueError as err:
+        return False, get_router_text("err_invalid_disallow_params", err=err)
+
     if not settings.router_monitor_enable:
         from core.db import remove_router_allowed_port
-        await remove_router_allowed_port(ip, int(port), protocol=proto)
-        return True, "Разрешение удалено из базы данных"
+        await remove_router_allowed_port(ip, port, protocol=proto)
+        return True, get_router_text("desc_disallow_db_only")
 
-    proto = proto.lower()
-    port = int(port)
-    success = False
-    desc = ""
+    nft_fam, ipt_bin = _ip_family_cmds(ip)
+    is_all = (port == 0 or proto == 'all')
 
     if settings.router_type == 'openwrt':
-        if port == 0 or proto == 'all':
+        if is_all:
             combined_cmd = (
-                f"iptables -D FORWARD -s {ip} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" 2>/dev/null; "
-                f"iptables -D INPUT -s {ip} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" 2>/dev/null; "
-                f"iptables -D FORWARD -s {ip} -j ACCEPT 2>/dev/null; "
-                f"iptables -D INPUT -s {ip} -j ACCEPT 2>/dev/null; "
-                f"nft delete rule inet fw4 forward ip saddr {ip} accept 2>/dev/null; "
-                f"nft delete rule inet fw4 input ip saddr {ip} accept 2>/dev/null; "
+                f"{ipt_bin} -D FORWARD -s {ip} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" 2>/dev/null; "
+                f"{ipt_bin} -D INPUT -s {ip} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" 2>/dev/null; "
+                f"{ipt_bin} -D FORWARD -s {ip} -j ACCEPT 2>/dev/null; "
+                f"{ipt_bin} -D INPUT -s {ip} -j ACCEPT 2>/dev/null; "
+                f"nft delete rule inet fw4 forward {nft_fam} saddr {ip} accept 2>/dev/null; "
+                f"nft delete rule inet fw4 input {nft_fam} saddr {ip} accept 2>/dev/null; "
                 "true"
             )
         else:
             combined_cmd = (
-                f"iptables -D FORWARD -s {ip} -p {proto} --dport {port} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" 2>/dev/null; "
-                f"iptables -D INPUT -s {ip} -p {proto} --dport {port} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" 2>/dev/null; "
-                f"iptables -D FORWARD -s {ip} -p {proto} --dport {port} -j ACCEPT 2>/dev/null; "
-                f"iptables -D INPUT -s {ip} -p {proto} --dport {port} -j ACCEPT 2>/dev/null; "
-                f"nft delete rule inet fw4 forward ip saddr {ip} {proto} dport {port} accept 2>/dev/null; "
-                f"nft delete rule inet fw4 input ip saddr {ip} {proto} dport {port} accept 2>/dev/null; "
+                f"{ipt_bin} -D FORWARD -s {ip} -p {proto} --dport {port} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" 2>/dev/null; "
+                f"{ipt_bin} -D INPUT -s {ip} -p {proto} --dport {port} -j ACCEPT -m comment --comment \"SENTINEL-PORT-ALLOW\" 2>/dev/null; "
+                f"{ipt_bin} -D FORWARD -s {ip} -p {proto} --dport {port} -j ACCEPT 2>/dev/null; "
+                f"{ipt_bin} -D INPUT -s {ip} -p {proto} --dport {port} -j ACCEPT 2>/dev/null; "
+                f"nft delete rule inet fw4 forward {nft_fam} saddr {ip} {proto} dport {port} accept 2>/dev/null; "
+                f"nft delete rule inet fw4 input {nft_fam} saddr {ip} {proto} dport {port} accept 2>/dev/null; "
                 "true"
             )
-        await run_router_ssh_cmd(combined_cmd)
-        success, desc = True, "Разрешение порта успешно снято"
     else:
-        for _ in range(10):
-            if port == 0 or proto == 'all':
-                success_f, _, _ = await run_router_ssh_cmd(f"iptables -D FORWARD -s {ip} -j ACCEPT")
-                success_i, _, _ = await run_router_ssh_cmd(f"iptables -D INPUT -s {ip} -j ACCEPT")
-            else:
-                success_f, _, _ = await run_router_ssh_cmd(f"iptables -D FORWARD -s {ip} -p {proto} --dport {port} -j ACCEPT")
-                success_i, _, _ = await run_router_ssh_cmd(f"iptables -D INPUT -s {ip} -p {proto} --dport {port} -j ACCEPT")
-            if not success_f and not success_i:
-                break
-        success, desc = True, "Разрешение порта успешно снято"
+        if is_all:
+            combined_cmd = (
+                f"for i in 1 2 3; do {ipt_bin} -D FORWARD -s {ip} -j ACCEPT 2>/dev/null || break; done; "
+                f"for i in 1 2 3; do {ipt_bin} -D INPUT -s {ip} -j ACCEPT 2>/dev/null || break; done; "
+                "true"
+            )
+        else:
+            combined_cmd = (
+                f"for i in 1 2 3; do {ipt_bin} -D FORWARD -s {ip} -p {proto} --dport {port} -j ACCEPT 2>/dev/null || break; done; "
+                f"for i in 1 2 3; do {ipt_bin} -D INPUT -s {ip} -p {proto} --dport {port} -j ACCEPT 2>/dev/null || break; done; "
+                "true"
+            )
 
-    if success:
-        from core.db import remove_router_allowed_port
-        await remove_router_allowed_port(ip, port, protocol=proto)
-        logging.info(f"Port {port}/{proto} for router client {ip} successfully disallowed and removed from DB")
+    ok, _, stderr = await run_router_ssh_cmd(combined_cmd)
+    if not ok:
+        return False, stderr or get_router_text("desc_disallow_failed")
 
-    return success, desc
+    from core.db import remove_router_allowed_port
+    await remove_router_allowed_port(ip, port, protocol=proto)
+    logging.info(f"Port {port}/{proto} for router client {ip} successfully disallowed and removed from DB")
+    return True, get_router_text("desc_disallow_success")
 

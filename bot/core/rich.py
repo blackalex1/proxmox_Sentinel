@@ -5,8 +5,16 @@
 Markdown/HTML документов в валидный список блоков InputRichMessage.
 """
 
+import logging
 import re
 from typing import Union, List, Any, Optional, Dict
+
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 
 try:
     from aiogram.types import (
@@ -51,6 +59,416 @@ except (ImportError, AttributeError):
     RichTextUrl = str
     RichTextUnion = Any
 
+try:
+    from aiogram.types import (
+        InputRichBlockButtons,
+        InputRichBlockDocument,
+        RichBlockCaption,
+        RichMessageButton,
+        RichTextButton,
+        RichTextCustomEmoji,
+        DisabledButton,
+        InputMediaDocument,
+    )
+    HAS_RICH_BUTTONS_API = True
+    HAS_RICH_DOCUMENT_API = True
+except (ImportError, AttributeError):
+    InputRichBlockButtons = None
+    InputRichBlockDocument = None
+    RichBlockCaption = None
+    RichMessageButton = None
+    RichTextButton = None
+    RichTextCustomEmoji = None
+    DisabledButton = None
+    InputMediaDocument = None
+    HAS_RICH_BUTTONS_API = False
+    HAS_RICH_DOCUMENT_API = False
+
+try:
+    from aiogram.types import (
+        CopyTextButton,
+        InputRichBlockBlockQuotation,
+        InputRichBlockFooter,
+    )
+except (ImportError, AttributeError):
+    CopyTextButton = None
+    InputRichBlockBlockQuotation = None
+    InputRichBlockFooter = None
+
+
+BUTTON_EMOJIS: Dict[str, tuple[str, str]] = {
+    "server": ("🖥", "5282843764451195532"),
+    "shield": ("🛡", "5251203410396458957"),
+    "gear": ("⚙️", "5341715473882955310"),
+    "chart": ("📊", "5231200819986047254"),
+    "globe": ("🌐", "5447410659077661506"),
+    "ban": ("⛔️", "5260293700088511294"),
+    "lock": ("🔒", "5296369303661067030"),
+    "green": ("🟢", "5416081784641168838"),
+    "red": ("🔴", "5411225014148014586"),
+    "info": ("ℹ️", "5334544901428229844"),
+    "play": ("▶️", "5264919878082509254"),
+    "refresh": ("🔄", "5375338737028841420"),
+    "check": ("✔️", "5206607081334906820"),
+    "checkbox": ("☑️", "5870972538443538290"),
+    "cross": ("❌", "5210952531676504517"),
+    "warn": ("⚠️", "5447644880824181073"),
+    "fire": ("🔥", "5424972470023104089"),
+    "bolt": ("⚡️", "5456140674028019486"),
+    "hourglass": ("⏳", "5363826996314912469"),
+    "link": ("🔗", "5271604874419647061"),
+    "trash": ("🗑", "5445267414562389170"),
+}
+
+_CUSTOM_EMOJI_FALLBACKS: Dict[str, str] = {
+    custom_id: fallback_char for fallback_char, custom_id in BUTTON_EMOJIS.values()
+}
+
+_runtime_custom_emoji_enabled: bool = True
+
+
+def is_custom_emoji_enabled() -> bool:
+    """Возвращает True, если разрешены и не отключены рантайм-фоллбэком кастомные эмодзи на кнопках."""
+    if not _runtime_custom_emoji_enabled:
+        return False
+    try:
+        from core.config import settings
+        return bool(getattr(settings, "enable_custom_emoji_buttons", True))
+    except Exception:
+        return True
+
+
+def disable_custom_emoji_runtime() -> None:
+    """Отключает кастомные эмодзи до перезапуска после отклонения Telegram API (без Premium/Fragment)."""
+    global _runtime_custom_emoji_enabled
+    if _runtime_custom_emoji_enabled:
+        _runtime_custom_emoji_enabled = False
+        logging.warning("[UI] Custom button emojis rejected by Telegram API; falling back to standard Unicode emojis.")
+
+
+def is_custom_emoji_error(exc: Exception) -> bool:
+    """Определяет, связана ли ошибка Telegram API с запретом или невалидностью custom emoji."""
+    msg = str(exc or "").upper()
+    return any(
+        marker in msg
+        for marker in (
+            "CUSTOM_EMOJI",
+            "BUTTON_ICON",
+            "ICON_CUSTOM_EMOJI",
+            "USER_NOT_PREMIUM",
+            "PREMIUM_ACCOUNT_REQUIRED",
+            "TELEGRAM PREMIUM",
+        )
+    )
+
+
+def _resolve_emoji(
+    emoji_key: Optional[str],
+    fallback_emoji: str,
+    custom_emoji_id: Optional[str],
+) -> tuple[str, Optional[str]]:
+    if emoji_key and emoji_key in BUTTON_EMOJIS:
+        fb, cid = BUTTON_EMOJIS[emoji_key]
+        return (fallback_emoji or fb), (custom_emoji_id or cid)
+    return fallback_emoji, custom_emoji_id
+
+
+def _collapse_rich_text_list(items: List[Any]) -> Any:
+    merged: List[Any] = []
+    for item in items:
+        if isinstance(item, str) and merged and isinstance(merged[-1], str):
+            merged[-1] += item
+        else:
+            merged.append(item)
+    if not merged:
+        return ""
+    if len(merged) == 1 and isinstance(merged[0], str):
+        return merged[0]
+    return merged
+
+
+def strip_custom_emojis_from_rich_text(node: Any) -> Any:
+    """Рекурсивно заменяет RichTextCustomEmoji на fallback-строку."""
+    if RichTextCustomEmoji is not None and isinstance(node, RichTextCustomEmoji):
+        return node.alternative_text or _CUSTOM_EMOJI_FALLBACKS.get(node.custom_emoji_id, "")
+    if isinstance(node, list):
+        return _collapse_rich_text_list([strip_custom_emojis_from_rich_text(item) for item in node])
+    if HAS_RICH_API and hasattr(node, "text") and hasattr(node, "model_copy"):
+        new_text = strip_custom_emojis_from_rich_text(node.text)
+        if new_text != node.text:
+            return node.model_copy(update={"text": new_text})
+    return node
+
+
+def _strip_rich_block(block: Any) -> Any:
+    if block is None or not hasattr(block, "model_copy"):
+        return block
+    updates: Dict[str, Any] = {}
+    if hasattr(block, "text"):
+        updates["text"] = strip_custom_emojis_from_rich_text(block.text)
+    if hasattr(block, "summary"):
+        updates["summary"] = strip_custom_emojis_from_rich_text(block.summary)
+    if hasattr(block, "blocks") and isinstance(block.blocks, list):
+        updates["blocks"] = [_strip_rich_block(b) for b in block.blocks]
+    if hasattr(block, "items") and isinstance(block.items, list):
+        updates["items"] = [_strip_rich_block(it) for it in block.items]
+    if hasattr(block, "caption") and block.caption is not None and hasattr(block.caption, "model_copy"):
+        cap = block.caption
+        cap_updates: Dict[str, Any] = {"text": strip_custom_emojis_from_rich_text(cap.text)}
+        if getattr(cap, "credit", None) is not None:
+            cap_updates["credit"] = strip_custom_emojis_from_rich_text(cap.credit)
+        updates["caption"] = cap.model_copy(update=cap_updates)
+    if hasattr(block, "cells") and isinstance(block.cells, list):
+        new_cells = []
+        for row in block.cells:
+            new_row = []
+            for cell in row:
+                if getattr(cell, "text", None) is not None and hasattr(cell, "model_copy"):
+                    new_text = _strip_cell_rich_text(cell.text)
+                    new_row.append(cell.model_copy(update={"text": new_text}))
+                else:
+                    new_row.append(cell)
+            new_cells.append(new_row)
+        updates["cells"] = new_cells
+    if hasattr(block, "buttons") and isinstance(block.buttons, list):
+        updates["buttons"] = [_strip_rich_button(b) for b in block.buttons]
+    return block.model_copy(update=updates) if updates else block
+
+
+def _strip_rich_button(btn: Any) -> Any:
+    if btn is None or not hasattr(btn, "model_copy"):
+        return btn
+    new_text = strip_custom_emojis_from_rich_text(btn.text)
+    return btn.model_copy(update={"text": new_text})
+
+
+def _strip_cell_rich_text(node: Any) -> Any:
+    if RichTextButton is not None and isinstance(node, RichTextButton):
+        return node.model_copy(update={"button": _strip_rich_button(node.button)})
+    if isinstance(node, list):
+        return _collapse_rich_text_list([_strip_cell_rich_text(item) for item in node])
+    return strip_custom_emojis_from_rich_text(node)
+
+
+def strip_custom_emojis_from_rich_message(rich_message: Any) -> Any:
+    """Возвращает копию InputRichMessage без RichTextCustomEmoji (через alternative_text)."""
+    if not HAS_RICH_API or InputRichMessage is None or not isinstance(rich_message, InputRichMessage):
+        return rich_message
+    if not rich_message.blocks:
+        return rich_message
+    return rich_message.model_copy(update={"blocks": [_strip_rich_block(b) for b in rich_message.blocks]})
+
+
+def strip_custom_emojis_from_markup(reply_markup: Any) -> Any:
+    """Возвращает копию InlineKeyboardMarkup/ReplyKeyboardMarkup без icon_custom_emoji_id, добавляя fallback-эмодзи."""
+    if isinstance(reply_markup, InlineKeyboardMarkup):
+        new_rows: List[List[InlineKeyboardButton]] = []
+        for row in reply_markup.inline_keyboard:
+            new_row: List[InlineKeyboardButton] = []
+            for btn in row:
+                cid = getattr(btn, "icon_custom_emoji_id", None)
+                if cid:
+                    fallback = _CUSTOM_EMOJI_FALLBACKS.get(cid, "")
+                    new_text = btn.text
+                    if fallback and not new_text.startswith(fallback):
+                        new_text = f"{fallback} {new_text}".strip()
+                    new_row.append(btn.model_copy(update={"text": new_text, "icon_custom_emoji_id": None}))
+                else:
+                    new_row.append(btn)
+            new_rows.append(new_row)
+        return InlineKeyboardMarkup(inline_keyboard=new_rows)
+    if isinstance(reply_markup, ReplyKeyboardMarkup):
+        new_kb: List[List[KeyboardButton]] = []
+        for row in reply_markup.keyboard:
+            new_row_kb: List[KeyboardButton] = []
+            for btn in row:
+                cid = getattr(btn, "icon_custom_emoji_id", None)
+                if cid:
+                    fallback = _CUSTOM_EMOJI_FALLBACKS.get(cid, "")
+                    new_text = btn.text
+                    if fallback and not new_text.startswith(fallback):
+                        new_text = f"{fallback} {new_text}".strip()
+                    new_row_kb.append(btn.model_copy(update={"text": new_text, "icon_custom_emoji_id": None}))
+                else:
+                    new_row_kb.append(btn)
+            new_kb.append(new_row_kb)
+        return reply_markup.model_copy(update={"keyboard": new_kb})
+    return reply_markup
+
+
+def _split_button_text_emoji(text: str, fb_char: str) -> tuple[str, str]:
+    """Удаляет дублирующийся префикс эмодзи (учитывая U+FE0F) и возвращает (clean_text, bare_text)."""
+    clean_text = text.strip()
+    if not fb_char:
+        return clean_text, clean_text
+    base_fb = fb_char.rstrip("\ufe0f")
+    if clean_text.startswith(fb_char):
+        bare = clean_text[len(fb_char):].lstrip("\ufe0f\u200d ")
+        return clean_text, bare
+    if base_fb and clean_text.startswith(base_fb):
+        bare = clean_text[len(base_fb):].lstrip("\ufe0f\u200d ")
+        return clean_text, bare
+    return clean_text, clean_text
+
+
+def _prepare_icon_button_fields(
+    text: str,
+    model_cls: Any,
+    *,
+    emoji_key: Optional[str] = None,
+    fallback_emoji: str = "",
+    custom_emoji_id: Optional[str] = None,
+    style: Optional[str] = None,
+    use_custom_emoji: Optional[bool] = None,
+    extra_kwargs: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Готовит поля text / icon_custom_emoji_id / style для KeyboardButton или InlineKeyboardButton."""
+    fb_char, cid = _resolve_emoji(emoji_key, fallback_emoji, custom_emoji_id)
+    use_custom = is_custom_emoji_enabled() if use_custom_emoji is None else bool(use_custom_emoji)
+    fields = getattr(model_cls, "model_fields", {})
+    btn_kwargs: Dict[str, Any] = dict(extra_kwargs or {})
+
+    clean_text, bare_text = _split_button_text_emoji(text, fb_char)
+
+    if use_custom and cid and "icon_custom_emoji_id" in fields:
+        btn_kwargs["text"] = bare_text or clean_text
+        btn_kwargs["icon_custom_emoji_id"] = cid
+    else:
+        btn_kwargs["text"] = f"{fb_char} {bare_text}".strip() if (fb_char and bare_text) else clean_text
+
+    if style and "style" in fields:
+        btn_kwargs["style"] = style
+    return btn_kwargs
+
+
+def build_reply_button(
+    text: str,
+    *,
+    emoji_key: Optional[str] = None,
+    fallback_emoji: str = "",
+    custom_emoji_id: Optional[str] = None,
+    style: Optional[str] = None,
+    use_custom_emoji: Optional[bool] = None,
+    **kwargs: Any,
+) -> KeyboardButton:
+    """Создаёт KeyboardButton с поддержкой Bot API 10.3 style и автофоллбэком кастомных эмодзи."""
+    btn_kwargs = _prepare_icon_button_fields(
+        text,
+        KeyboardButton,
+        emoji_key=emoji_key,
+        fallback_emoji=fallback_emoji,
+        custom_emoji_id=custom_emoji_id,
+        style=style,
+        use_custom_emoji=use_custom_emoji,
+        extra_kwargs=kwargs,
+    )
+    return KeyboardButton(**btn_kwargs)
+
+
+def build_inline_button(
+    text: str,
+    *,
+    callback_data: Optional[str] = None,
+    emoji_key: Optional[str] = None,
+    fallback_emoji: str = "",
+    custom_emoji_id: Optional[str] = None,
+    style: Optional[str] = None,
+    disabled: bool = False,
+    use_custom_emoji: Optional[bool] = None,
+    **kwargs: Any,
+) -> InlineKeyboardButton:
+    """Создаёт InlineKeyboardButton с поддержкой style, disabled и автофоллбэка кастомных эмодзи."""
+    btn_kwargs = _prepare_icon_button_fields(
+        text,
+        InlineKeyboardButton,
+        emoji_key=emoji_key,
+        fallback_emoji=fallback_emoji,
+        custom_emoji_id=custom_emoji_id,
+        style=style,
+        use_custom_emoji=use_custom_emoji,
+        extra_kwargs=kwargs,
+    )
+
+    if disabled:
+        if DisabledButton is not None and "disabled" in InlineKeyboardButton.model_fields:
+            btn_kwargs["disabled"] = DisabledButton()
+        else:
+            btn_kwargs["callback_data"] = callback_data or "noop"
+    elif callback_data is not None:
+        btn_kwargs["callback_data"] = callback_data
+
+    return InlineKeyboardButton(**btn_kwargs)
+
+
+def build_copy_inline_button(
+    text: str,
+    copy_value: str,
+    *,
+    fallback_callback: Optional[str] = None,
+    emoji_key: Optional[str] = None,
+    fallback_emoji: str = "",
+    style: Optional[str] = None,
+) -> InlineKeyboardButton:
+    """Создаёт InlineKeyboardButton с нативным CopyTextButton или fallback на callback_data."""
+    if CopyTextButton is not None and "copy_text" in InlineKeyboardButton.model_fields:
+        return build_inline_button(
+            text,
+            emoji_key=emoji_key,
+            fallback_emoji=fallback_emoji,
+            style=style,
+            copy_text=CopyTextButton(text=str(copy_value)),
+        )
+    return build_inline_button(
+        text,
+        callback_data=fallback_callback or "noop",
+        emoji_key=emoji_key,
+        fallback_emoji=fallback_emoji,
+        style=style,
+    )
+
+
+def build_rich_button(
+    text: str,
+    *,
+    callback_data: Optional[str] = None,
+    emoji_key: Optional[str] = None,
+    fallback_emoji: str = "",
+    custom_emoji_id: Optional[str] = None,
+    style: Optional[str] = None,
+    disabled: bool = False,
+    use_custom_emoji: Optional[bool] = None,
+    **kwargs: Any,
+) -> Any:
+    """Создаёт RichMessageButton с поддержкой RichTextCustomEmoji и DisabledButton."""
+    if not HAS_RICH_BUTTONS_API or RichMessageButton is None:
+        raise RuntimeError("RichMessageButton is not supported by installed aiogram")
+
+    fb_char, cid = _resolve_emoji(emoji_key, fallback_emoji, custom_emoji_id)
+    use_custom = is_custom_emoji_enabled() if use_custom_emoji is None else bool(use_custom_emoji)
+    clean_text, bare_text = _split_button_text_emoji(text, fb_char)
+
+    if use_custom and cid and RichTextCustomEmoji is not None:
+        rich_text: Any = [
+            RichTextCustomEmoji(custom_emoji_id=cid, alternative_text=fb_char or " "),
+            f" {bare_text or clean_text}",
+        ]
+    elif fb_char and bare_text:
+        rich_text = f"{fb_char} {bare_text}".strip()
+    else:
+        rich_text = clean_text
+
+    btn_kwargs: Dict[str, Any] = {"text": rich_text, **kwargs}
+    eff_style = None if (disabled and style == "link") else style
+    if eff_style:
+        btn_kwargs["style"] = eff_style
+
+    if disabled:
+        btn_kwargs["disabled"] = DisabledButton()
+    elif callback_data is not None:
+        btn_kwargs["callback_data"] = callback_data
+
+    return RichMessageButton(**btn_kwargs)
+
 
 def parse_to_rich_text(text: str) -> Any:
     """
@@ -63,7 +481,6 @@ def parse_to_rich_text(text: str) -> Any:
         return str(text)
     if not HAS_RICH_API:
         return text
-        return str(text)
 
     # Нормализуем markdown в HTML для единообразного токенизатора
     s = text
@@ -252,9 +669,10 @@ def build_rich_message(content: Any) -> Any:
 
     blocks = []
     
-    # 1. Извлекаем крупные структурные блоки: details, table, pre
+    # 1. Извлекаем крупные структурные блоки: details, blockquote, table, pre
     structural_pattern = re.compile(
         r'(<details\b[^>]*>\s*<summary\b[^>]*>.*?</summary>.*?</details>)'
+        r'|(<blockquote\b[^>]*>.*?</blockquote>)'
         r'|(<table\b[^>]*>.*?</table>)'
         r'|(<pre\b[^>]*>\s*<code\b[^>]*>.*?</code>\s*</pre>)',
         flags=re.DOTALL | re.IGNORECASE
@@ -272,6 +690,10 @@ def build_rich_message(content: Any) -> Any:
             d_match = re.search(r'<details\b[^>]*>\s*<summary\b[^>]*>(.*?)</summary>(.*?)</details>', matched_str, flags=re.DOTALL | re.IGNORECASE)
             if d_match:
                 segments.append(('details', d_match.group(1).strip(), d_match.group(2).strip()))
+        elif matched_str.lower().startswith('<blockquote'):
+            bq_match = re.search(r'<blockquote\b[^>]*>(.*?)</blockquote>', matched_str, flags=re.DOTALL | re.IGNORECASE)
+            if bq_match:
+                segments.append(('blockquote', bq_match.group(1).strip()))
         elif matched_str.lower().startswith('<table'):
             segments.append(('table', matched_str))
         elif matched_str.lower().startswith('<pre'):
@@ -318,6 +740,17 @@ def build_rich_message(content: Any) -> Any:
             )
             continue
 
+        elif seg_type == 'blockquote':
+            raw_bq = re.sub(r'<br\s*/?>', '\n', seg[1], flags=re.IGNORECASE)
+            clean_bq = re.sub(r'</?(?:p|div)\b[^>]*>', '', raw_bq, flags=re.IGNORECASE).strip()
+            if clean_bq:
+                p_block = InputRichBlockParagraph(text=parse_to_rich_text(clean_bq))
+                if InputRichBlockBlockQuotation is not None:
+                    blocks.append(InputRichBlockBlockQuotation(blocks=[p_block]))
+                else:
+                    blocks.append(p_block)
+            continue
+
         elif seg_type == 'table':
             t_block = _parse_html_table(seg[1])
             if t_block:
@@ -336,6 +769,7 @@ def build_rich_message(content: Any) -> Any:
         lines = text_content.split('\n')
         current_table_lines = []
         current_paragraph_lines = []
+        current_quote_lines = []
 
         def flush_table():
             nonlocal current_table_lines
@@ -386,10 +820,34 @@ def build_rich_message(content: Any) -> Any:
                 blocks.append(InputRichBlockParagraph(text=parse_to_rich_text(p_text)))
             current_paragraph_lines = []
 
+        def flush_quote():
+            nonlocal current_quote_lines
+            if not current_quote_lines:
+                return
+            q_text = '\n'.join(current_quote_lines).strip()
+            if q_text:
+                p_block = InputRichBlockParagraph(text=parse_to_rich_text(q_text))
+                if InputRichBlockBlockQuotation is not None:
+                    blocks.append(InputRichBlockBlockQuotation(blocks=[p_block]))
+                else:
+                    blocks.append(p_block)
+            current_quote_lines = []
+
         i = 0
         while i < len(lines):
             line = lines[i]
             trimmed = line.strip()
+
+            # 0. Markdown-цитата: > текст
+            q_m = re.match(r'^>\s?(.*)$', trimmed)
+            if q_m:
+                flush_paragraph()
+                flush_table()
+                current_quote_lines.append(q_m.group(1))
+                i += 1
+                continue
+            elif current_quote_lines:
+                flush_quote()
 
             # 1. Заголовки: HTML (<h1>, <h2>, <h3>) или Markdown (# Title, ## Title)
             h_html = re.match(r'^<h([1-6])\b[^>]*>(.*?)</h\1>$', trimmed, flags=re.IGNORECASE)
@@ -422,6 +880,15 @@ def build_rich_message(content: Any) -> Any:
                 flush_paragraph()
                 flush_table()
                 blocks.append(InputRichBlockDivider())
+                i += 1
+                continue
+
+            # 2.5 Нативный подвал Sentinel: *Sentinel ...*
+            footer_m = re.match(r'^\*(Sentinel [^*]+)\*$', trimmed)
+            if footer_m and InputRichBlockFooter is not None:
+                flush_paragraph()
+                flush_table()
+                blocks.append(InputRichBlockFooter(text=footer_m.group(1).strip()))
                 i += 1
                 continue
 
@@ -464,6 +931,7 @@ def build_rich_message(content: Any) -> Any:
             i += 1
 
         flush_paragraph()
+        flush_quote()
         flush_table()
 
     if not blocks:

@@ -48,7 +48,12 @@ async def test_host_ips():
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
-            ss_out, ss_err = await ss_proc.communicate()
+            try:
+                ss_out, ss_err = await asyncio.wait_for(ss_proc.communicate(), timeout=5.0)
+            except asyncio.TimeoutError:
+                ss_proc.terminate()
+                await ss_proc.wait()
+                raise
             ss_lines = ss_out.decode('utf-8', errors='ignore').splitlines()
             found_socket = False
             for line in ss_lines:
@@ -60,22 +65,27 @@ async def test_host_ips():
         except Exception as ss_ex:
             print_error(f"Не удалось выполнить команду ss: {ss_ex}")
 
-        # Poll the process return code for up to 6 seconds
+        # Wait for the process exit using event loop wait instead of busy polling
         max_wait = 6.0
-        poll_interval = 0.1
-        start_wait = time.time()
-        while time.time() - start_wait < max_wait:
-            if proc.returncode is not None:
-                break
-            await asyncio.sleep(poll_interval)
-        
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=max_wait)
+        except asyncio.TimeoutError:
+            pass
+
         # Check if the process is still running
         if proc.returncode is None:
             print_error("ВНИМАНИЕ: Процесс не был убит IPS системой.")
             print_info("Завершаем процесс принудительно для очистки...")
             try:
                 proc.terminate()
-            except:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            except Exception:
                 pass
             return False
         else:
@@ -125,20 +135,18 @@ async def benchmark_ips_latency():
             stderr=asyncio.subprocess.PIPE
         )
         
-        # Опрашиваем с интервалом в 1 мс
+        # Используем нативное ожидание event loop вместо 1ms опроса
         timeout = 5.0
-        poll_interval = 0.001
         killed = False
-        
-        while time.perf_counter() - start_time < timeout:
-            if proc.returncode is not None:
-                killed = True
-                break
-            await asyncio.sleep(poll_interval)
-            
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+            killed = proc.returncode is not None
+        except asyncio.TimeoutError:
+            killed = False
+
         end_time = time.perf_counter()
         duration_ms = (end_time - start_time) * 1000
-        
+
         if killed:
             sig_kill = getattr(signal, 'SIGKILL', 9)
             if proc.returncode in [137, -9, -sig_kill, 124]:
@@ -151,7 +159,14 @@ async def benchmark_ips_latency():
             print_error(f"Превышено время ожидания ({timeout} сек). Процесс не был убит.")
             try:
                 proc.terminate()
-            except:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            except Exception:
                 pass
             return None
     except Exception as e:
@@ -215,21 +230,26 @@ async def test_container_ips(vmid, name):
             stderr=asyncio.subprocess.PIPE
         )
         
-        # Poll the process return code for up to 8 seconds
+        # Wait cleanly for process exit
         max_wait = 8.0
-        poll_interval = 0.1
-        start_wait = time.time()
-        while time.time() - start_wait < max_wait:
-            if proc.returncode is not None:
-                break
-            await asyncio.sleep(poll_interval)
-        
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=max_wait)
+        except asyncio.TimeoutError:
+            pass
+
         if proc.returncode is None:
             print_error(f"ВНИМАНИЕ: Процесс в LXC {vmid} не был убит IPS в течение {max_wait} секунд.")
             print_info("Завершаем процесс pct exec...")
             try:
                 proc.terminate()
-            except:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            except Exception:
                 pass
             return False
         else:
@@ -250,19 +270,8 @@ async def test_remote_vps(server):
     print_header(f"ТЕСТ: Активная защита удаленного VPS ({server['ip']})")
     
     import os
-    key_path = server.get('key')
-    if key_path and not os.path.isabs(key_path):
-        import core.config
-        base_dir = getattr(core.config, 'base_dir', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        candidate = os.path.abspath(os.path.join(base_dir, key_path))
-        if not os.path.exists(candidate):
-            config_candidate = os.path.abspath(os.path.join(base_dir, 'config', key_path))
-            if os.path.exists(config_candidate):
-                key_path = config_candidate
-            else:
-                key_path = candidate
-        else:
-            key_path = candidate
+    from core.config import resolve_config_path
+    key_path = resolve_config_path(server.get('key'))
 
     if not key_path or not os.path.exists(key_path):
         print_warning(f"Уведомление: Файл приватного ключа '{key_path}' не найден.")

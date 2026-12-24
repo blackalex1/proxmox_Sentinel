@@ -64,22 +64,23 @@ async def test_get_and_kill_whitelisted_process():
 @pytest.mark.asyncio
 async def test_block_local_ip():
     mock_proc = AsyncMock()
-    mock_proc.wait.return_value = 0
-    
-    with patch("asyncio.create_subprocess_shell", return_value=mock_proc) as mock_shell:
+    mock_proc.communicate = AsyncMock(return_value=(b"", b""))
+    mock_proc.returncode = 0
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec:
         success = await block_local_ip("198.51.100.42", delay=1)
         assert success is True
-        
-        # Проверяем, что были выполнены команды iptables на блокировку
-        mock_shell.assert_any_call(
-            "iptables -I OUTPUT -d 198.51.100.42 -m comment --comment \"AEGIS-TEMP-BLOCK\" -j DROP",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL
+
+        # Проверяем, что команды iptables выполнены напрямую без shell-интерпретатора
+        mock_exec.assert_any_call(
+            "iptables", "-I", "OUTPUT", "-d", "198.51.100.42", "-m", "comment", "--comment", "AEGIS-TEMP-BLOCK", "-j", "DROP",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-        mock_shell.assert_any_call(
-            "iptables -I FORWARD -d 198.51.100.42 -m comment --comment \"AEGIS-TEMP-BLOCK\" -j DROP",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL
+        mock_exec.assert_any_call(
+            "iptables", "-I", "FORWARD", "-d", "198.51.100.42", "-m", "comment", "--comment", "AEGIS-TEMP-BLOCK", "-j", "DROP",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
 
 
@@ -145,59 +146,29 @@ async def test_get_and_kill_self_defense_child_process():
 async def test_get_bot_public_ip():
     from modules.proxmox.monitor.remote.helpers import get_bot_public_ip
     import core.sys_utils as sys_utils
-    
-    # Сбросим кэш перед тестом
+
     sys_utils.bot_public_ip = None
-    
-    # Мокаем aiohttp.ClientSession
-    mock_response = AsyncMock()
-    mock_response.status = 200
-    mock_response.text = AsyncMock(return_value="203.0.113.88")
-    
-    mock_session = AsyncMock()
-    mock_session.__aenter__.return_value = mock_session
-    
-    # get должен быть обычным MagicMock, чтобы возвращать контекст напрямую
-    mock_session.get = MagicMock()
-    
-    mock_get_context = AsyncMock()
-    mock_get_context.__aenter__.return_value = mock_response
-    mock_session.get.return_value = mock_get_context
-    
-    with patch("aiohttp.ClientSession", return_value=mock_session):
+
+    with patch("core.sentinel_core_bridge.get_public_ip", return_value="203.0.113.88") as mock_core_ip:
         ip = await get_bot_public_ip()
         assert ip == "203.0.113.88"
+        mock_core_ip.assert_called_once()
+        # Cached value is reused without extra FFI calls
+        ip2 = await get_bot_public_ip()
+        assert ip2 == "203.0.113.88"
+        mock_core_ip.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_get_bot_public_ip_fallback():
+async def test_get_bot_public_ip_returns_none_without_http_fallback():
     from modules.proxmox.monitor.remote.helpers import get_bot_public_ip
     import core.sys_utils as sys_utils
-    
+
     sys_utils.bot_public_ip = None
-    
-    # Первая попытка фейлится, вторая проходит
-    mock_response_ok = AsyncMock()
-    mock_response_ok.status = 200
-    mock_response_ok.text = AsyncMock(return_value="203.0.113.99")
-    
-    mock_session = AsyncMock()
-    mock_session.__aenter__.return_value = mock_session
-    
-    # get должен быть обычным MagicMock, чтобы возвращать контекст напрямую
-    mock_session.get = MagicMock()
-    
-    mock_get_fail_context = AsyncMock()
-    mock_get_fail_context.__aenter__.side_effect = Exception("ipify failed")
-    
-    mock_get_ok_context = AsyncMock()
-    mock_get_ok_context.__aenter__.return_value = mock_response_ok
-    
-    mock_session.get.side_effect = [mock_get_fail_context, mock_get_ok_context]
-    
-    with patch("aiohttp.ClientSession", return_value=mock_session):
+
+    with patch("core.sentinel_core_bridge.get_public_ip", return_value=None):
         ip = await get_bot_public_ip()
-        assert ip == "203.0.113.99"
+        assert ip is None
 
 
 
@@ -363,6 +334,131 @@ async def test_parse_auth_line_ssh_close():
     line_disc = "Jun 04 21:28:15 server sshd[17820]: Received disconnect from 192.168.1.92 port 54305"
     event_disc, msg_disc = await parse_auth_line(line_disc, vmid=109, timestamp="2026-06-04 21:28:15", container_name="Gleb")
     assert event_disc is None
+
+
+@pytest.mark.asyncio
+async def test_handle_remote_ssh_auth_line_sudo_exec_and_filters():
+    from modules.proxmox.monitor.remote.auth import handle_remote_ssh_auth_line, _recent_sudo_events
+    from modules.proxmox.monitor.state import lxc_auth_history
+    from core.config import settings
+
+    server = {"ip": "198.51.100.50", "user": "root", "key": "config/dummy_key"}
+    lxc_auth_history[server["ip"]].clear()
+    _recent_sudo_events.clear()
+
+    sudo_line = "Dec 17 21:00:00 eu-relay-1 sudo[4512]:   ubuntu : TTY=pts/0 ; PWD=/home/ubuntu ; USER=root ; COMMAND=/bin/systemctl restart xray | cat"
+    with settings.override(alert_sudo_execute=True, sudo_ignore_users=[]):
+        with patch("modules.proxmox.monitor.remote.auth.send_alert_to_admins", AsyncMock()) as mock_send:
+            await handle_remote_ssh_auth_line(sudo_line, server=server)
+            # Identical line arriving within 2s (e.g. from overlapping journalctl streams) is deduplicated
+            await handle_remote_ssh_auth_line(sudo_line, server=server)
+
+            mock_send.assert_called_once()
+            alert_text = mock_send.call_args[0][0]
+            assert "VPS 198.51.100.50 (eu-relay-1)" in alert_text
+            assert "ubuntu" in alert_text
+            assert "root" in alert_text
+            assert "/bin/systemctl restart xray ¦ cat" in alert_text
+            assert len(lxc_auth_history[server["ip"]]) == 1
+            assert lxc_auth_history[server["ip"]][0]["type"] == "SUDO"
+
+    # Distinct sudo execution (different PID) is delivered
+    sudo_line_2 = "Dec 17 21:00:01 eu-relay-1 sudo[4513]:   mallory : user NOT in sudoers ; TTY=pts/0 ; PWD=/home/mallory ; USER=root ; COMMAND=/bin/su"
+    with settings.override(alert_sudo_execute=True, sudo_ignore_users=[]):
+        with patch("modules.proxmox.monitor.remote.auth.send_alert_to_admins", AsyncMock()) as mock_send:
+            await handle_remote_ssh_auth_line(sudo_line_2, server=server)
+            mock_send.assert_called_once()
+            alert_text = mock_send.call_args[0][0]
+            assert "user NOT in sudoers" in alert_text
+            assert "DENIED" in lxc_auth_history[server["ip"]][-1]["msg"]
+
+    # User ignore filter
+    ansible_line = "Dec 17 21:00:02 eu-relay-1 sudo[4514]:   ansible : PWD=/home/ansible ; USER=root ; COMMAND=/usr/bin/apt-get update"
+    with settings.override(alert_sudo_execute=True, sudo_ignore_users=["ansible"]):
+        with patch("modules.proxmox.monitor.remote.auth.send_alert_to_admins", AsyncMock()) as mock_send:
+            await handle_remote_ssh_auth_line(ansible_line, server=server)
+            mock_send.assert_not_called()
+
+    # Global toggle disabled
+    sudo_line_3 = "Dec 17 21:00:03 eu-relay-1 sudo[4515]:   ubuntu : TTY=pts/0 ; PWD=/home/ubuntu ; USER=root ; COMMAND=/usr/bin/id"
+    with settings.override(alert_sudo_execute=False, sudo_ignore_users=[]):
+        with patch("modules.proxmox.monitor.remote.auth.send_alert_to_admins", AsyncMock()) as mock_send:
+            await handle_remote_ssh_auth_line(sudo_line_3, server=server)
+            mock_send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_handle_auth_log_line_sudo_on_pve_host_and_lxc():
+    from modules.proxmox.monitor.auth import handle_auth_log_line
+    from modules.proxmox.monitor.state import lxc_auth_history, lxc_name_cache
+    from modules.proxmox.api import proxmox_manager
+    from core.config import settings
+
+    lxc_auth_history.clear()
+    host_sudo = "Dec 17 21:05:00 pve sudo[2100]:   admin : TTY=pts/0 ; PWD=/home/admin ; USER=root ; COMMAND=/usr/sbin/pct list"
+
+    with settings.override(
+        proxmox_hosts_json="",
+        proxmox_host="192.168.1.100:8006",
+        alert_sudo_execute=True,
+        sudo_ignore_users=[],
+    ):
+        proxmox_manager.sync_clients()
+        try:
+            with patch("modules.proxmox.monitor.auth.send_alert_to_admins", AsyncMock()) as mock_send:
+                await handle_auth_log_line(host_sudo, 0)
+                mock_send.assert_called_once()
+                alert_text = mock_send.call_args[0][0]
+                assert "Хост Proxmox VE (192.168.1.100)" in alert_text
+                assert "/usr/sbin/pct list" in alert_text
+
+            s_key = proxmox_manager.state_key("local", 104)
+            lxc_name_cache[s_key] = "vpn-node"
+            lxc_sudo = "Dec 17 21:06:00 vpn-node sudo[2101]:   ubuntu : TTY=pts/0 ; PWD=/home/ubuntu ; USER=root ; COMMAND=/bin/ls"
+            with patch("modules.proxmox.monitor.auth.send_alert_to_admins", AsyncMock()) as mock_send:
+                await handle_auth_log_line(lxc_sudo, 104)
+                mock_send.assert_called_once()
+                alert_text = mock_send.call_args[0][0]
+                assert "LXC 104 (vpn-node)" in alert_text
+        finally:
+            lxc_name_cache.pop(104, None)
+            lxc_name_cache.pop(("local", 104), None)
+            proxmox_manager.sync_clients()
+
+
+@pytest.mark.asyncio
+async def test_monitor_remote_server_launches_sudo_audit_task():
+    from modules.proxmox.monitor.remote import watcher
+    from core.config import settings
+
+    launched = []
+
+    async def fake_monitor_remote_task(server, service_name, command_args, callback):
+        launched.append((server["ip"], service_name, list(command_args)))
+
+    with settings.override(
+        remote_servers=[{"ip": "198.51.100.50", "user": "root", "key": "dummy"}],
+        alert_sudo_execute=True,
+    ):
+        with patch("modules.proxmox.monitor.remote.watcher.cleanup_remote_blocks_on_startup", AsyncMock()), \
+             patch("modules.proxmox.monitor.remote.watcher.monitor_remote_task", side_effect=fake_monitor_remote_task):
+            await watcher.monitor_remote_server()
+
+    services = {name: args for _, name, args in launched}
+    assert "SSH Auth" in services
+    assert "Kernel Traffic" in services
+    assert services.get("Sudo Audit") == ["journalctl", "-t", "sudo", "-t", "sudoedit", "-f", "-n", "0"]
+
+    launched.clear()
+    with settings.override(
+        remote_servers=[{"ip": "198.51.100.50", "user": "root", "key": "dummy"}],
+        alert_sudo_execute=False,
+    ):
+        with patch("modules.proxmox.monitor.remote.watcher.cleanup_remote_blocks_on_startup", AsyncMock()), \
+             patch("modules.proxmox.monitor.remote.watcher.monitor_remote_task", side_effect=fake_monitor_remote_task):
+            await watcher.monitor_remote_server()
+
+    assert "Sudo Audit" not in {name for _, name, _ in launched}
 
 
 

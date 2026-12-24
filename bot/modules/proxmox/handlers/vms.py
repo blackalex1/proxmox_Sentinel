@@ -1,12 +1,67 @@
 import asyncio
+import html
 from aiogram import Router, types, F
 from aiogram.types import CallbackQuery
-from aiogram.exceptions import TelegramBadRequest
-from modules.proxmox.api import proxmox
+from modules.proxmox.api import proxmox, proxmox_manager
 from modules.proxmox.keyboards import get_vm_control_keyboard
-from core.messages.i18n import _
+from core.messages.proxmox import (
+    get_proxmox_btn_text,
+    get_proxmox_error_text,
+    get_proxmox_host_reboot_confirm_text,
+    get_proxmox_host_status_text,
+    get_proxmox_toast_text,
+    get_proxmox_vm_status_text,
+)
+from core.sender import safe_callback_answer, safe_edit_text
 
 router = Router(name="proxmox_vms_router")
+
+
+async def _render_vm_status(
+    callback: CallbackQuery,
+    node_ref: str,
+    vmid: str,
+    vm_type: str,
+    answer_callback: bool = True,
+) -> None:
+    client, real_node = proxmox_manager.parse_node_ref(node_ref)
+    api_client = client or proxmox
+    display_node = f"{api_client.display_name} / {real_node}" if proxmox_manager.has_multiple_hosts() else real_node
+
+    if vm_type == 'host' or str(vmid) == '0':
+        status_data = await asyncio.to_thread(api_client.get_node_status, real_node)
+        status_data = status_data or {}
+        text = get_proxmox_host_status_text(display_node, status_data)
+
+        _, modified = await safe_edit_text(
+            callback.message,
+            text,
+            reply_markup=get_vm_control_keyboard(node_ref, vmid, vm_type, is_running=True),
+        )
+        if answer_callback:
+            if modified:
+                await safe_callback_answer(callback)
+            else:
+                await safe_callback_answer(callback, get_proxmox_toast_text("host_data_actual"))
+        return
+
+    status_data = await asyncio.to_thread(api_client.get_vm_status, real_node, vmid, is_lxc=(vm_type == 'lxc'))
+    status_data = status_data or {}
+
+    is_running = status_data.get('status') == 'running'
+    text = get_proxmox_vm_status_text(vmid, vm_type, status_data)
+
+    _, modified = await safe_edit_text(
+        callback.message,
+        text,
+        reply_markup=get_vm_control_keyboard(node_ref, vmid, vm_type, is_running),
+    )
+    if answer_callback:
+        if modified:
+            await safe_callback_answer(callback)
+        else:
+            await safe_callback_answer(callback, get_proxmox_toast_text("vm_data_actual"))
+
 
 @router.callback_query(F.data.startswith("vm_"))
 async def process_vm_select(callback: CallbackQuery):
@@ -17,92 +72,13 @@ async def process_vm_select(callback: CallbackQuery):
         node_name = parts[0]
         vmid = parts[1]
         vm_type = parts[2]
-        
-        if vm_type == 'host' or str(vmid) == '0':
-            status_data = proxmox.get_node_status(node_name)
-            
-            cpu_data = status_data.get('cpuinfo', {})
-            cpu_count = cpu_data.get('cpus', 1)
-            cpu = status_data.get('cpu', 0) * 100
-            
-            memory_data = status_data.get('memory', {})
-            mem = memory_data.get('used', 0) / (1024**3)
-            maxmem = memory_data.get('total', 1) / (1024**3)
-            
-            uptime = status_data.get('uptime', 0)
-            hours, remainder = divmod(uptime, 3600)
-            minutes, seconds = divmod(remainder, 60)
-            uptime_str = _("proxmox", "uptime_format", hours=hours, minutes=minutes, seconds=seconds)
-            
-            pve_version = status_data.get('pveversion', 'Unknown')
-            status_online = _("proxmox", "status_online_host")
-            
-            text = (f"{_('proxmox', 'status_host_title', node_name=node_name)}"
-                    f"{_('proxmox', 'status_label')}: {status_online}\n"
-                    f"{_('proxmox', 'version_label')}: <code>{pve_version}</code>\n"
-                    f"{_('proxmox', 'cpu_cores_label')}: {cpu_count}\n"
-                    f"{_('proxmox', 'cpu_load_label')}: {cpu:.1f}%\n"
-                    f"{_('proxmox', 'ram_usage_label')}: {mem:.1f} / {maxmem:.1f} GB\n"
-                    f"{_('proxmox', 'uptime_label')}: {uptime_str}")
-            
-            try:
-                await callback.message.edit_text(
-                    text, 
-                    parse_mode="HTML", 
-                    reply_markup=get_vm_control_keyboard(node_name, vmid, vm_type, is_running=True)
-                )
-            except TelegramBadRequest as e:
-                if "message is not modified" in str(e):
-                    await callback.answer(_("proxmox", "host_data_actual"))
-                else:
-                    raise
-            return
-
-        status_data = proxmox.get_vm_status(node_name, vmid, is_lxc=(vm_type=='lxc'))
-        
-        is_running = status_data.get('status') == 'running'
-        status_text = _("proxmox", "status_online_vm") if is_running else _("proxmox", "status_offline_vm")
-        
-        cpu = status_data.get('cpu', 0) * 100
-        mem = status_data.get('mem', 0) / (1024**3)
-        maxmem = status_data.get('maxmem', 1) / (1024**3)
-        uptime = status_data.get('uptime', 0)
-        
-        hours, remainder = divmod(uptime, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        
-        if is_running:
-            uptime_str = _("proxmox", "uptime_format", hours=hours, minutes=minutes, seconds=seconds)
-        else:
-            uptime_str = _("proxmox", "uptime_format", hours=0, minutes=0, seconds=0)
-        
-        text = (f"{_('proxmox', 'status_vm_title', vmid=vmid, name=status_data.get('name', 'Unknown'))}"
-                f"{_('proxmox', 'status_label')}: {status_text}\n"
-                f"{_('proxmox', 'type_label')}: {vm_type.upper()}\n"
-                f"CPU: {cpu:.1f}%\n"
-                f"RAM: {mem:.1f} / {maxmem:.1f} GB\n"
-                f"{_('proxmox', 'uptime_label')}: {uptime_str}")
-        
-        try:
-            await callback.message.edit_text(
-                text, 
-                parse_mode="HTML", 
-                reply_markup=get_vm_control_keyboard(node_name, vmid, vm_type, is_running)
-            )
-        except TelegramBadRequest as e:
-            if "message is not modified" in str(e):
-                await callback.answer(_("proxmox", "vm_data_actual"))
-            else:
-                raise
+        await _render_vm_status(callback, node_name, vmid, vm_type)
     except Exception as e:
-        err_msg = str(e)[:120]
-        try:
-            await callback.answer(_("proxmox", "error_vm_load", err_msg=err_msg), show_alert=True)
-        except Exception:
-            pass
+        await safe_callback_answer(callback, get_proxmox_error_text("error_vm_load", e), show_alert=True)
 
-@router.callback_query(F.data.startswith("cmd_"))
+@router.callback_query(F.data.regexp(r"^cmd_(start|stop|shutdown|reboot)_"))
 async def process_vm_control(callback: CallbackQuery):
+    answered = False
     try:
         # callback.data looks like "cmd_{action}_{node_name}_{vmid}_{vm_type}"
         data = callback.data[len("cmd_"):]
@@ -111,61 +87,66 @@ async def process_vm_control(callback: CallbackQuery):
         remaining = parts[1]
         
         rem_parts = remaining.rsplit("_", 2)
-        node_name = rem_parts[0]
+        node_ref = rem_parts[0]
         vmid = rem_parts[1]
         vm_type = rem_parts[2]
-        
+
+        client, real_node = proxmox_manager.parse_node_ref(node_ref)
+        api_client = client or proxmox
         is_lxc = (vm_type == 'lxc')
-        
-        await callback.answer(_("proxmox", "exec_cmd", action=action), show_alert=False)
-        
-        if action == "start": proxmox.start_vm(node_name, vmid, is_lxc)
-        elif action == "stop": proxmox.stop_vm(node_name, vmid, is_lxc)
-        elif action == "shutdown": proxmox.shutdown_vm(node_name, vmid, is_lxc)
-        elif action == "reboot": proxmox.reboot_vm(node_name, vmid, is_lxc)
-        
-        await asyncio.sleep(2) 
-        
-        callback.data = f"vm_{node_name}_{vmid}_{vm_type}"
-        await process_vm_select(callback)
+
+        if action == "start":
+            await asyncio.to_thread(api_client.start_vm, real_node, vmid, is_lxc)
+        elif action == "stop":
+            await asyncio.to_thread(api_client.stop_vm, real_node, vmid, is_lxc)
+        elif action == "shutdown":
+            await asyncio.to_thread(api_client.shutdown_vm, real_node, vmid, is_lxc)
+        elif action == "reboot":
+            await asyncio.to_thread(api_client.reboot_vm, real_node, vmid, is_lxc)
+
+        answered = await safe_callback_answer(callback, get_proxmox_toast_text("exec_cmd", action=action), show_alert=False)
+
+        await asyncio.sleep(2)
+        await _render_vm_status(callback, node_ref, vmid, vm_type, answer_callback=False)
         
     except Exception as e:
-        err_msg = str(e)[:120]
-        try:
-            await callback.answer(_("proxmox", "error_cmd", err_msg=err_msg), show_alert=True)
-        except Exception:
-            pass
+        err_text = get_proxmox_error_text("error_cmd", e)
+        if not answered:
+            await safe_callback_answer(callback, err_text, show_alert=True)
+        elif getattr(callback, "message", None):
+            try:
+                await callback.message.answer(err_text)
+            except Exception:
+                pass
 
 @router.callback_query(F.data.startswith("cmd_reboot_host_confirm_"))
 async def process_host_reboot_confirm(callback: CallbackQuery):
     try:
-        node_name = callback.data.removeprefix("cmd_reboot_host_confirm_")
-        from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+        node_ref = callback.data.removeprefix("cmd_reboot_host_confirm_")
+        client, real_node = proxmox_manager.parse_node_ref(node_ref)
+        display_node = f"{client.display_name} / {real_node}" if (client and proxmox_manager.has_multiple_hosts()) else real_node
+        from aiogram.types import InlineKeyboardMarkup
+        from core.rich import build_inline_button
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=_("proxmox", "confirm_host_reboot_yes"), callback_data=f"cmd_reboot_host_exec_{node_name}")],
-            [InlineKeyboardButton(text=_("proxmox", "confirm_host_reboot_cancel"), callback_data=f"vm_{node_name}_0_host")]
+            [build_inline_button(get_proxmox_btn_text("confirm_host_reboot_yes"), callback_data=f"cmd_reboot_host_exec_{node_ref}", style="danger", emoji_key="warn")],
+            [build_inline_button(get_proxmox_btn_text("confirm_host_reboot_cancel"), callback_data=f"vm_{node_ref}_0_host", emoji_key="cross")]
         ])
-        await callback.message.edit_text(
-            _("proxmox", "confirm_host_reboot_title", node_name=node_name),
-            parse_mode="HTML",
-            reply_markup=kb
+        await safe_edit_text(
+            callback.message,
+            get_proxmox_host_reboot_confirm_text(display_node),
+            reply_markup=kb,
         )
+        await safe_callback_answer(callback)
     except Exception as e:
-        err_msg = str(e)[:120]
-        try:
-            await callback.answer(_("proxmox", "error", err_msg=err_msg), show_alert=True)
-        except Exception:
-            pass
+        await safe_callback_answer(callback, get_proxmox_error_text("error", e), show_alert=True)
 
 @router.callback_query(F.data.startswith("cmd_reboot_host_exec_"))
 async def process_host_reboot_exec(callback: CallbackQuery):
     try:
-        node_name = callback.data.removeprefix("cmd_reboot_host_exec_")
-        await callback.answer(_("proxmox", "host_reboot_initiated", node_name=node_name), show_alert=True)
-        proxmox.reboot_node(node_name)
+        node_ref = callback.data.removeprefix("cmd_reboot_host_exec_")
+        client, real_node = proxmox_manager.parse_node_ref(node_ref)
+        api_client = client or proxmox
+        await asyncio.to_thread(api_client.reboot_node, real_node)
+        await safe_callback_answer(callback, get_proxmox_toast_text("host_reboot_initiated", node_name=real_node), show_alert=True)
     except Exception as e:
-        err_msg = str(e)[:120]
-        try:
-            await callback.answer(_("proxmox", "error_cmd", err_msg=err_msg), show_alert=True)
-        except Exception:
-            pass
+        await safe_callback_answer(callback, get_proxmox_error_text("error_cmd", e), show_alert=True)

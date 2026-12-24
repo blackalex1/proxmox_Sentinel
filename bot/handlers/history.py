@@ -1,11 +1,61 @@
-import datetime
+import hashlib
 import logging
+from typing import Dict
 from aiogram import Router, F
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from aiogram.types import InlineKeyboardMarkup, CallbackQuery
 from core.db import execute_read_all, execute_read_one
-from core.messages.i18n import _
+from core.messages.history import (
+    get_history_btn_text,
+    get_history_clear_confirm_text,
+    get_history_clear_success_text,
+    get_history_empty_user_text,
+    get_history_select_empty_text,
+    get_history_select_text,
+    get_history_user_btn_text,
+    get_history_user_page_text,
+)
+from core.messages.keyboards import get_button_text
+from core.navigation import build_inline_nav_markup, build_inline_nav_rows, build_inline_pagination_row
+from core.rich import build_inline_button
+from core.sender import safe_callback_answer, safe_edit_text
 
 router = Router(name="core_history_router")
+
+_HISTORY_USER_ALIASES: Dict[str, str] = {}
+
+
+def _history_alias_token(username: str) -> str:
+    return "~" + hashlib.sha256(username.encode("utf-8")).hexdigest()[:16]
+
+
+def _encode_history_cb(username: str, page: int = 0) -> str:
+    """Encodes a vpn_hist callback within Telegram's 64-byte UTF-8 limit."""
+    direct = f"vpn_hist:{username}:{page}"
+    if len(direct.encode("utf-8")) <= 64:
+        return direct
+    token = _history_alias_token(username)
+    if len(_HISTORY_USER_ALIASES) > 5000 and token not in _HISTORY_USER_ALIASES:
+        _HISTORY_USER_ALIASES.pop(next(iter(_HISTORY_USER_ALIASES)), None)
+    _HISTORY_USER_ALIASES[token] = username
+    return f"vpn_hist:{token}:{page}"
+
+
+async def _resolve_history_username(token_or_user: str) -> str:
+    """Resolves a hashed callback alias back to the full username."""
+    cached = _HISTORY_USER_ALIASES.get(token_or_user)
+    if cached is not None:
+        return cached
+    if token_or_user.startswith("~") and len(token_or_user) == 17:
+        rows = await execute_read_all("SELECT DISTINCT username FROM vpn_sessions")
+        for row in rows or []:
+            uname = row.get("username")
+            if uname:
+                tok = _history_alias_token(uname)
+                _HISTORY_USER_ALIASES[tok] = uname
+                if tok == token_or_user:
+                    return uname
+    return token_or_user
+
 
 @router.callback_query(F.data == "vpn_history_select")
 async def callback_vpn_history_select(callback: CallbackQuery):
@@ -15,15 +65,9 @@ async def callback_vpn_history_select(callback: CallbackQuery):
     )
     
     if not users_rows:
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=_("keyboards", "btn_back_to_menu"), callback_data="main_menu")]
-        ])
-        await callback.message.edit_text(
-            f"{_('history', 'title_main')}\n\n"
-            f"{_('history', 'empty_history')}",
-            parse_mode="HTML",
-            reply_markup=kb
-        )
+        kb = build_inline_nav_markup()
+        await safe_edit_text(callback.message, get_history_select_empty_text(), reply_markup=kb)
+        await safe_callback_answer(callback)
         return
         
     # Формируем список кнопок пользователей
@@ -31,35 +75,32 @@ async def callback_vpn_history_select(callback: CallbackQuery):
     for row in users_rows:
         username = row['username']
         total_sessions = row['cnt']
-        buttons.append([InlineKeyboardButton(
-            text=_("history", "user_btn_label", username=username, total_sessions=total_sessions),
-            callback_data=f"vpn_hist:{username}:0"
+        buttons.append([build_inline_button(
+            get_history_user_btn_text(username=username, total_sessions=total_sessions),
+            callback_data=_encode_history_cb(username, 0),
+            style="primary",
         )])
         
-    buttons.append([InlineKeyboardButton(text=_("history", "btn_clear_db"), callback_data="vpn_history_clear")])
-    buttons.append([InlineKeyboardButton(text=_("keyboards", "btn_back_to_menu"), callback_data="main_menu")])
+    buttons.append([build_inline_button(get_history_btn_text("btn_clear_db"), callback_data="vpn_history_clear", style="danger", emoji_key="trash")])
+    buttons.extend(build_inline_nav_rows())
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
     
-    await callback.message.edit_text(
-        f"{_('history', 'title_main')}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"{_('history', 'select_user_desc')}",
-        parse_mode="HTML",
-        reply_markup=kb
-    )
+    await safe_edit_text(callback.message, get_history_select_text(), reply_markup=kb)
+    await safe_callback_answer(callback)
 
 @router.callback_query(F.data.startswith("vpn_hist:"))
 async def callback_vpn_history_view(callback: CallbackQuery):
     raw = callback.data.removeprefix("vpn_hist:")
     if ":" in raw:
-        username, page_str = raw.rsplit(":", 1)
+        raw_user, page_str = raw.rsplit(":", 1)
         try:
             page = int(page_str)
         except ValueError:
             page = 0
     else:
-        username = raw
+        raw_user = raw
         page = 0
+    username = await _resolve_history_username(raw_user)
         
     # 1. Получаем общее число сессий пользователя
     count_row = await execute_read_one(
@@ -69,16 +110,12 @@ async def callback_vpn_history_view(callback: CallbackQuery):
     total_sessions = count_row['cnt'] if count_row else 0
     
     if total_sessions == 0:
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=_("history", "btn_back_to_select"), callback_data="vpn_history_select")],
-            [InlineKeyboardButton(text=_("keyboards", "btn_back_to_menu"), callback_data="main_menu")]
-        ])
-        await callback.message.edit_text(
-            f"{_('history', 'user_title', username=username)}\n\n"
-            f"{_('history', 'empty_user_history')}",
-            parse_mode="HTML",
-            reply_markup=kb
+        kb = build_inline_nav_markup(
+            back_cb="vpn_history_select",
+            back_text=get_history_btn_text("btn_back_to_select"),
         )
+        await safe_edit_text(callback.message, get_history_empty_user_text(username), reply_markup=kb)
+        await safe_callback_answer(callback)
         return
         
     PAGE_SIZE = 4
@@ -102,156 +139,58 @@ async def callback_vpn_history_view(callback: CallbackQuery):
         (username,)
     )
     
-    ip_summary_lines = [_("history", "used_ips_header")]
-    for idx, row in enumerate(ip_rows):
-        char = "└─" if idx == len(ip_rows) - 1 else "├─"
-        ip_summary_lines.append(_("history", "used_ips_line", char=char, ip=row['ip'], count=row['cnt']))
-        
-    # Формируем тело сообщения
-    lines = [
-        _("history", "session_history_title", username=username),
-        "━━━━━━━━━━━━━━━━━━━━━━━━",
-        _("history", "label_user", username=username),
-        "\n".join(ip_summary_lines),
-        _("history", "label_page", page=page + 1, total=total_pages),
-        _("history", "label_total_sessions", total=total_sessions),
-        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    ]
-    
-    for idx, s in enumerate(page_sessions):
-        session_num = total_sessions - (offset + idx)
-        
-        # Форматируем времена
-        try:
-            conn_dt = datetime.datetime.strptime(s['connect_time'], "%Y-%m-%d %H:%M:%S")
-            conn_str = conn_dt.strftime("%d.%m %H:%M:%S")
-        except Exception:
-            conn_str = s['connect_time']
-            
-        disc_str = _("history", "status_active")
-        if s.get('disconnect_time'):
-            try:
-                disc_dt = datetime.datetime.strptime(s['disconnect_time'], "%Y-%m-%d %H:%M:%S")
-                disc_str = disc_dt.strftime("%d.%m %H:%M:%S")
-            except Exception:
-                disc_str = s['disconnect_time']
-                
-        duration = s.get('duration') or _("history", "status_active")
-        if duration == "активна" or duration == "active":
-            duration = _("history", "status_active")
-            
-        status_emoji = "🟢" if s.get('disconnect_time') is None else "⚪"
-        
-        ip_warning = _("history", "ip_warning_new") if s.get('is_new_ip') else ""
-        
-        # Форматируем объем трафика
-        def format_bytes(b):
-            if b is None or b == 0:
-                return "0 B"
-            if b < 1024:
-                return f"{b} B"
-            elif b < 1024 * 1024:
-                return f"{b / 1024:.2f} KB"
-            elif b < 1024 * 1024 * 1024:
-                return f"{b / (1024 * 1024):.2f} MB"
-            else:
-                return f"{b / (1024 * 1024 * 1024):.2f} GB"
-
-        download = format_bytes(s.get('download_bytes', 0))
-        upload = format_bytes(s.get('upload_bytes', 0))
-        
-        lines.append(
-            f"{status_emoji} {_('history', 'session_header', session_num=session_num)}\n"
-            f"   ├─ <b>{_('history', 'session_ip')}</b> <code>{s['ip']}</code>{ip_warning}\n"
-            f"   ├─ <b>{_('history', 'session_login')}</b> <code>{conn_str}</code>\n"
-            f"   ├─ <b>{_('history', 'session_logout')}</b> <code>{disc_str}</code>\n"
-            f"   ├─ <b>{_('history', 'session_traffic')}</b> 📥 <code>{download}</code> | 📤 <code>{upload}</code>\n"
-            f"   └─ <b>{_('history', 'session_duration')}</b> <code>{duration}</code>\n"
-        )
-        
-    msg_text = "\n".join(lines)
+    msg_text = get_history_user_page_text(
+        username=username,
+        ip_rows=ip_rows,
+        page_sessions=page_sessions,
+        page=page,
+        total_pages=total_pages,
+        total_sessions=total_sessions,
+        offset=offset,
+    )
     
     # Кнопки навигации (листание влево/вправо)
     nav_buttons = []
     
-    # Кнопки "Назад" и "Вперед"
-    nav_row = []
-    if page > 0:
-        nav_row.append(InlineKeyboardButton(text=_("history", "btn_prev"), callback_data=f"vpn_hist:{username}:{page - 1}"))
-    else:
-        nav_row.append(InlineKeyboardButton(text=_("history", "btn_start"), callback_data="noop"))
-        
-    nav_row.append(InlineKeyboardButton(text=_("history", "btn_page_info", current=page + 1, total=total_pages), callback_data="noop"))
-    
-    if page < total_pages - 1:
-        nav_row.append(InlineKeyboardButton(text=_("history", "btn_next"), callback_data=f"vpn_hist:{username}:{page + 1}"))
-    else:
-        nav_row.append(InlineKeyboardButton(text=_("history", "btn_end"), callback_data="noop"))
-        
+    # Кнопки навигации (листание влево/вправо с DisabledButton на границах)
+    nav_row = build_inline_pagination_row(
+        page,
+        total_pages,
+        lambda p: _encode_history_cb(username, p),
+        page_label=get_history_btn_text("btn_page_info", current=page + 1, total=total_pages),
+        prev_label=get_history_btn_text("btn_prev"),
+        next_label=get_history_btn_text("btn_next"),
+    )
     nav_buttons.append(nav_row)
-    
-    # Кнопка возврата в меню выбора и главное меню
-    nav_buttons.append([InlineKeyboardButton(text=_("history", "btn_back_to_select"), callback_data="vpn_history_select")])
-    nav_buttons.append([InlineKeyboardButton(text=_("keyboards", "btn_back_to_menu"), callback_data="main_menu")])
+
+    # Компактный ряд возврата к выбору пользователя и в главное меню
+    nav_buttons.extend(
+        build_inline_nav_rows(
+            back_cb="vpn_history_select",
+            back_text=get_history_btn_text("btn_back_to_select"),
+        )
+    )
     
     kb = InlineKeyboardMarkup(inline_keyboard=nav_buttons)
     
     try:
-        await callback.message.edit_text(msg_text, parse_mode="HTML", reply_markup=kb)
+        await safe_edit_text(callback.message, msg_text, reply_markup=kb)
     except Exception as e:
         logging.error("error_viewing_session_history", e)
-
-
-@router.callback_query(F.data.startswith("approve_ip:"))
-async def callback_approve_ip(callback: CallbackQuery):
-    parts = callback.data.split(":", 2)
-    if len(parts) < 3:
-        return
-    username = parts[1]
-    ip = parts[2]
-    
-    from services.panel_sync import approve_and_sync_ip
-    success = await approve_and_sync_ip(username, ip)
-    
-    if success:
-        await callback.answer(_("spectre", "ip_approved_success_toast", ip=ip), show_alert=True)
-        from core.sender import edit_rich_message
-        
-        # Get existing message text
-        existing_text = callback.message.html_text or callback.message.text or ""
-        updated_text = existing_text + f"\n\n✅ <b>IP {ip} одобрен.</b>"
-        
-        try:
-            await edit_rich_message(
-                chat_id=callback.message.chat.id,
-                message_id=callback.message.message_id,
-                text=updated_text,
-                parse_mode="HTML",
-                reply_markup=None
-            )
-        except Exception as e:
-            logging.error(f"Error editing rich message after IP approval: {e}")
-            try:
-                await callback.message.edit_reply_markup(reply_markup=None)
-            except Exception:
-                pass
-    else:
-        await callback.answer(_("spectre", "ip_approve_failed"), show_alert=True)
+    finally:
+        await safe_callback_answer(callback)
 
 
 @router.callback_query(F.data == "vpn_history_clear")
 async def callback_vpn_history_clear(callback: CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text=_("history", "btn_clear_confirm_yes"), callback_data="vpn_history_clear_confirm"),
-            InlineKeyboardButton(text=_("history", "btn_clear_confirm_no"), callback_data="vpn_history_select")
+            build_inline_button(get_history_btn_text("btn_clear_confirm_yes"), callback_data="vpn_history_clear_confirm", style="danger", emoji_key="check"),
+            build_inline_button(get_history_btn_text("btn_clear_confirm_no"), callback_data="vpn_history_select", emoji_key="cross"),
         ]
     ])
-    await callback.message.edit_text(
-        _("history", "clear_confirm_desc"),
-        parse_mode="HTML",
-        reply_markup=kb
-    )
+    await safe_edit_text(callback.message, get_history_clear_confirm_text(), reply_markup=kb)
+    await safe_callback_answer(callback)
 
 
 @router.callback_query(F.data == "vpn_history_clear_confirm")
@@ -260,12 +199,9 @@ async def callback_vpn_history_clear_confirm(callback: CallbackQuery):
     # Сбрасываем всю таблицу сессий
     await execute_write("DELETE FROM vpn_sessions")
     
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=_("history", "btn_back_to_select"), callback_data="vpn_history_select")],
-        [InlineKeyboardButton(text=_("keyboards", "btn_back_to_menu"), callback_data="main_menu")]
-    ])
-    await callback.message.edit_text(
-        _("history", "clear_success"),
-        parse_mode="HTML",
-        reply_markup=kb
+    kb = build_inline_nav_markup(
+        back_cb="vpn_history_select",
+        back_text=get_history_btn_text("btn_back_to_select"),
     )
+    await safe_edit_text(callback.message, get_history_clear_success_text(), reply_markup=kb)
+    await safe_callback_answer(callback)

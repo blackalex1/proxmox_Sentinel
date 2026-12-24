@@ -9,8 +9,8 @@ from core.messages.spectre import (
     get_session_activity_card,
     get_new_ip_alert,
     get_client_disconnected_alert,
+    get_spectre_text,
 )
-from core.messages.i18n import _
 
 # In-memory cards state: (panel_name, username, protocol) -> card dict
 active_activity_cards = {}
@@ -39,24 +39,34 @@ def mark_new_ip_alert_sent(username: str, client_ip: str, now: float = None):
         for k in expired:
             _last_new_ip_alerts.pop(k, None)
 
+def _cancel_card_edit_task(card: dict) -> None:
+    task = card.pop('edit_task', None) if isinstance(card, dict) else None
+    if task and not task.done():
+        try:
+            task.cancel()
+        except Exception:
+            pass
+
+
 async def trigger_card_edit(card, msg_text):
     if card.get('last_sent_text') == msg_text:
         return
     card['pending_text'] = msg_text
+    async def _broadcast_card_edit(text: str, err_label: str) -> None:
+        from .utils import edit_rich_message
+        for msg in card['admin_messages']:
+            try:
+                await edit_rich_message(chat_id=msg['admin_id'], message_id=msg['message_id'], text=text, parse_mode="HTML")
+            except Exception as e:
+                logging.error(f"{err_label}: {e}")
+
     now = time.time()
     
     if now - card.get('last_edited_at', 0) >= 30.0:
         card['last_edited_at'] = now
         card['pending_text'] = None
         card['last_sent_text'] = msg_text
-        
-        from .utils import edit_rich_message
-        for msg in card['admin_messages']:
-            try:
-                await edit_rich_message(chat_id=msg['admin_id'], message_id=msg['message_id'], text=msg_text, parse_mode="HTML")
-            except Exception as e:
-                if "message is not modified" not in str(e).lower():
-                    logging.error(f"[Controller Alerts] Error editing card: {e}")
+        await _broadcast_card_edit(msg_text, "[Controller Alerts] Error editing card")
     else:
         if not card.get('edit_task') or card['edit_task'].done():
             async def run_delayed_edit():
@@ -66,14 +76,7 @@ async def trigger_card_edit(card, msg_text):
                     card['pending_text'] = None
                     card['last_edited_at'] = time.time()
                     card['last_sent_text'] = text_to_send
-                    
-                    from .utils import edit_rich_message
-                    for msg in card['admin_messages']:
-                        try:
-                            await edit_rich_message(chat_id=msg['admin_id'], message_id=msg['message_id'], text=text_to_send, parse_mode="HTML")
-                        except Exception as e:
-                            if "message is not modified" not in str(e).lower():
-                                logging.error(f"[Controller Alerts] Error in debounced card edit: {e}")
+                    await _broadcast_card_edit(text_to_send, "[Controller Alerts] Error in debounced card edit")
             card['edit_task'] = asyncio.create_task(run_delayed_edit())
 
 def format_card_msg(panel_name, username, protocol, lines, tx, rx):
@@ -177,6 +180,7 @@ async def check_and_send_card_delayed(key, session_id):
         card['lines'] = [l for l in card['lines'] if l.get('session_id') != session_id]
         
         if not card['lines']:
+            _cancel_card_edit_task(card)
             active_activity_cards.pop(key, None)
             return
             
@@ -233,7 +237,7 @@ async def check_new_ip_and_get_history(username, current_ip, session_id):
     for r in rows:
         ip = r["ip"]
         conn_time_str = r["connect_time"]
-        duration = r["duration"] or _("spectre", "history_unknown")
+        duration = r["duration"] or get_spectre_text("history_unknown")
         
         try:
             ts = datetime.datetime.strptime(conn_time_str, "%Y-%m-%d %H:%M:%S").timestamp()
@@ -256,7 +260,7 @@ async def process_hysteria_audit_event(panel, action, client_ip, log_timestamp, 
         return
         
     username = details.get("username", "Unknown")
-    duration_str = details.get("duration", _("spectre", "history_unknown"))
+    duration_str = details.get("duration", get_spectre_text("history_unknown"))
     
     panel_name = panel.name
     protocol = "Xray" if "xray" in action else ("Sing-box" if ("sing" in action or "singbox" in action) else ("Hysteria 2" if "hysteria" in action else "VPN"))
@@ -280,10 +284,14 @@ async def process_hysteria_audit_event(panel, action, client_ip, log_timestamp, 
         card['last_rx'] = rx
         
     now_time = time.time()
-    is_too_old = (now_time - log_timestamp) > 600.0
+    try:
+        log_ts = float(log_timestamp) if log_timestamp is not None else now_time
+    except (TypeError, ValueError):
+        log_ts = now_time
+    is_too_old = (now_time - log_ts) > 600.0
     
     try:
-        timestamp_str = datetime.datetime.fromtimestamp(log_timestamp).strftime("%H:%M:%S")
+        timestamp_str = datetime.datetime.fromtimestamp(log_ts).strftime("%H:%M:%S")
     except Exception:
         timestamp_str = datetime.datetime.now().strftime("%H:%M:%S")
     
@@ -296,7 +304,7 @@ async def process_hysteria_audit_event(panel, action, client_ip, log_timestamp, 
         try:
             from core.db import save_vpn_connect
             try:
-                conn_time_str = datetime.datetime.fromtimestamp(log_timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                conn_time_str = datetime.datetime.fromtimestamp(log_ts).strftime("%Y-%m-%d %H:%M:%S")
             except Exception:
                 conn_time_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             session_id = await save_vpn_connect(username, client_ip, conn_time_str, tx, rx)
@@ -316,11 +324,12 @@ async def process_hysteria_audit_event(panel, action, client_ip, log_timestamp, 
                         from .utils import get_geoip_info, send_alert_to_admins
                         geoip_info = await get_geoip_info(client_ip)
                         alert_text = get_new_ip_alert(protocol, panel_name, username, client_ip, timestamp_str, history, geoip_info=geoip_info)
-                        from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+                        from aiogram.types import InlineKeyboardMarkup
+                        from core.rich import build_inline_button
                         kb = InlineKeyboardMarkup(inline_keyboard=[
                             [
-                                InlineKeyboardButton(text=_("spectre", "btn_approve_ip", "✅ Разрешить"), callback_data=f"approve_ip:{username}:{client_ip}"),
-                                InlineKeyboardButton(text=_("spectre", "btn_block_ip", "❌ Запретить и заблокировать"), callback_data=f"block_ip:{panel_name}:{username}:{client_ip}")
+                                build_inline_button(get_spectre_text("btn_approve_ip"), callback_data=f"approve_ip:{username}:{client_ip}", style="success"),
+                                build_inline_button(get_spectre_text("btn_block_ip"), callback_data=f"block_ip:{panel_name}:{username}:{client_ip}", style="danger", emoji_key="cross")
                             ]
                         ])
                         await send_alert_to_admins(alert_text, parse_mode="HTML", reply_markup=kb)
@@ -330,7 +339,7 @@ async def process_hysteria_audit_event(panel, action, client_ip, log_timestamp, 
 
         # Activity cards are only generated for LIVE (fresh) events, never during historical catch-up
         if not is_too_old:
-            event_line = _("spectre", "timeline_connect", timestamp=timestamp_str, ip=client_ip)
+            event_line = get_spectre_text("timeline_connect", timestamp=timestamp_str, ip=client_ip)
             
             if card and is_card_active(card, now_time):
                 card['lines'].append({
@@ -397,17 +406,17 @@ async def process_hysteria_audit_event(panel, action, client_ip, log_timestamp, 
                     conn_time = conn_list.pop(0)
                     duration_sec_calc = int((datetime.datetime.now() - conn_time).total_seconds())
                     if duration_sec_calc < 60:
-                        duration_str = _("spectre", "duration_sec", val=duration_sec_calc)
+                        duration_str = get_spectre_text("duration_sec", val=duration_sec_calc)
                     elif duration_sec_calc < 3600:
-                        duration_str = _("spectre", "duration_min_sec", min=duration_sec_calc // 60, sec=duration_sec_calc % 60)
+                        duration_str = get_spectre_text("duration_min_sec", min=duration_sec_calc // 60, sec=duration_sec_calc % 60)
                     else:
-                        duration_str = _("spectre", "duration_hour_min", hour=duration_sec_calc // 3600, min=(duration_sec_calc % 3600) // 60)
+                        duration_str = get_spectre_text("duration_hour_min", hour=duration_sec_calc // 3600, min=(duration_sec_calc % 3600) // 60)
             else:
                 conn_list = card['connections'].get(client_ip, [])
                 if conn_list:
                     conn_list.pop(0)
             
-            event_line = _("spectre", "timeline_disconnect", timestamp=timestamp_str, ip=client_ip, duration=duration_str)
+            event_line = get_spectre_text("timeline_disconnect", timestamp=timestamp_str, ip=client_ip, duration=duration_str)
             card['lines'].append({
                 'session_id': session_id,
                 'text': event_line,
@@ -424,6 +433,7 @@ async def update_controller_active_cards_traffic():
         if not is_card_active(card, now_time):
             last_act = card.get('last_activity_at', card.get('started_at', now_time))
             if now_time - last_act > 1800.0:
+                _cancel_card_edit_task(card)
                 active_activity_cards.pop((panel_name, username, protocol), None)
             continue
         if not card.get('admin_messages'):

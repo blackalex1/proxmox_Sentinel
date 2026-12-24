@@ -4,12 +4,31 @@ import re
 import importlib
 from logging.handlers import RotatingFileHandler
 
+class SafeLogRecord(logging.LogRecord):
+    """Безопасный LogRecord: не падает на %-форматировании, если переданы ключи логов с аргументами без LocalizedFormatter."""
+
+    def getMessage(self) -> str:
+        msg = str(self.msg)
+        if not self.args:
+            return msg
+        try:
+            return msg % self.args
+        except (TypeError, ValueError):
+            args_tuple = self.args if isinstance(self.args, tuple) else (self.args,)
+            return f"{msg} ({', '.join(str(a) for a in args_tuple)})"
+
+
+def install_safe_log_record_factory() -> None:
+    """Устанавливает SafeLogRecord как фабрику записей logging по умолчанию."""
+    logging.setLogRecordFactory(SafeLogRecord)
+
+
 class LocalizedFormatter(logging.Formatter):
     """Кастомный форматировщик, который локализует логи перед выводом."""
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.exact_map = {}
-        self.patterns = []
+        self.combined_pattern = None
         try:
             from core.config import settings
             lang = getattr(settings, "bot_language", "ru").lower().strip()
@@ -22,10 +41,11 @@ class LocalizedFormatter(logging.Formatter):
                     from core.messages.locales.ru import logs as module
                 translation_dict = getattr(module, "translation", {})
                 self.exact_map = translation_dict
-                # Сортируем по длине ключа по убыванию, чтобы более длинные ключи (с суффиксами _1) имели приоритет
-                sorted_items = sorted(translation_dict.items(), key=lambda x: len(x[0]), reverse=True)
-                for pattern, repl in sorted_items:
-                    self.patterns.append((re.compile(r'\b' + re.escape(pattern) + r'\b'), repl))
+                if translation_dict:
+                    sorted_keys = sorted(translation_dict.keys(), key=len, reverse=True)
+                    self.combined_pattern = re.compile(
+                        r'\b(' + '|'.join(re.escape(k) for k in sorted_keys) + r')\b'
+                    )
             except ModuleNotFoundError:
                 pass
         except Exception:
@@ -37,13 +57,10 @@ class LocalizedFormatter(logging.Formatter):
             if isinstance(record.msg, str):
                 if record.msg in self.exact_map:
                     record.msg = self.exact_map[record.msg]
-                elif self.patterns:
-                    orig_msg = record.msg
-                    for pattern, repl in self.patterns:
-                        new_msg = pattern.sub(repl, orig_msg)
-                        if new_msg != orig_msg:
-                            record.msg = new_msg
-                            break
+                elif self.combined_pattern is not None:
+                    record.msg = self.combined_pattern.sub(
+                        lambda m: self.exact_map[m.group(1)], record.msg
+                    )
             record.localized = True
         
         # Сбрасываем предварительно отформатированное сообщение, если оно есть,
@@ -67,6 +84,7 @@ class LocalizedFormatter(logging.Formatter):
 
 def setup_logging():
     """Настраивает асинхронно-совместимое логирование с записью в консоль, общий лог и отдельный лог варнингов."""
+    install_safe_log_record_factory()
     current_dir = os.path.dirname(os.path.abspath(__file__))
     log_dir = os.path.abspath(os.path.join(current_dir, '../config'))
     os.makedirs(log_dir, exist_ok=True)

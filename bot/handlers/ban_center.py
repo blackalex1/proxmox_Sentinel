@@ -1,17 +1,19 @@
+import html
 import logging
 import datetime
 from aiogram import Router, F, types
 from aiogram.filters.command import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from aiogram.types import InlineKeyboardMarkup, CallbackQuery
 
 from core.db import execute_read_all, execute_write
 from core.config import settings
 from modules.router.router import unban_router_ip
 from modules.proxmox.monitor.traffic.firewall import unban_local_ip
 from modules.proxmox.monitor.remote.traffic.firewall import unban_remote_ip
-from core.messages.i18n import _
-from core.messages.ban_center import get_target_label
-from core.sender import edit_rich_message, safe_callback_answer, send_rich_message
+from core.messages.ban_center import get_ban_center_table, get_ban_center_text, get_target_label
+from core.messages.keyboards import get_button_text
+from core.rich import build_inline_button
+from core.sender import edit_rich_message, safe_callback_answer, safe_edit_text, send_rich_message
 
 router = Router(name="core_ban_center_router")
 
@@ -43,14 +45,14 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
             secs = seconds % 60
             
             if hours > 0:
-                remaining = _("ban_center", "remaining_hours", hours=hours, minutes=minutes)
+                remaining = get_ban_center_text("remaining_hours", hours=hours, minutes=minutes)
             else:
-                remaining = _("ban_center", "remaining_minutes", minutes=minutes, seconds=secs)
+                remaining = get_ban_center_text("remaining_minutes", minutes=minutes, seconds=secs)
                 
-            reason = _("ban_center", "reason_manual")
+            reason = get_ban_center_text("reason_manual")
             try:
                 if 'reason' in row.keys():
-                    reason = row['reason'] or _("ban_center", "reason_manual")
+                    reason = row['reason'] or get_ban_center_text("reason_manual")
             except Exception:
                 pass
                 
@@ -66,9 +68,9 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
             active_bans.append({
                 'server_ip': row['server_ip'],
                 'dst_ip': row['dst_ip'],
-                'remaining': _("ban_center", "remaining_unknown"),
+                'remaining': get_ban_center_text("remaining_unknown"),
                 'label': get_target_label(row['server_ip']),
-                'reason': _("ban_center", "reason_manual")
+                'reason': get_ban_center_text("reason_manual")
             })
 
     # Получаем временные блокировки портов из БД
@@ -78,7 +80,7 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
             try:
                 expire_time = pb['expire_time']
                 if expire_time == "never":
-                    remaining = "Навсегда"
+                    remaining = get_ban_center_text("duration_forever")
                 else:
                     expire_dt = datetime.datetime.fromisoformat(expire_time)
                     if now >= expire_dt:
@@ -93,9 +95,9 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
                     minutes = (seconds % 3600) // 60
                     secs = seconds % 60
                     if hours > 0:
-                        remaining = _("ban_center", "remaining_hours", hours=hours, minutes=minutes)
+                        remaining = get_ban_center_text("remaining_hours", hours=hours, minutes=minutes)
                     else:
-                        remaining = _("ban_center", "remaining_minutes", minutes=minutes, seconds=secs)
+                        remaining = get_ban_center_text("remaining_minutes", minutes=minutes, seconds=secs)
                         
                 port = pb['port']
                 proto = pb['protocol']
@@ -106,7 +108,7 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
                     'dst_ip': f"{client_ip} ({port}/{proto})",
                     'remaining': remaining,
                     'label': get_target_label(pb['server_ip']),
-                    'reason': pb.get('reason') or "Блок порта",
+                    'reason': (pb['reason'] if 'reason' in pb.keys() and pb['reason'] else get_ban_center_text("reason_port_ban")),
                     'is_port_ban': True,
                     'client_ip': client_ip,
                     'port': port,
@@ -129,16 +131,16 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
     async def fetch_panel_bans(p_key, panel):
         try:
             success, res = await panel.request("GET", "api/security/banned-ips")
-            if success and res.get("success"):
+            if success and isinstance(res, dict) and res.get("success"):
                 ips = res.get("banned_ips", [])
                 result = []
                 for item in ips:
                     if isinstance(item, dict):
                         ip = item.get("ip")
-                        reason = item.get("reason", "2FA-блокировка или настройки")
+                        reason = item.get("reason", get_ban_center_text("reason_2fa_or_settings"))
                     else:
                         ip = item
-                        reason = "2FA-блокировка или настройки"
+                        reason = get_ban_center_text("reason_2fa_or_settings")
                     result.append({
                         "ip": ip,
                         "reason": reason,
@@ -155,7 +157,7 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
     async def fetch_panel_banned_clients(p_key, panel):
         try:
             success, res = await panel.request("GET", "api/security/banned-clients")
-            if success and res.get("success"):
+            if success and isinstance(res, dict) and res.get("success"):
                 clients = res.get("banned_clients", [])
                 result = []
                 for item in clients:
@@ -163,7 +165,7 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
                         "email": item.get("email"),
                         "inbound_id": item.get("inbound_id"),
                         "inbound_remark": item.get("inbound_remark", "Inbound"),
-                        "reason": item.get("reason", "Заблокирован"),
+                        "reason": item.get("reason", get_ban_center_text("status_blocked")),
                         "panel_name": panel.name,
                         "panel_key": p_key
                     })
@@ -183,7 +185,6 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
         for r in results_c:
             banned_panel_clients.extend(r)
 
-    from core.messages.ban_center import get_ban_center_table
     text = get_ban_center_table(active_bans, banned_keys, banned_login_ips, banned_panel_clients)
     
     kb_buttons = []
@@ -192,16 +193,18 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
         for ban in active_bans:
             if ban.get('is_port_ban'):
                 kb_buttons.append([
-                    InlineKeyboardButton(
-                        text=_("ban_center", "btn_unban_ip", ip=ban['dst_ip']),
-                        callback_data=f"ban_center_unban_port:{ban['server_ip']}:{ban['client_ip']}:{ban['port']}:{ban['protocol']}"
+                    build_inline_button(
+                        get_ban_center_text("btn_unban_ip", ip=ban['dst_ip']),
+                        callback_data=f"ban_center_unban_port:{ban['server_ip']}:{ban['client_ip']}:{ban['port']}:{ban['protocol']}",
+                        style="success",
                     )
                 ])
             else:
                 kb_buttons.append([
-                    InlineKeyboardButton(
-                        text=_("ban_center", "btn_unban_ip", ip=ban['dst_ip']),
-                        callback_data=f"ban_center_unban:{ban['server_ip']}:{ban['dst_ip']}"
+                    build_inline_button(
+                        get_ban_center_text("btn_unban_ip", ip=ban['dst_ip']),
+                        callback_data=f"ban_center_unban:{ban['server_ip']}:{ban['dst_ip']}",
+                        style="success",
                     )
                 ])
             
@@ -210,33 +213,36 @@ async def render_ban_center(message_or_query) -> tuple[str, InlineKeyboardMarkup
             short_fp = key['fingerprint'][-12:] if len(key['fingerprint']) > 12 else key['fingerprint']
             # Кнопка разблокировки ключа
             kb_buttons.append([
-                InlineKeyboardButton(
-                    text=_("ban_center", "btn_unban_key", fp=short_fp),
-                    callback_data=f"ban_center_unbankey:{key['id']}"
+                build_inline_button(
+                    get_ban_center_text("btn_unban_key", fp=short_fp),
+                    callback_data=f"ban_center_unbankey:{key['id']}",
+                    style="success",
                 )
             ])
 
     if banned_panel_clients:
         for c in banned_panel_clients:
             kb_buttons.append([
-                InlineKeyboardButton(
-                    text=_("ban_center", "btn_unban_pclient", email=c['email']),
-                    callback_data=f"ban_center_unban_pclient:{c['panel_key']}:{c['email']}"
+                build_inline_button(
+                    get_ban_center_text("btn_unban_pclient", email=c['email']),
+                    callback_data=f"ban_center_unban_pclient:{c['panel_key']}:{c['email']}",
+                    style="success",
                 )
             ])
             
     if banned_login_ips:
         for item in banned_login_ips:
             kb_buttons.append([
-                InlineKeyboardButton(
-                    text=_("ban_center", "btn_unban_ip", ip=item['ip']) + f" ({item['panel_name']})",
-                    callback_data=f"unban_login_ip_cb:{item['panel_key']}:{item['ip']}"
+                build_inline_button(
+                    get_ban_center_text("btn_unban_ip", ip=item['ip']) + f" ({item['panel_name']})",
+                    callback_data=f"unban_login_ip_cb:{item['panel_key']}:{item['ip']}",
+                    style="success",
                 )
             ])
             
-    # Добавляем кнопку возврата в главное меню
+    # Добавляем кнопку возврата в главное меню (сохраняем 1 строку подвала)
     kb_buttons.append([
-        InlineKeyboardButton(text=_("keyboards", "btn_back_to_menu"), callback_data="main_menu")
+        build_inline_button(get_button_text("btn_back_to_menu"), callback_data="main_menu")
     ])
     
     reply_markup = InlineKeyboardMarkup(inline_keyboard=kb_buttons)
@@ -250,7 +256,7 @@ async def cmd_bans(message: types.Message):
         await send_rich_message(chat_id=message.chat.id, text=text, parse_mode="HTML", reply_markup=reply_markup)
     except Exception as e:
         logging.error("ban_center_error_in_bans_handler", e)
-        await message.answer(_("ban_center", "load_err"))
+        await message.answer(get_ban_center_text("load_err"))
 
 @router.callback_query(F.data == "ban_center_main")
 async def process_ban_center_main(callback: CallbackQuery):
@@ -266,7 +272,7 @@ async def process_ban_center_main(callback: CallbackQuery):
         )
     except Exception as e:
         logging.error("ban_center_error_navigating_to_ban_center", e)
-        await safe_callback_answer(callback, _("ban_center", "open_err"), show_alert=True)
+        await safe_callback_answer(callback, get_ban_center_text("open_err"), show_alert=True)
 
 @router.callback_query(F.data.startswith("ban_center_unban:") | F.data.startswith("ban_center_unban_port:"))
 async def process_ban_center_unban(callback: CallbackQuery):
@@ -276,7 +282,7 @@ async def process_ban_center_unban(callback: CallbackQuery):
         if is_port_ban:
             parts = callback.data.split(":", 4)
             if len(parts) < 5:
-                await safe_callback_answer(callback, _("ban_center", "invalid_callback_err"), show_alert=True)
+                await safe_callback_answer(callback, get_ban_center_text("invalid_callback_err"), show_alert=True)
                 return
             server_ip = parts[1]
             dst_ip = parts[2]
@@ -285,7 +291,7 @@ async def process_ban_center_unban(callback: CallbackQuery):
         else:
             parts = callback.data.split(":", 2)
             if len(parts) < 3:
-                await safe_callback_answer(callback, _("ban_center", "invalid_callback_err"), show_alert=True)
+                await safe_callback_answer(callback, get_ban_center_text("invalid_callback_err"), show_alert=True)
                 return
             server_ip = parts[1]
             dst_ip = parts[2]
@@ -295,8 +301,6 @@ async def process_ban_center_unban(callback: CallbackQuery):
         success = False
         desc = ""
         
-        await safe_callback_answer(callback, _("ban_center", "unban_in_progress"), show_alert=False)
-        
         if server_ip == 'router':
             if is_port_ban:
                 from modules.router.router import unban_router_port
@@ -305,6 +309,8 @@ async def process_ban_center_unban(callback: CallbackQuery):
                 success, desc = await unban_router_ip(dst_ip)
         elif server_ip == 'local':
             success, desc = await unban_local_ip(dst_ip)
+        elif isinstance(server_ip, str) and server_ip.startswith('pve@'):
+            success, desc = await unban_local_ip(dst_ip, host_id=server_ip[4:])
         else:
             # Поиск VPS сервера в конфигурации
             server = settings.find_remote_server(server_ip)
@@ -312,12 +318,12 @@ async def process_ban_center_unban(callback: CallbackQuery):
                 success, desc = await unban_remote_ip(server, dst_ip)
             else:
                 success = False
-                desc = _("ban_center", "vps_not_found_err", ip=server_ip)
+                desc = get_ban_center_text("vps_not_found_err", ip=server_ip)
                 
         if success:
-            await safe_callback_answer(callback, _("ban_center", "unban_success_alert", ip=dst_ip), show_alert=True)
+            await safe_callback_answer(callback, get_ban_center_text("unban_success_alert", ip=dst_ip), show_alert=True)
         else:
-            await safe_callback_answer(callback, _("ban_center", "unban_failed_alert", desc=desc), show_alert=True)
+            await safe_callback_answer(callback, get_ban_center_text("unban_failed_alert", desc=desc), show_alert=True)
             
         # Обновляем сообщение Центра блокировок
         text, reply_markup = await render_ban_center(callback)
@@ -334,33 +340,31 @@ async def process_ban_center_unban(callback: CallbackQuery):
             
     except Exception as e:
         logging.error("ban_center_exception_during_manual_unban", e)
-        await safe_callback_answer(callback, _("ban_center", "unban_failed_alert", desc=str(e)), show_alert=True)
+        await safe_callback_answer(callback, get_ban_center_text("unban_failed_alert", desc=str(e)), show_alert=True)
 
 @router.callback_query(F.data.startswith("ban_center_unban_pclient:"))
 async def process_unban_panel_client(callback: CallbackQuery):
     try:
         parts = callback.data.split(":", 2)
         if len(parts) < 3:
-            await safe_callback_answer(callback, _("ban_center", "invalid_callback_err"), show_alert=True)
+            await safe_callback_answer(callback, get_ban_center_text("invalid_callback_err"), show_alert=True)
             return
             
         p_key = parts[1]
         email = parts[2]
         
-        await safe_callback_answer(callback, _("ban_center", "pclient_unban_in_progress", email=email), show_alert=False)
-        
         from core.spectre_client import spectre_manager
         panel = spectre_manager.get_panel(p_key)
         if not panel:
-            await safe_callback_answer(callback, f"Панель {p_key} не найдена", show_alert=True)
+            await safe_callback_answer(callback, get_ban_center_text("panel_not_found_named", panel_key=p_key), show_alert=True)
             return
             
         success, res = await panel.request("POST", "api/security/unban-client", json={"email": email})
-        if success and res.get("success"):
-            await safe_callback_answer(callback, _("ban_center", "pclient_unban_success_alert", email=email, panel_name=panel.name), show_alert=True)
+        if success and isinstance(res, dict) and res.get("success"):
+            await safe_callback_answer(callback, get_ban_center_text("pclient_unban_success_alert", email=email, panel_name=panel.name), show_alert=True)
         else:
             err_desc = res.get("msg", "Unknown error") if isinstance(res, dict) else str(res)
-            await safe_callback_answer(callback, _("ban_center", "pclient_unban_failed_alert", email=email, desc=err_desc), show_alert=True)
+            await safe_callback_answer(callback, get_ban_center_text("pclient_unban_failed_alert", email=email, desc=err_desc), show_alert=True)
             
         text, reply_markup = await render_ban_center(callback)
         try:
@@ -375,7 +379,7 @@ async def process_unban_panel_client(callback: CallbackQuery):
             pass
     except Exception as e:
         logging.error(f"ban_center_exception_during_pclient_unban: {e}")
-        await safe_callback_answer(callback, _("ban_center", "pclient_unban_failed_alert", email="", desc=str(e)), show_alert=True)
+        await safe_callback_answer(callback, get_ban_center_text("pclient_unban_failed_alert", email="", desc=str(e)), show_alert=True)
 
 def get_unban_key_cmd(keys_path: str, key_body: str) -> str:
     import shlex
@@ -399,7 +403,7 @@ async def process_ban_center_unbankey(callback: CallbackQuery):
     try:
         key_id = callback.data.removeprefix("ban_center_unbankey:")
         if not key_id:
-            await safe_callback_answer(callback, _("ban_center", "invalid_callback_err"), show_alert=True)
+            await safe_callback_answer(callback, get_ban_center_text("invalid_callback_err"), show_alert=True)
             return
         
         from core.db import get_state, set_state
@@ -408,11 +412,9 @@ async def process_ban_center_unbankey(callback: CallbackQuery):
         # Находим запись ключа
         key = next((k for k in banned_keys if k['id'] == key_id), None)
         if not key:
-            await safe_callback_answer(callback, _("ban_center", "key_not_found_err"), show_alert=True)
+            await safe_callback_answer(callback, get_ban_center_text("key_not_found_err"), show_alert=True)
             return
             
-        await safe_callback_answer(callback, _("ban_center", "restore_key_in_progress"), show_alert=False)
-        
         success = False
         desc = ""
         
@@ -423,42 +425,35 @@ async def process_ban_center_unbankey(callback: CallbackQuery):
         
         cmd_unban = get_unban_key_cmd(keys_path, key_body)
         
+        from modules.proxmox.api import proxmox_manager
+        parsed_lxc = proxmox_manager.parse_lxc_node_key(target)
+
         if target == "local":
-            import asyncio
-            proc = await asyncio.create_subprocess_exec(
-                "sh", "-c", cmd_unban,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await proc.communicate()
-            success = proc.returncode == 0
+            success, _out, err_h = await proxmox_manager.exec_host("local", ["sh", "-c", cmd_unban], timeout=15.0)
             if not success:
-                desc = stderr.decode().strip() or f"exit code {proc.returncode}"
-                
-        elif target.startswith("lxc_"):
-            import asyncio
-            try:
-                vmid = int(target.split("_")[1])
-            except Exception:
-                await safe_callback_answer(callback, _("ban_center", "invalid_lxc_id_err"), show_alert=True)
-                return
-            # Восстанавливаем прямо в пространстве имен контейнера через pct exec
-            proc = await asyncio.create_subprocess_exec(
-                "pct", "exec", str(vmid), "--", "sh", "-c", cmd_unban,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await proc.communicate()
-            success = proc.returncode == 0
+                desc = err_h or "Failed to restore SSH key on local host"
+
+        elif target.startswith("pve@"):
+            success, _out, err_h = await proxmox_manager.exec_host(target[4:], [cmd_unban], timeout=15.0)
             if not success:
-                desc = stderr.decode().strip() or f"exit code {proc.returncode}"
+                desc = err_h or "Failed to restore SSH key on remote PVE host"
+
+        elif parsed_lxc:
+            hid, vmid = parsed_lxc
+            success, _out, err_l = await proxmox_manager.exec_lxc(hid, vmid, ["sh", "-c", cmd_unban], timeout=15.0)
+            if not success:
+                desc = err_l or "Failed to restore SSH key in LXC"
+
+        elif target.startswith("lxc_") or target.startswith("lxc@"):
+            await safe_callback_answer(callback, get_ban_center_text("invalid_lxc_id_err"), show_alert=True)
+            return
         else:
             # Remote VPS
             from core.config import settings
             server = settings.find_remote_server(target)
             if not server:
                 success = False
-                desc = _("ban_center", "vps_not_found_err", ip=target)
+                desc = get_ban_center_text("vps_not_found_err", ip=target)
             else:
                 from core.remote_ssh import run_remote_ssh_cmd
                 success, stdout, stderr = await run_remote_ssh_cmd(
@@ -472,9 +467,9 @@ async def process_ban_center_unbankey(callback: CallbackQuery):
             # Удаляем запись из БД
             new_banned_keys = [k for k in banned_keys if k['id'] != key_id]
             await set_state("banned_ssh_keys", new_banned_keys)
-            await safe_callback_answer(callback, _("ban_center", "restore_key_success_alert"), show_alert=True)
+            await safe_callback_answer(callback, get_ban_center_text("restore_key_success_alert"), show_alert=True)
         else:
-            await safe_callback_answer(callback, _("ban_center", "restore_key_failed_alert", desc=desc), show_alert=True)
+            await safe_callback_answer(callback, get_ban_center_text("restore_key_failed_alert", desc=desc), show_alert=True)
             
         # Обновляем сообщение Центра блокировок
         text, reply_markup = await render_ban_center(callback)
@@ -491,7 +486,7 @@ async def process_ban_center_unbankey(callback: CallbackQuery):
             
     except Exception as e:
         logging.error("ban_center_exception_during_manual_key_unban", e)
-        await safe_callback_answer(callback, _("ban_center", "restore_key_failed_alert", desc=str(e)), show_alert=True)
+        await safe_callback_answer(callback, get_ban_center_text("restore_key_failed_alert", desc=str(e)), show_alert=True)
 
 
 @router.message(Command("unban_login_ip"))
@@ -502,13 +497,13 @@ async def cmd_unban_login_ip(message: types.Message):
     args = message.text.split(maxsplit=1)
     if len(args) < 2:
         await message.reply(
-            _("ban_center", "unban_login_ip_help"),
+            get_ban_center_text("unban_login_ip_help"),
             parse_mode="HTML"
         )
         return
         
     ip_to_unban = args[1].strip()
-    status_msg = await message.reply(_("ban_center", "unban_login_ip_in_progress", ip=ip_to_unban))
+    status_msg = await message.reply(get_ban_center_text("unban_login_ip_in_progress", ip=html.escape(ip_to_unban)), parse_mode="HTML")
     
     from core.spectre_client import spectre_manager
     
@@ -516,53 +511,60 @@ async def cmd_unban_login_ip(message: types.Message):
     any_success = False
     
     for panel in spectre_manager.iter_panels():
+        p_name = html.escape(panel.name)
         try:
             success, res = await panel.request("POST", "api/security/unban-ip", data={"ip": ip_to_unban})
-            if success and res.get("success"):
+            if success and isinstance(res, dict) and res.get("success"):
                 any_success = True
-                results.append(_("ban_center", "unban_login_ip_success_item", name=panel.name))
+                results.append(get_ban_center_text("unban_login_ip_success_item", name=p_name))
             else:
-                msg = res.get("msg") or "Unknown error"
-                results.append(_("ban_center", "unban_login_ip_failed_item", name=panel.name, error=msg))
+                msg = html.escape(str((res.get("msg") if isinstance(res, dict) else None) or "Unknown error"))
+                results.append(get_ban_center_text("unban_login_ip_failed_item", name=p_name, error=msg))
         except Exception as e:
-            results.append(_("ban_center", "unban_login_ip_failed_item", name=panel.name, error=str(e)))
+            results.append(get_ban_center_text("unban_login_ip_failed_item", name=p_name, error=html.escape(str(e))))
             
     details_str = "\n".join(results)
     if any_success:
-        await status_msg.edit_text(
-            _("ban_center", "unban_login_ip_success", ip=ip_to_unban, details=details_str),
-            parse_mode="HTML"
+        await safe_edit_text(
+            status_msg,
+            get_ban_center_text("unban_login_ip_success", ip=html.escape(ip_to_unban), details=details_str),
         )
     else:
-        await status_msg.edit_text(
-            _("ban_center", "unban_login_ip_failed", ip=ip_to_unban, details=details_str),
-            parse_mode="HTML"
+        await safe_edit_text(
+            status_msg,
+            get_ban_center_text("unban_login_ip_failed", ip=html.escape(ip_to_unban), details=details_str),
         )
 
 
 @router.callback_query(F.data.startswith("unban_login_ip_cb:"))
 async def cb_unban_login_ip(callback: CallbackQuery):
     parts = callback.data.split(":", 2)
-    panel_key = parts[1]
-    ip = parts[2]
+    if len(parts) < 3 or not parts[1].strip() or not parts[2].strip():
+        await safe_callback_answer(callback, get_ban_center_text("invalid_callback_err"), show_alert=True)
+        return
+    panel_key = parts[1].strip()
+    ip = parts[2].strip()
     
     from core.spectre_client import spectre_manager
     panel = spectre_manager.get_panel(panel_key)
     if not panel:
-        await safe_callback_answer(callback, _("ban_center", "vps_not_found_err", ip=""), show_alert=True)
+        await safe_callback_answer(callback, get_ban_center_text("vps_not_found_err", ip=""), show_alert=True)
         return
         
-    await callback.message.edit_text(_("ban_center", "unban_login_ip_in_progress", ip=ip), parse_mode="HTML")
+    await safe_edit_text(
+        callback.message,
+        get_ban_center_text("unban_login_ip_in_progress", ip=html.escape(ip)),
+    )
     
     try:
         success, res = await panel.request("POST", "api/security/unban-ip", data={"ip": ip})
-        if success and res.get("success"):
-            await safe_callback_answer(callback, _("ban_center", "unban_success_alert", ip=ip), show_alert=True)
+        if success and isinstance(res, dict) and res.get("success"):
+            await safe_callback_answer(callback, get_ban_center_text("unban_success_alert", ip=ip), show_alert=True)
         else:
-            msg = res.get("msg") or "Unknown error"
-            await safe_callback_answer(callback, _("ban_center", "unban_failed_alert", desc=msg), show_alert=True)
+            msg = (res.get("msg") if isinstance(res, dict) else None) or "Unknown error"
+            await safe_callback_answer(callback, get_ban_center_text("unban_failed_alert", desc=msg), show_alert=True)
     except Exception as e:
-        await safe_callback_answer(callback, _("ban_center", "unban_failed_alert", desc=str(e)), show_alert=True)
+        await safe_callback_answer(callback, get_ban_center_text("unban_failed_alert", desc=str(e)), show_alert=True)
         
     # Re-render the ban center
     text, kb = await render_ban_center(callback.message)

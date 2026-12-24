@@ -2,23 +2,24 @@ import logging
 import html
 from aiogram import Router, types, F
 from aiogram.filters.command import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from aiogram.types import InlineKeyboardMarkup, CallbackQuery
 
 from core.db import execute_read_all
 from core.messages.threats import get_threats_table
-from core.sender import send_rich_message, edit_rich_message
-from core.messages.i18n import _
+from core.messages.keyboards import get_button_text
+from core.navigation import build_inline_nav_markup
+from core.sender import send_rich_message, edit_rich_message, safe_callback_answer
 
 router = Router(name="core_threats_router")
 
 async def get_threats_text_and_markup() -> tuple[str, InlineKeyboardMarkup]:
     incidents = await execute_read_all("SELECT * FROM ips_incidents ORDER BY id DESC LIMIT 10")
     text = get_threats_table(incidents)
-    
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=_("keyboards", "btn_refresh", "🔄 Обновить список"), callback_data="threats_refresh")],
-        [InlineKeyboardButton(text=_("keyboards", "btn_back_to_menu", "🔙 В главное меню"), callback_data="main_menu")]
-    ])
+    kb = build_inline_nav_markup(
+        refresh_cb="threats_refresh",
+        refresh_text=get_button_text("btn_refresh"),
+        refresh_style="primary",
+    )
     return text, kb
 
 @router.message(Command("threats"))
@@ -32,8 +33,7 @@ async def cb_threats_refresh(callback: CallbackQuery):
     try:
         await edit_rich_message(callback.message.chat.id, callback.message.message_id, text, reply_markup=kb)
     except Exception as e:
-        if "message is not modified" not in str(e).lower():
-            logging.error(f"Error refreshing threats log: {e}")
+        logging.error(f"Error refreshing threats log: {e}")
     finally:
-        await callback.answer()
+        await safe_callback_answer(callback)
 

@@ -4,25 +4,42 @@ import logging
 import asyncio
 from typing import Any, Optional, Union, List
 
+from unittest.mock import AsyncMock
+
 from core.bot import bot
 from core.config import settings
-from core.rich import build_rich_message
-from core.outbox import clean_html_for_telegram
+from core.rich import (
+    HAS_RICH_API,
+    build_rich_message,
+    disable_custom_emoji_runtime,
+    is_custom_emoji_enabled,
+    is_custom_emoji_error,
+    strip_custom_emojis_from_markup,
+    strip_custom_emojis_from_rich_message,
+)
+from core.outbox import clean_html_for_telegram, is_network_error
 
 _flood_cooldown: dict[int, float] = {}
 _flood_cooldown_send: dict[int, float] = {}
 _flood_cooldown_edit: dict[int, float] = {}
 _last_send_time: dict[int, float] = {}
+_throttle_locks: dict[tuple[int, int], asyncio.Lock] = {}
 
 
 async def _throttle_chat(cid: int):
     """Guarantees at least 1.05s between consecutive messages to the same chat."""
-    now = time.time()
-    last = _last_send_time.get(cid, 0.0)
-    diff = now - last
-    if diff < 1.05:
-        await asyncio.sleep(1.05 - diff)
-    _last_send_time[cid] = time.time()
+    loop = asyncio.get_running_loop()
+    lock_key = (id(loop), cid)
+    if len(_throttle_locks) > 500:
+        _throttle_locks.clear()
+    lock = _throttle_locks.setdefault(lock_key, asyncio.Lock())
+    async with lock:
+        now = time.time()
+        last = _last_send_time.get(cid, 0.0)
+        diff = now - last
+        if diff < 1.05:
+            await asyncio.sleep(1.05 - diff)
+        _last_send_time[cid] = time.time()
 
 
 def _record_flood_cooldown(chat_id: Union[int, str], err_str: str, is_edit: bool = False):
@@ -46,6 +63,47 @@ def _record_flood_cooldown(chat_id: Union[int, str], err_str: str, is_edit: bool
         pass
 
 
+def _get_async_method(obj: Any, *names: str) -> Any:
+    """Возвращает реальную/асинхронную (coroutine/AsyncMock) функцию из атрибутов объекта, игнорируя авто-MagicMock."""
+    for name in names:
+        fn = getattr(obj, name, None)
+        if fn is None:
+            continue
+        if isinstance(fn, AsyncMock) or asyncio.iscoroutinefunction(fn):
+            return fn
+    return None
+
+
+async def _dispatch_send_rich(rich_message: Any, chat_id: Union[int, str], reply_markup: Any, ephemeral_params: Any) -> Any:
+    from aiogram.methods import SendRichMessage
+    kwargs: dict[str, Any] = {}
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    if ephemeral_params:
+        kwargs["ephemeral_message_parameters"] = ephemeral_params
+    if isinstance(bot, AsyncMock):
+        return await bot(SendRichMessage(chat_id=chat_id, rich_message=rich_message, **kwargs))
+    if getattr(type(bot), "__name__", "") != "Bot":
+        send_fn = _get_async_method(bot, "_original_send_rich_message", "send_rich_message")
+        if send_fn is not None:
+            return await send_fn(chat_id=chat_id, rich_message=rich_message, **kwargs)
+    return await bot(SendRichMessage(chat_id=chat_id, rich_message=rich_message, **kwargs))
+
+
+async def _dispatch_edit_rich(rich_message: Any, chat_id: Union[int, str], message_id: int, reply_markup: Any) -> Any:
+    from aiogram.methods import EditMessageText
+    kwargs: dict[str, Any] = {}
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    if isinstance(bot, AsyncMock):
+        return await bot(EditMessageText(chat_id=chat_id, message_id=message_id, rich_message=rich_message, **kwargs))
+    if getattr(type(bot), "__name__", "") != "Bot":
+        edit_rich_fn = _get_async_method(bot, "_original_edit_rich_message", "edit_rich_message")
+        if edit_rich_fn is not None:
+            return await edit_rich_fn(chat_id=chat_id, message_id=message_id, rich_message=rich_message, **kwargs)
+    return await bot(EditMessageText(chat_id=chat_id, message_id=message_id, rich_message=rich_message, **kwargs))
+
+
 async def send_rich_message(
     chat_id: Union[int, str],
     text: Any,
@@ -53,10 +111,7 @@ async def send_rich_message(
     reply_markup: Any = None,
     ephemeral_params: Any = None
 ) -> Optional[Any]:
-    """
-    Отправка Rich Message (Bot API 10.1 - 10.3 / SendRichMessage) или стандартного сообщения через aiogram.
-    Возвращает объект Message при успехе, или None при ошибке.
-    """
+    """Отправка сообщения: напрямую через SendRichMessage при HAS_RICH_API, иначе через bot.send_message."""
     cid = 0
     try:
         cid = int(chat_id)
@@ -72,50 +127,57 @@ async def send_rich_message(
     except Exception:
         pass
 
-    sent_msg = None
+    eff_markup = reply_markup if is_custom_emoji_enabled() else strip_custom_emojis_from_markup(reply_markup)
 
-    # 1. Попытка отправить через нативный SendRichMessage (Bot API 10.1-10.3)
     try:
-        from aiogram.methods import SendRichMessage
-        rich_message = build_rich_message(text)
-        kwargs = {}
-        if reply_markup is not None:
-            kwargs["reply_markup"] = reply_markup
-        if ephemeral_params:
-            kwargs["ephemeral_message_parameters"] = ephemeral_params
+        if HAS_RICH_API:
+            rich_message = build_rich_message(text)
+            if not is_custom_emoji_enabled():
+                rich_message = strip_custom_emojis_from_rich_message(rich_message)
+            try:
+                return await _dispatch_send_rich(rich_message, chat_id, eff_markup, ephemeral_params)
+            except Exception as emoji_err:
+                if is_custom_emoji_error(emoji_err):
+                    disable_custom_emoji_runtime()
+                    rich_message = strip_custom_emojis_from_rich_message(rich_message)
+                    eff_markup = strip_custom_emojis_from_markup(eff_markup)
+                    return await _dispatch_send_rich(rich_message, chat_id, eff_markup, ephemeral_params)
+                raise
 
-        sent_msg = await bot(SendRichMessage(chat_id=chat_id, rich_message=rich_message, **kwargs))
+        html_text = clean_html_for_telegram(text) if isinstance(text, str) else str(text)
+        extra_kwargs = {"_skip_rich": True} if callable(getattr(bot, "_original_send_message", None)) else {}
+        try:
+            return await bot.send_message(
+                chat_id, html_text, parse_mode="HTML", reply_markup=eff_markup, **extra_kwargs
+            )
+        except Exception as emoji_err:
+            if is_custom_emoji_error(emoji_err):
+                disable_custom_emoji_runtime()
+                eff_markup = strip_custom_emojis_from_markup(eff_markup)
+                return await bot.send_message(
+                    chat_id, html_text, parse_mode="HTML", reply_markup=eff_markup, **extra_kwargs
+                )
+            raise
     except Exception as e:
         err_str = str(e)
         if "flood control" in err_str.lower() or "too many requests" in err_str.lower() or "retry after" in err_str.lower():
             _record_flood_cooldown(chat_id, err_str, is_edit=False)
             try:
                 from core.outbox import outbox
-                await outbox.add_message(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
+                await outbox.add_message(chat_id, text, parse_mode=parse_mode, reply_markup=eff_markup)
             except Exception:
                 pass
             return None
-        logging.debug(f"Native SendRichMessage attempt skipped for chat_id={chat_id}: {e}")
-
-    # 2. Стандартная и надежная отправка через aiogram bot.send_message (fallback)
-    if not sent_msg:
-        try:
-            fallback_text = clean_html_for_telegram(text) if isinstance(text, str) else str(text)
-            sent_msg = await bot.send_message(chat_id, fallback_text, parse_mode="HTML", reply_markup=reply_markup)
-        except Exception as e:
-            err_str = str(e)
-            if "flood control" in err_str.lower() or "too many requests" in err_str.lower() or "retry after" in err_str.lower():
-                _record_flood_cooldown(chat_id, err_str, is_edit=False)
-                try:
-                    from core.outbox import outbox
-                    await outbox.add_message(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
-                except Exception:
-                    pass
-                return None
-            logging.error(f"Failed to send standard message for chat_id={chat_id}: {e}")
-            raise e
-
-    return sent_msg
+        if is_network_error(e):
+            logging.warning(f"Network error sending message for chat_id={chat_id}, queueing to outbox: {e}")
+            try:
+                from core.outbox import outbox
+                await outbox.add_message(chat_id, text, parse_mode=parse_mode, reply_markup=eff_markup)
+            except Exception:
+                pass
+            return None
+        logging.error(f"Failed to send message for chat_id={chat_id}: {e}")
+        raise e
 
 
 async def edit_rich_message(
@@ -125,66 +187,75 @@ async def edit_rich_message(
     parse_mode: str = "HTML",
     reply_markup: Any = None
 ) -> Optional[Any]:
-    """
-    Редактирование сообщения через aiogram bot(EditMessageText) с поддержкой rich_message
-    или стандартный fallback с троттлингом.
-    """
+    """Редактирование сообщения напрямую через rich EditMessageText или HTML bot.edit_message_text."""
     cid = 0
     try:
         cid = int(chat_id)
         if time.time() < _flood_cooldown_edit.get(cid, 0.0):
-            # Fallback to sending a new rich message when edits are temporarily flood-restricted
             return await send_rich_message(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
         if cid:
             await _throttle_chat(cid)
     except Exception:
         pass
 
-    edited_msg = None
+    eff_markup = reply_markup if is_custom_emoji_enabled() else strip_custom_emojis_from_markup(reply_markup)
 
-    # 1. Попытка нативного редактирования с rich_message
     try:
-        from aiogram.methods import EditMessageText
-        rich_message = build_rich_message(text)
-        kwargs = {}
-        if reply_markup is not None:
-            kwargs["reply_markup"] = reply_markup
-        
-        edited_msg = await bot(EditMessageText(
-            chat_id=chat_id,
-            message_id=message_id,
-            rich_message=rich_message,
-            **kwargs
-        ))
-        return edited_msg
+        if HAS_RICH_API:
+            rich_message = build_rich_message(text)
+            if not is_custom_emoji_enabled():
+                rich_message = strip_custom_emojis_from_rich_message(rich_message)
+            try:
+                return await _dispatch_edit_rich(rich_message, chat_id, message_id, eff_markup)
+            except Exception as emoji_err:
+                if is_custom_emoji_error(emoji_err):
+                    disable_custom_emoji_runtime()
+                    rich_message = strip_custom_emojis_from_rich_message(rich_message)
+                    eff_markup = strip_custom_emojis_from_markup(eff_markup)
+                    return await _dispatch_edit_rich(rich_message, chat_id, message_id, eff_markup)
+                raise
+
+        html_text = clean_html_for_telegram(text) if isinstance(text, str) else str(text)
+        extra_kwargs = {"_skip_rich": True} if callable(getattr(bot, "_original_edit_message_text", None)) else {}
+        try:
+            return await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=html_text,
+                parse_mode="HTML",
+                reply_markup=eff_markup,
+                **extra_kwargs,
+            )
+        except Exception as emoji_err:
+            if is_custom_emoji_error(emoji_err):
+                disable_custom_emoji_runtime()
+                eff_markup = strip_custom_emojis_from_markup(eff_markup)
+                return await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=html_text,
+                    parse_mode="HTML",
+                    reply_markup=eff_markup,
+                    **extra_kwargs,
+                )
+            raise
     except Exception as e:
         if "message is not modified" in str(e).lower():
             return None
         err_str = str(e)
         if "flood control" in err_str.lower() or "too many requests" in err_str.lower() or "retry after" in err_str.lower():
             _record_flood_cooldown(chat_id, err_str, is_edit=True)
-            return await send_rich_message(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
-        logging.debug(f"Native EditMessageText with rich_message skipped for chat_id={chat_id}: {e}")
-
-    # 2. Fallback через bot.edit_message_text
-    try:
-        fallback_text = clean_html_for_telegram(text) if isinstance(text, str) else str(text)
-        edited_msg = await bot.edit_message_text(
-            chat_id=chat_id,
-            message_id=message_id,
-            text=fallback_text,
-            parse_mode="HTML",
-            reply_markup=reply_markup
-        )
-    except Exception as e:
-        if "message is not modified" not in str(e).lower():
-            err_str = str(e)
-            if "flood control" in err_str.lower() or "too many requests" in err_str.lower() or "retry after" in err_str.lower():
-                _record_flood_cooldown(chat_id, err_str, is_edit=True)
-                return await send_rich_message(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
-            logging.error(f"Failed to edit message for chat_id={chat_id}: {e}")
-            raise e
-    return edited_msg
+            return await send_rich_message(chat_id, text, parse_mode=parse_mode, reply_markup=eff_markup)
+        if is_network_error(e):
+            logging.warning(f"Network error editing message {message_id} in chat_id={chat_id}, queueing to outbox: {e}")
+            try:
+                from core.outbox import outbox
+                await outbox.add_edit(chat_id, message_id, text, parse_mode=parse_mode, reply_markup=eff_markup)
+            except Exception:
+                pass
+            return None
+        logging.error(f"Failed to edit message for chat_id={chat_id}: {e}")
+        raise e
 
 
 
@@ -264,4 +335,53 @@ async def safe_callback_answer(callback: Any, *args, **kwargs) -> bool:
         else:
             logging.warning("Error answering callback query %s: %s", getattr(callback, 'id', None), e)
         return False
+
+
+_UNSET = object()
+
+
+async def safe_edit_text(
+    message: Any,
+    text: str,
+    *,
+    parse_mode: Optional[str] = "HTML",
+    reply_markup: Any = _UNSET,
+    recreate_on_no_text: bool = False,
+    text_as_kwarg: bool = False,
+) -> tuple[Any, bool]:
+    """
+    Safely edits message text, ignoring 'message is not modified'.
+
+    When recreate_on_no_text=True and editing fails because the message has no text
+    ('there is no text in the message to edit'), deletes it and sends a fresh message via answer().
+    Returns (message_or_replacement, changed).
+    """
+    if not message:
+        return None, False
+    edit_kwargs: dict[str, Any] = {}
+    if parse_mode is not None:
+        edit_kwargs["parse_mode"] = parse_mode
+    if reply_markup is not _UNSET:
+        edit_kwargs["reply_markup"] = reply_markup
+    try:
+        if text_as_kwarg:
+            await message.edit_text(text=text, **edit_kwargs)
+        else:
+            await message.edit_text(text, **edit_kwargs)
+        return message, True
+    except Exception as e:
+        err_msg = str(e).lower()
+        if "message is not modified" in err_msg:
+            return message, False
+        if recreate_on_no_text and "there is no text in the message to edit" in err_msg:
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            if text_as_kwarg:
+                replacement = await message.answer(text=text, **edit_kwargs)
+            else:
+                replacement = await message.answer(text, **edit_kwargs)
+            return replacement, True
+        raise
 

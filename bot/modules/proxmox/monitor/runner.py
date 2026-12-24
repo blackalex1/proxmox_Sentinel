@@ -2,10 +2,13 @@ import asyncio
 import logging
 
 from core.config import settings
+from core.task_registry import spawn_background_task
 from core.messages.spectre import (
     get_ips_autoblock_alert_audit,
     get_login_success_alert,
     get_spectre_2fa_alert,
+    get_spectre_auto_backup_caption,
+    get_spectre_text,
 )
 from .utils import send_alert_to_admins
 from .resources import monitor_lxc_resources
@@ -17,42 +20,42 @@ from .remote import monitor_remote_server
 async def start_all_lxc_monitors():
     """Инициализация и запуск всех фоновых асинхронных задач мониторинга LXC и удаленных серверов."""
     # 0. Запускаем фоновый Garbage Collector для очистки просроченных временных блокировок
-    asyncio.create_task(monitor_expired_bans(), name="monitor_expired_bans")
+    spawn_background_task(monitor_expired_bans(), name="monitor_expired_bans")
     
     # 1. Запускаем опрос ресурсов
-    asyncio.create_task(monitor_lxc_resources(), name="monitor_lxc_resources")
+    spawn_background_task(monitor_lxc_resources(), name="monitor_lxc_resources")
     
     # 2. Запускаем tailer-watcher авторизаций
-    asyncio.create_task(monitor_lxc_auth(), name="monitor_lxc_auth")
+    spawn_background_task(monitor_lxc_auth(), name="monitor_lxc_auth")
     
     # 3. Запускаем перехват трафика через iptables LOG
-    asyncio.create_task(monitor_lxc_traffic(), name="monitor_lxc_traffic")
+    spawn_background_task(monitor_lxc_traffic(), name="monitor_lxc_traffic")
     
-    # 4. Запускаем автообнаружение панелей Spectre Panel
+    # 4. Запускаем автообнаружение панелей Spectre Panel (по всем настроенным Proxmox-хостам и VPS)
     from core.spectre_client import spectre_manager
-    from modules.proxmox.api import proxmox
-    spectre_manager.configure(lxc_provider=proxmox)
+    from modules.proxmox.api import proxmox_manager
+    spectre_manager.configure(lxc_provider=proxmox_manager)
     try:
         await spectre_manager.discover_panels()
     except Exception as e:
         logging.error("error_starting_spectre_panel_autodiscovery", e)
-    asyncio.create_task(spectre_manager.start_discovery_loop(), name="spectre_discovery_loop")
+    spawn_background_task(spectre_manager.start_discovery_loop(), name="spectre_discovery_loop")
     
     # 5. Запускаем мониторинг удаленного сервера, если включен в конфиге
     if settings.remote_monitor_enable:
-        asyncio.create_task(monitor_remote_server(), name="monitor_remote_server")
+        spawn_background_task(monitor_remote_server(), name="monitor_remote_server")
         from .remote.resources import monitor_remote_resources
-        asyncio.create_task(monitor_remote_resources(), name="monitor_remote_resources")
+        spawn_background_task(monitor_remote_resources(), name="monitor_remote_resources")
         logging.info("remote_server_monitoring_started")
         
     # 7. Запускаем фоновый планировщик автоматических бэкапов
-    asyncio.create_task(start_auto_backup_scheduler(), name="auto_backup_scheduler")
+    spawn_background_task(start_auto_backup_scheduler(), name="auto_backup_scheduler")
     
     # 8. Запускаем фоновый опрос аудит-логов панелей для перехвата и оповещения об IPS авто-блокировках
-    asyncio.create_task(monitor_panel_audit_logs(), name="monitor_panel_audit_logs")
+    spawn_background_task(monitor_panel_audit_logs(), name="monitor_panel_audit_logs")
     
     # 9. Запускаем фоновый мониторинг файлов 2fa.log панелей для мгновенного подтверждения 2FA
-    asyncio.create_task(monitor_panel_2fa_logs(), name="monitor_panel_2fa_logs")
+    spawn_background_task(monitor_panel_2fa_logs(), name="monitor_panel_2fa_logs")
     
     logging.info("all_lxc_monitoring_services_successfully_started_in")
 
@@ -69,6 +72,7 @@ async def start_auto_backup_scheduler():
     logging.info("backup_scheduler_background_backup_scheduler_started")
     last_backup_date = None
     
+    err_streak = 0
     while True:
         try:
             now = datetime.datetime.now()
@@ -82,11 +86,12 @@ async def start_auto_backup_scheduler():
                     if not panels:
                         logging.warning("backup_scheduler_no_panels_detected_for_backup")
                     else:
+                        import html
                         for panel in panels:
                             try:
                                 logging.info("backup_scheduler_creating_backup_for_panel", panel.name)
                                 success, res = await panel.request("GET", "/api/security/backup")
-                                if success and res.get("success") and "dump" in res:
+                                if success and isinstance(res, dict) and res.get("success") and "dump" in res:
                                     dump_data = res["dump"]
                                     file_bytes = dump_data.encode("utf-8")
                                     timestamp = int(datetime.datetime.now().timestamp())
@@ -101,22 +106,26 @@ async def start_auto_backup_scheduler():
                                             await bot.send_document(
                                                 admin_id,
                                                 document,
-                                                caption=f"📥 <b>Автоматический бэкап Spectre Panel</b>\nСервер: <code>{panel.name}</code>",
+                                                caption=get_spectre_auto_backup_caption(panel.name),
                                                 parse_mode="HTML"
                                             )
                                         except Exception as e:
                                             logging.error("failed_to_send_backup_to_admin", admin_id, e)
                                 else:
-                                    error_info = res.get("msg") or res.get("error") or "Неизвестная ошибка"
-                                    logging.error("backup_scheduler_failed_to_create_auto-backup_for", panel.name, error_info)
+                                    error_info = (res.get("msg") or res.get("error")) if isinstance(res, dict) else get_spectre_text("unknown_error")
+                                    logging.error("backup_scheduler_failed_to_create_auto-backup_for", panel.name, error_info or get_spectre_text("unknown_error"))
                             except Exception as panel_err:
                                 logging.error("backup_scheduler_error_backing_up_panel", panel.name, panel_err)
                                 
                     last_backup_date = current_date
+            err_streak = 0
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
+            err_streak += 1
             logging.error("backup_scheduler_exception_in_backup_scheduler", e)
             
-        await asyncio.sleep(60)
+        await asyncio.sleep(60 if err_streak == 0 else min(60 * (2 ** min(err_streak - 1, 3)), 300))
 
 
 async def monitor_panel_audit_logs():
@@ -138,6 +147,7 @@ async def monitor_panel_audit_logs():
         
     logging.info("audit_monitor_background_monitoring_of_panels_audit")
     traffic_update_counter = 0
+    err_streak = 0
     
     while True:
         try:
@@ -146,7 +156,7 @@ async def monitor_panel_audit_logs():
                 # При первом запуске инициализируем ID последнего лога, не пропуская свежие (за последние 120с)
                 if p_key not in last_log_ids:
                     success, res = await panel.get_audit_logs(limit=100)
-                    if success and res.get("success") and res.get("logs"):
+                    if success and isinstance(res, dict) and res.get("success") and res.get("logs"):
                         init_logs = res["logs"]
                         init_logs.sort(key=lambda x: x["id"])
                         import time
@@ -168,7 +178,7 @@ async def monitor_panel_audit_logs():
                 # Запрашиваем новые логи
                 try:
                     success, res = await panel.get_audit_logs(limit=100)
-                    if not success or not res.get("success"):
+                    if not success or not isinstance(res, dict) or not res.get("success"):
                         continue
                         
                     logs = res.get("logs", [])
@@ -227,9 +237,10 @@ async def monitor_panel_audit_logs():
                                 
                             msg = get_ips_autoblock_alert_audit(panel.name, email, details, time_str)
                             
-                            from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+                            from aiogram.types import InlineKeyboardMarkup
+                            from core.rich import build_inline_button
                             keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                                [InlineKeyboardButton(text="🔓 Разблокировать", callback_data=f"unban_tunnel:{email}")]
+                                [build_inline_button(get_spectre_text("btn_unban_audit"), callback_data=f"unban_tunnel:{email}", style="success")]
                             ])
                                    
                             # Отправляем алерт всем администраторам контроллера
@@ -254,11 +265,12 @@ async def monitor_panel_audit_logs():
                             msg = get_login_success_alert(panel.name, username, ip, details, time_str, geoip_info=geoip_info)
                                    
                             # Отправляем алерт всем администраторам контроллера
-                            from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+                            from aiogram.types import InlineKeyboardMarkup
+                            from core.rich import build_inline_button
                             kb = InlineKeyboardMarkup(inline_keyboard=[
                                 [
-                                    InlineKeyboardButton(text="❌ Сбросить сессию", callback_data=f"ctrl_term_sess:{p_key}:{username}:{ip}"),
-                                    InlineKeyboardButton(text="🔑 Сбросить пароль", callback_data=f"ctrl_reset_pwd:{p_key}:{username}")
+                                    build_inline_button(get_spectre_text("btn_ctrl_term_sess"), callback_data=f"ctrl_term_sess:{p_key}:{username}:{ip}", style="danger", emoji_key="cross"),
+                                    build_inline_button(get_spectre_text("btn_ctrl_reset_pwd"), callback_data=f"ctrl_reset_pwd:{p_key}:{username}", style="primary")
                                 ]
                             ])
                             try:
@@ -282,9 +294,15 @@ async def monitor_panel_audit_logs():
                     if new_max_id > prev_max_id:
                         last_log_ids[p_key] = new_max_id
                         await set_state("audit_log_last_ids", last_log_ids)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as panel_err:
                     logging.debug("audit_monitor_error_polling_panel", panel.name, panel_err)
+            err_streak = 0
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
+            err_streak += 1
             logging.error("audit_monitor_error_audit_logs_monitoring", e)
             
         traffic_update_counter += 1
@@ -293,10 +311,12 @@ async def monitor_panel_audit_logs():
             try:
                 from .hysteria_alerts import update_controller_active_cards_traffic
                 await update_controller_active_cards_traffic()
+            except asyncio.CancelledError:
+                raise
             except Exception as ex:
                 logging.error("audit_monitor_error_updating_traffic_of_active", ex)
                 
-        await asyncio.sleep(10)
+        await asyncio.sleep(10 if err_streak == 0 else min(10 * (2 ** min(err_streak - 1, 3)), 120))
 
 
 async def monitor_panel_2fa_logs():
@@ -344,10 +364,11 @@ async def monitor_panel_2fa_logs():
         geoip_info = await get_geoip_info(client_ip)
         msg_text = get_spectre_2fa_alert(panel.name, username, client_ip, time_str, geoip_info=geoip_info)
             
+        from core.rich import build_inline_button
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [
-                InlineKeyboardButton(text="✅ Да, разрешить", callback_data=f"tg_2fa_approve:{tg_token}"),
-                InlineKeyboardButton(text="❌ Заблокировать IP", callback_data=f"tg_2fa_block:{tg_token}")
+                build_inline_button(get_spectre_text("tg_2fa_approve_btn"), callback_data=f"tg_2fa_approve:{tg_token}", style="success"),
+                build_inline_button(get_spectre_text("tg_2fa_block_btn"), callback_data=f"tg_2fa_block:{tg_token}", style="danger", emoji_key="cross")
             ]
         ])
         
@@ -356,50 +377,70 @@ async def monitor_panel_2fa_logs():
         except Exception as e:
             logging.error("2fa_monitor_failed_to_send_2fa_alert", e)
 
-    while True:
-        try:
-            panels = spectre_manager.iter_panel_items()
-            current_keys = set()
-            
-            for p_key, panel in panels:
-                if not panel.env_path:
-                    continue
-                current_keys.add(p_key)
+    err_streak = 0
+    try:
+        while True:
+            try:
+                panels = spectre_manager.iter_panel_items()
+                current_keys = set()
                 
-                # Check if tailer task has ended/crashed, and clean it up to allow restart
-                if p_key in active_tailers:
-                    tailer = active_tailers[p_key]
-                    if tailer.task and tailer.task.done():
-                        logging.warning(f"[2FA Monitor] Tailer task for {p_key} was terminated. Removing from active tailers to restart.")
-                        active_tailers.pop(p_key)
-                
-                if p_key not in active_tailers:
-                    log_path = panel.env_path.replace(".env", "2fa.log")
+                for p_key, panel in panels:
+                    if not panel.env_path:
+                        continue
+                    current_keys.add(p_key)
                     
-                    if panel.source_type == "lxc":
-                        cmd = ["pct", "exec", str(panel.identifier), "--", "tail", "-F", "-n", "0", log_path]
-                        tailer = LogTailer(cmd, handle_2fa_line, panel)
-                        active_tailers[p_key] = tailer
-                        await tailer.start()
-                    elif panel.source_type == "vps":
-                        from modules.proxmox.monitor.remote.ssh import get_ssh_base_cmd
-                        server = settings.find_remote_server(panel.identifier)
-                        if server:
-                            ssh_base = get_ssh_base_cmd(server)
-                            cmd = ssh_base + ["tail", "-F", "-n", "0", log_path]
-                            tailer = LogTailer(cmd, handle_2fa_line, panel)
+                    # Check if tailer task has ended/crashed, and clean it up to allow restart
+                    if p_key in active_tailers:
+                        tailer = active_tailers[p_key]
+                        if tailer.task and tailer.task.done():
+                            logging.warning(f"[2FA Monitor] Tailer task for {p_key} was terminated. Removing from active tailers to restart.")
+                            active_tailers.pop(p_key)
+                    
+                    if p_key not in active_tailers:
+                        log_path = panel.env_path.replace(".env", "2fa.log")
+                        
+                        if panel.source_type == "lxc":
+                            from modules.proxmox.api import proxmox_manager
+                            pve_client = proxmox_manager.get_client(getattr(panel, "pve_host_id", None))
+                            base_cmd = ["pct", "exec", str(panel.identifier), "--", "tail", "-F", "-n", "0", log_path]
+                            if pve_client and not pve_client.is_local and pve_client.ssh_server:
+                                from core.remote_ssh import get_ssh_base_cmd
+                                cmd = get_ssh_base_cmd(pve_client.ssh_server) + base_cmd
+                                tailer = LogTailer(cmd, handle_2fa_line, panel, server=pve_client.ssh_server)
+                            else:
+                                tailer = LogTailer(base_cmd, handle_2fa_line, panel)
                             active_tailers[p_key] = tailer
                             await tailer.start()
-                            
-            for p_key in list(active_tailers.keys()):
-                if p_key not in current_keys:
-                    tailer = active_tailers.pop(p_key)
+                        elif panel.source_type == "vps":
+                            from modules.proxmox.monitor.remote.ssh import get_ssh_base_cmd
+                            server = settings.find_remote_server(panel.identifier)
+                            if server:
+                                ssh_base = get_ssh_base_cmd(server)
+                                cmd = ssh_base + ["tail", "-F", "-n", "0", log_path]
+                                tailer = LogTailer(cmd, handle_2fa_line, panel)
+                                active_tailers[p_key] = tailer
+                                await tailer.start()
+                                
+                for p_key in list(active_tailers.keys()):
+                    if p_key not in current_keys:
+                        tailer = active_tailers.pop(p_key)
+                        await tailer.stop()
+                err_streak = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                err_streak += 1
+                logging.error("2fa_monitor_error_2fa_log_monitoring", e)
+                
+            await asyncio.sleep(15 if err_streak == 0 else min(15 * (2 ** min(err_streak - 1, 3)), 120))
+    finally:
+        for p_key in list(active_tailers.keys()):
+            tailer = active_tailers.pop(p_key, None)
+            if tailer:
+                try:
                     await tailer.stop()
-                    
-        except Exception as e:
-            logging.error("2fa_monitor_error_2fa_log_monitoring", e)
-            
-        await asyncio.sleep(15)
+                except Exception:
+                    pass
 
 
 

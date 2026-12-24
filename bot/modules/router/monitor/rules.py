@@ -8,7 +8,7 @@ async def setup_router_logging_rules():
         logging.warning("router_ips_router_monitoring_is_disabled_in")
         return False
         
-    sensitive_ports = settings.get_sensitive_lxc_ports()
+    sensitive_ports = settings.get_router_sensitive_ports()
     ports_str = ",".join(str(p) for p in sensitive_ports)
     if not ports_str:
         return False
@@ -70,7 +70,7 @@ async def remove_router_logging_rules():
     if not settings.router_monitor_enable:
         return
         
-    sensitive_ports = settings.get_sensitive_lxc_ports()
+    sensitive_ports = settings.get_router_sensitive_ports()
     ports_str = ",".join(str(p) for p in sensitive_ports)
     if not ports_str:
         return
@@ -89,8 +89,16 @@ async def remove_router_logging_rules():
         await run_router_ssh_cmd(ipt_plain_f)
         await run_router_ssh_cmd(ipt_plain_i)
         
-        # Перезапуск файрвола для сброса nftables
-        await run_router_ssh_cmd(f"{path_prefix}/etc/init.d/firewall reload")
+        # Точечное удаление только правил логирования ROUTER-IPS (не сбрасывая активные блокировки firewall reload)
+        nft_del_cmd = (
+            f"{path_prefix}"
+            "for chain in forward input; do "
+            "nft -a list chain inet fw4 $chain 2>/dev/null | awk '/ROUTER-IPS: / {print $NF}' | while read -r h; do "
+            "[ -n \"$h\" ] && nft delete rule inet fw4 $chain handle \"$h\" 2>/dev/null; "
+            "done; "
+            "done; true"
+        )
+        await run_router_ssh_cmd(nft_del_cmd)
     else:
         ipt_del_f = f"{path_prefix}iptables -D FORWARD -p tcp -m multiport --dports {ports_str} -j LOG --log-prefix \"ROUTER-IPS: \""
         ipt_del_i = f"{path_prefix}iptables -D INPUT -p tcp -m multiport --dports {ports_str} -j LOG --log-prefix \"ROUTER-IPS: \""

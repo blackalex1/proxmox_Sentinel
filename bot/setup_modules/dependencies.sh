@@ -37,9 +37,21 @@ configure_auditd() {
     fi
 }
 
+_apply_install_proxy() {
+    if [ -n "${INSTALL_PROXY}" ]; then
+        print_lang "Используем установочный прокси: ${INSTALL_PROXY}" "Using installation proxy: ${INSTALL_PROXY}"
+        export HTTP_PROXY="${INSTALL_PROXY}"
+        export HTTPS_PROXY="${INSTALL_PROXY}"
+        export ALL_PROXY="${INSTALL_PROXY}"
+        export http_proxy="${INSTALL_PROXY}"
+        export https_proxy="${INSTALL_PROXY}"
+    fi
+}
+
 # Setup Python Venv and requirements
 setup_python_venv() {
     print_lang "\n${YELLOW}[2/5] Создание виртуального окружения (uv / venv)...${NC}" "\n${YELLOW}[2/5] Creating virtual environment (uv / venv)...${NC}"
+    _apply_install_proxy
 
     if [ -d "${SCRIPT_DIR}/venv" ]; then
         print_lang "Существующее окружение venv обнаружено. Пересоздаем..." "Existing venv environment detected. Re-creating..."
@@ -73,15 +85,7 @@ setup_python_venv() {
 
 install_python_requirements() {
     print_lang "\n${YELLOW}[3/5] Установка библиотек Python...${NC}" "\n${YELLOW}[3/5] Installing Python packages...${NC}"
-
-    if [ -n "${INSTALL_PROXY}" ]; then
-        print_lang "Запуск установки с прокси: ${INSTALL_PROXY}" "Running package install with proxy: ${INSTALL_PROXY}"
-        export HTTP_PROXY="${INSTALL_PROXY}"
-        export HTTPS_PROXY="${INSTALL_PROXY}"
-        export ALL_PROXY="${INSTALL_PROXY}"
-        export http_proxy="${INSTALL_PROXY}"
-        export https_proxy="${INSTALL_PROXY}"
-    fi
+    _apply_install_proxy
 
     UV_BIN=""
     for cand in "${HOME}/.local/bin/uv" "/root/.local/bin/uv" "$(command -v uv 2>/dev/null)"; do

@@ -5,12 +5,26 @@ import html
 from core.messages.i18n import _
 
 
+def get_ban_center_text(key: str, **kwargs) -> str:
+    """Возвращает локализованный текст или подпись кнопки Центра блокировок."""
+    return _("ban_center", key, **kwargs)
+
+
 def get_target_label(server_ip: str) -> str:
     """Возвращает локализованную метку целевого узла для Центра блокировок."""
     if server_ip == 'router':
         return _("whitelist", "router_node")
     elif server_ip == 'local':
         return _("whitelist", "pve_node")
+    elif isinstance(server_ip, str) and server_ip.startswith('pve@'):
+        host_id = server_ip[4:]
+        return f"{_('whitelist', 'pve_node')} ({host_id})"
+    elif isinstance(server_ip, str) and server_ip.startswith('lxc@'):
+        parts = server_ip.split('@', 2)
+        if len(parts) == 3:
+            return f"[{parts[1]}] LXC {parts[2]}"
+    elif isinstance(server_ip, str) and server_ip.startswith('lxc_'):
+        return f"LXC {server_ip[4:]}"
     return _("whitelist", "vps_node", ip=server_ip)
 
 
@@ -22,9 +36,7 @@ def get_ban_center_table(active_bans, banned_keys, banned_login_ips=None, banned
     rows.append('  </tr>')
     
     if not active_bans and not banned_keys and not banned_login_ips and not banned_panel_clients:
-        rows.append('  <tr>')
-        rows.append(f'    <td colspan="4" align="center"><i>{_("ban_center", "ban_center_empty")}</i></td>')
-        rows.append('  </tr>')
+        rows.append(f'  {_("ban_center", "ban_center_empty")}')
     else:
         if active_bans:
             rows.append('  <tr>')

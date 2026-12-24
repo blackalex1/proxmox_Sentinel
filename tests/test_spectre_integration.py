@@ -611,7 +611,8 @@ async def test_spectre_handlers_setup_slave(monkeypatch):
     with patch("builtins.open", mock_open()), \
          patch("aiohttp.ClientSession", return_value=mock_session), \
          patch("os.path.exists", return_value=True), \
-         patch("os.chmod", return_value=True):
+         patch("os.chmod", return_value=True), \
+         patch("os.replace", return_value=True):
          
         await cmd_setup_slave(mock_message)
         

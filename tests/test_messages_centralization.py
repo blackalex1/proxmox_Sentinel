@@ -6,18 +6,25 @@ from unittest.mock import AsyncMock, patch
 # Add bot to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'bot')))
 
-from core.messages.i18n import set_current_locale, get_current_locale, _
+from core.messages.i18n import set_current_locale, get_current_locale
 from core.messages import (
+    __all__ as MESSAGES_EXPORTS,
     ansible as msg_ansible,
     auth as msg_auth,
     ban_center as msg_ban_center,
+    history as msg_history,
+    keyboards as msg_keyboards,
     nodes as msg_nodes,
+    proxmox as msg_proxmox,
     resources as msg_resources,
     router as msg_router,
     spectre as msg_spectre,
     threats as msg_threats,
     traffic as msg_traffic,
     whitelist as msg_whitelist,
+    get_help_text,
+    get_main_menu_text,
+    get_welcome_message_text,
 )
 from core.sender import send_rich_message, edit_rich_message, send_rich_message_draft, send_alert_to_admins
 
@@ -89,14 +96,18 @@ def test_all_templates_russian_locale():
     assert "Панели Sentinel Panel" in status_tbl
 
     # Main Menu, Help & Welcome
-    from handlers.keyboards import get_main_menu_text, get_help_text
     main_menu = get_main_menu_text()
     assert "<table" in main_menu
     assert "Proxmox Sentinel" in main_menu
-    assert "Proxmox Sentinel" in _("keyboards", "welcome_message")
+    assert "Proxmox Sentinel" in get_welcome_message_text()
     help_msg = get_help_text()
     assert "<table" in help_msg
     assert "Proxmox Sentinel" in help_msg
+
+    # History, Proxmox & Keyboards facades
+    assert "История" in msg_history.get_history_select_empty_text()
+    assert "Proxmox" in msg_proxmox.get_proxmox_nodes_menu_text()
+    assert msg_keyboards.get_button_text("btn_back")
 
 
 def test_all_templates_english_locale():
@@ -150,14 +161,32 @@ def test_all_templates_english_locale():
     assert "Sentinel Panels" in status_tbl
 
     # Main Menu, Help & Welcome
-    from handlers.keyboards import get_main_menu_text, get_help_text
     main_menu = get_main_menu_text()
     assert "<table" in main_menu
     assert "Proxmox Sentinel" in main_menu
-    assert "Proxmox Sentinel" in _("keyboards", "welcome_message")
+    assert "Proxmox Sentinel" in get_welcome_message_text()
     help_msg = get_help_text()
     assert "<table" in help_msg
     assert "Proxmox Sentinel" in help_msg
+
+    # History, Proxmox & Keyboards facades
+    assert "History" in msg_history.get_history_select_empty_text()
+    assert "Proxmox" in msg_proxmox.get_proxmox_nodes_menu_text()
+    assert msg_keyboards.get_button_text("btn_back")
+
+
+def test_unified_messages_facade():
+    import core.messages as facade
+
+    expected_modules = {
+        "ansible", "auth", "ban_center", "history", "keyboards",
+        "nodes", "proxmox", "proxy", "resources", "router",
+        "spectre", "threats", "traffic", "whitelist",
+    }
+    for mod_name in expected_modules:
+        assert hasattr(facade, mod_name), f"В фасаде core.messages отсутствует подмодуль {mod_name}"
+    for symbol in MESSAGES_EXPORTS:
+        assert hasattr(facade, symbol), f"В фасаде core.messages отсутствует экспортируемый символ {symbol}"
 
 
 

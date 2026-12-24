@@ -12,8 +12,6 @@ from core.spectre_client.log_parser import (
     find_email_and_ip_in_xray_log,
     find_email_in_hysteria_log,
     find_client_ip_for_email_in_hysteria_log,
-    parse_xray_timestamp,
-    parse_hysteria_timestamp
 )
 from modules.proxmox.monitor.traffic.vpn import (
     find_real_vpn_client_ip,

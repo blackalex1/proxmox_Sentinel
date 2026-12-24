@@ -15,7 +15,8 @@ fetch_sentinel_core() {
         if bash "${FETCH_SCRIPT}" "${CORE_OPTS[@]}"; then
             print_lang "${GREEN}✓ Ядро sentinel-core готово к работе.${NC}" "${GREEN}✓ sentinel-core engine is ready.${NC}"
         else
-            print_lang "${YELLOW}⚠️ Предупреждение: Не удалось загрузить последнюю версию sentinel-core. Будет использована локальная версия/fallback.${NC}" "${YELLOW}⚠️ Warning: Failed to download latest sentinel-core. Local/fallback engine will be used.${NC}"
+            print_lang "${RED}✗ Ошибка: Не удалось загрузить sentinel-core.${NC}" "${RED}✗ Error: Failed to download sentinel-core.${NC}"
+            return 1
         fi
     else
         print_lang "${YELLOW}⚠️ Скрипт fetch_core.sh не найден по пути ${FETCH_SCRIPT}.${NC}" "${YELLOW}⚠️ fetch_core.sh script not found at ${FETCH_SCRIPT}.${NC}"

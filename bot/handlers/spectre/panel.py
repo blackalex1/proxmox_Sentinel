@@ -4,13 +4,19 @@ import html
 import asyncio
 import os
 import json
+from typing import Optional
 from urllib.parse import urlparse
 from aiogram import Router, types, F
 from aiogram.filters.command import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, WebAppInfo
+from aiogram.types import InlineKeyboardMarkup, CallbackQuery, WebAppInfo
 
 from core.spectre_client import spectre_manager
-from core.messages.i18n import _
+from core.env_utils import atomic_write_json
+from core.messages.keyboards import get_button_text
+from core.messages.spectre import get_spectre_client_profile_card, get_spectre_text
+from core.navigation import build_inline_nav_rows, build_inline_pagination_row
+from core.rich import build_inline_button
+from core.sender import safe_callback_answer, safe_edit_text
 
 router = Router(name="spectre_panel_router")
 
@@ -21,7 +27,7 @@ async def cmd_panel(message: types.Message):
     """
     items = spectre_manager.iter_panel_items()
     if not items:
-        await message.reply(_("spectre", "panel_not_found_err"))
+        await message.reply(get_spectre_text("panel_not_found_err"))
         return
         
     if len(items) == 1:
@@ -34,29 +40,29 @@ async def cmd_panel(message: types.Message):
             port_str = f":{parsed.port}" if parsed.port and parsed.port not in (80, 443) else ""
             webapp_url = f"https://{domain}{port_str}/{panel.secret_path}/"
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=_("spectre", "open_panel_btn", name=panel.name), web_app=WebAppInfo(url=webapp_url))],
+            [build_inline_button(get_spectre_text("open_panel_btn", name=panel.name), web_app=WebAppInfo(url=webapp_url), style="primary")],
             [
-                InlineKeyboardButton(text=_("spectre", "clients_list_btn"), callback_data=f"spectre_clients:{panel_key}:0"),
-                InlineKeyboardButton(text=_("spectre", "status_btn"), callback_data=f"spectre_status:{panel_key}")
+                build_inline_button(get_spectre_text("clients_list_btn"), callback_data=f"spectre_clients:{panel_key}:0", style="primary"),
+                build_inline_button(get_spectre_text("status_btn"), callback_data=f"spectre_status:{panel_key}", emoji_key="gear"),
             ],
             [
-                InlineKeyboardButton(text=_("spectre", "add_slave_btn"), callback_data=f"spectre_add_slave:{panel_key}"),
-                InlineKeyboardButton(text=_("spectre", "add_master_btn"), callback_data="spectre_add_master")
-            ]
+                build_inline_button(get_spectre_text("add_slave_btn"), callback_data=f"spectre_add_slave:{panel_key}", style="success"),
+                build_inline_button(get_spectre_text("add_master_btn"), callback_data="spectre_add_master", style="success"),
+            ],
         ])
         await message.reply(
-            _("spectre", "spectre_panel_title", name=panel.name),
+            get_spectre_text("spectre_panel_title", name=panel.name),
             reply_markup=kb,
             parse_mode="HTML"
         )
     else:
         buttons = []
         for p_key, p in items:
-            buttons.append([InlineKeyboardButton(text=f"📱 {p.name}", callback_data=f"spectre_menu:{p_key}")])
-        buttons.append([InlineKeyboardButton(text=_("spectre", "add_master_node_btn"), callback_data="spectre_add_master")])
+            buttons.append([build_inline_button(f"📱 {p.name}", callback_data=f"spectre_menu:{p_key}")])
+        buttons.append([build_inline_button(get_spectre_text("add_master_node_btn"), callback_data="spectre_add_master", style="success")])
         kb = InlineKeyboardMarkup(inline_keyboard=buttons)
         await message.reply(
-            _("spectre", "select_panel_title"),
+            get_spectre_text("select_panel_title"),
             reply_markup=kb,
             parse_mode="HTML"
         )
@@ -66,7 +72,7 @@ async def cb_spectre_menu(callback: CallbackQuery):
     panel_key = callback.data.split(":", 1)[1]
     panel = spectre_manager.get_panel(panel_key)
     if not panel:
-        await callback.answer(_("spectre", "panel_not_found"), show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("panel_not_found"), show_alert=True)
         return
         
     webapp_url = f"{panel.url}/{panel.secret_path}/"
@@ -77,61 +83,61 @@ async def cb_spectre_menu(callback: CallbackQuery):
         port_str = f":{parsed.port}" if parsed.port and parsed.port not in (80, 443) else ""
         webapp_url = f"https://{domain}{port_str}/{panel.secret_path}/"
     menu_buttons = [
-        [InlineKeyboardButton(text=_("spectre", "open_webapp_btn"), web_app=WebAppInfo(url=webapp_url))],
+        [build_inline_button(get_spectre_text("open_webapp_btn"), web_app=WebAppInfo(url=webapp_url), style="primary")],
         [
-            InlineKeyboardButton(text=_("spectre", "status_btn"), callback_data=f"spectre_status:{panel_key}"),
-            InlineKeyboardButton(text=_("spectre", "audit_logs_btn"), callback_data=f"spectre_audit:{panel_key}")
+            build_inline_button(get_spectre_text("status_btn"), callback_data=f"spectre_status:{panel_key}", emoji_key="gear"),
+            build_inline_button(get_spectre_text("audit_logs_btn"), callback_data=f"spectre_audit:{panel_key}"),
         ],
         [
-            InlineKeyboardButton(text=_("spectre", "clients_list_btn"), callback_data=f"spectre_clients:{panel_key}:0"),
-            InlineKeyboardButton(text=_("spectre", "backup_btn"), callback_data=f"spectre_backup:{panel_key}")
-        ]
+            build_inline_button(get_spectre_text("clients_list_btn"), callback_data=f"spectre_clients:{panel_key}:0", style="primary"),
+            build_inline_button(get_spectre_text("backup_btn"), callback_data=f"spectre_backup:{panel_key}"),
+        ],
     ]
     
     if panel.source_type == 'vps':
         menu_buttons.append([
-            InlineKeyboardButton(text=_("spectre", "vps_logs_btn"), callback_data=f"vps_auth_{panel.identifier}")
+            build_inline_button(get_spectre_text("vps_logs_btn"), callback_data=f"vps_auth_{panel.identifier}", emoji_key="lock")
         ])
         
     menu_buttons.append([
-        InlineKeyboardButton(text=_("spectre", "add_slave_btn"), callback_data=f"spectre_add_slave:{panel_key}"),
-        InlineKeyboardButton(text=_("spectre", "back_to_list_btn"), callback_data="spectre_list")
+        build_inline_button(get_spectre_text("add_slave_btn"), callback_data=f"spectre_add_slave:{panel_key}", style="success"),
+        build_inline_button(get_spectre_text("back_to_list_btn"), callback_data="spectre_list"),
     ])
     
     kb = InlineKeyboardMarkup(inline_keyboard=menu_buttons)
-    await callback.message.edit_text(
-        _("spectre", "manage_panel_title", name=panel.name),
+    await safe_edit_text(
+        callback.message,
+        get_spectre_text("manage_panel_title", name=panel.name),
         reply_markup=kb,
-        parse_mode="HTML"
     )
-    await callback.answer()
+    await safe_callback_answer(callback)
 
 @router.callback_query(F.data == "spectre_list")
 async def cb_spectre_list(callback: CallbackQuery):
     buttons = []
     for p_key, p in spectre_manager.iter_panel_items():
-        buttons.append([InlineKeyboardButton(text=f"📱 {p.name}", callback_data=f"spectre_menu:{p_key}")])
-    buttons.append([InlineKeyboardButton(text=_("spectre", "add_master_node_btn"), callback_data="spectre_add_master")])
-    buttons.append([InlineKeyboardButton(text=_("keyboards", "btn_back_to_menu"), callback_data="main_menu")])
+        buttons.append([build_inline_button(f"📱 {p.name}", callback_data=f"spectre_menu:{p_key}")])
+    buttons.append([build_inline_button(get_spectre_text("add_master_node_btn"), callback_data="spectre_add_master", style="success")])
+    buttons.extend(build_inline_nav_rows())
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-    await callback.message.edit_text(
-        _("spectre", "select_panel_title"),
+    await safe_edit_text(
+        callback.message,
+        get_spectre_text("select_panel_title"),
         reply_markup=kb,
-        parse_mode="HTML"
     )
-    await callback.answer()
+    await safe_callback_answer(callback)
 
 @router.callback_query(F.data.startswith("spectre_add_slave:"))
 async def cb_add_slave(callback: CallbackQuery):
     panel_key = callback.data.split(":", 1)[1]
     panel = spectre_manager.get_panel(panel_key)
     if not panel:
-        await callback.answer(_("spectre", "panel_not_found"), show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("panel_not_found"), show_alert=True)
         return
         
-    await callback.message.edit_text(
-        _("spectre", "generating_join_code", name=panel.name),
-        parse_mode="HTML"
+    await safe_edit_text(
+        callback.message,
+        get_spectre_text("generating_join_code", name=panel.name),
     )
     
     # Запрос join-code с Мастер-панели
@@ -148,8 +154,8 @@ async def cb_add_slave(callback: CallbackQuery):
             if panel.secret_path:
                 master_url += f"/{panel.secret_path}"
             
-        msg = _(
-            "spectre", "add_slave_title",
+        msg = get_spectre_text(
+            "add_slave_title",
             name=panel.name,
             join_code=join_code,
             expiry_str=expiry_str,
@@ -158,32 +164,32 @@ async def cb_add_slave(callback: CallbackQuery):
         
         back_data = f"spectre_menu:{panel_key}" if spectre_manager.panel_count() > 1 else "spectre_list"
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=_("spectre", "back_btn"), callback_data=back_data)]
+            [build_inline_button(get_spectre_text("back_btn"), callback_data=back_data)]
         ])
-        await callback.message.edit_text(msg, reply_markup=kb, parse_mode="HTML")
+        await safe_edit_text(callback.message, msg, reply_markup=kb)
     else:
-        error_info = res.get("msg") or res.get("error") or "Unknown error"
+        error_info = res.get("msg") or res.get("error") or get_spectre_text("unknown_error")
         back_data = f"spectre_menu:{panel_key}" if spectre_manager.panel_count() > 1 else "spectre_list"
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=_("spectre", "back_btn"), callback_data=back_data)]
+            [build_inline_button(get_spectre_text("back_btn"), callback_data=back_data)]
         ])
-        await callback.message.edit_text(
-            _("spectre", "generating_error", name=panel.name, error_info=error_info),
+        await safe_edit_text(
+            callback.message,
+            get_spectre_text("generating_error", name=panel.name, error_info=error_info),
             reply_markup=kb,
-            parse_mode="HTML"
         )
         
-    await callback.answer()
+    await safe_callback_answer(callback)
 
 @router.callback_query(F.data == "spectre_add_master")
 async def cb_add_master(callback: CallbackQuery):
-    msg = _("spectre", "add_master_title")
+    msg = get_spectre_text("add_master_title")
     back_data = "spectre_list"
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=_("spectre", "back_btn"), callback_data=back_data)]
+        [build_inline_button(get_spectre_text("back_btn"), callback_data=back_data)]
     ])
-    await callback.message.edit_text(msg, reply_markup=kb, parse_mode="HTML")
-    await callback.answer()
+    await safe_edit_text(callback.message, msg, reply_markup=kb)
+    await safe_callback_answer(callback)
 
 @router.message(Command("setup_slave"))
 async def cmd_setup_slave(message: types.Message):
@@ -194,7 +200,7 @@ async def cmd_setup_slave(message: types.Message):
     args = message.text.split(maxsplit=2)
     if len(args) < 3:
         await message.reply(
-            _("spectre", "setup_slave_help"),
+            get_spectre_text("setup_slave_help"),
             parse_mode="HTML"
         )
         return
@@ -202,7 +208,7 @@ async def cmd_setup_slave(message: types.Message):
     master_url = args[1].strip()
     join_code = args[2].strip()
     
-    status_msg = await message.reply(_("spectre", "setup_slave_init"))
+    status_msg = await message.reply(get_spectre_text("setup_slave_init"))
     
     try:
         from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -226,7 +232,7 @@ async def cmd_setup_slave(message: types.Message):
                 if response.status != 200:
                     text = await response.text()
                     await status_msg.edit_text(
-                        _("spectre", "setup_slave_rejected", status=response.status, error_info=text[:200])
+                        get_spectre_text("setup_slave_rejected", status=response.status, error_info=text[:200])
                     )
                     return
                     
@@ -268,20 +274,16 @@ async def cmd_setup_slave(message: types.Message):
             "public_key": pub_hex
         }
         
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=4)
+        atomic_write_json(config_path, config, indent=4, ensure_ascii=True, mode=0o600)
             
-        try:
-            os.chmod(config_path, 0o600)
-        except Exception:
-            pass
-            
-        await status_msg.edit_text(
-            _("spectre", "setup_slave_success", node_id=data["node_id"], config_path=config_path)
+        await safe_edit_text(
+            status_msg,
+            get_spectre_text("setup_slave_success", node_id=data["node_id"], config_path=config_path),
+            parse_mode=None,
         )
     except Exception as e:
         logging.error(f"Error in setup_slave handler: {e}")
-        await status_msg.edit_text(_("spectre", "setup_slave_error", error_info=str(e)))
+        await safe_edit_text(status_msg, get_spectre_text("setup_slave_error", error_info=str(e)), parse_mode=None)
 
 
 @router.callback_query(F.data.startswith("ctrl_term_sess:"))
@@ -295,25 +297,25 @@ async def cb_ctrl_term_sess(callback: CallbackQuery):
         if len(parts) >= 3:
             p_key, username, ip = parts[0], parts[1], parts[2]
         else:
-            await callback.answer(_("spectre", "data_format_err"), show_alert=True)
+            await safe_callback_answer(callback, get_spectre_text("data_format_err"), show_alert=True)
             return
     else:
         if ":" in rem:
             username, ip = rem.split(":", 1)
         else:
-            await callback.answer(_("spectre", "data_format_err"), show_alert=True)
+            await safe_callback_answer(callback, get_spectre_text("data_format_err"), show_alert=True)
             return
 
     panel = spectre_manager.get_panel(p_key)
     if not panel:
-        await callback.answer(_("spectre", "panel_not_found_or_disabled"), show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("panel_not_found_or_disabled"), show_alert=True)
         return
 
     try:
         # 1. Получаем список сессий
         success, res = await panel.request("GET", "/api/security/sessions")
         if not success or not res.get("success"):
-            await callback.answer(_("spectre", "sessions_fetch_err"), show_alert=True)
+            await safe_callback_answer(callback, get_spectre_text("sessions_fetch_err"), show_alert=True)
             return
 
         sessions = res.get("sessions", [])
@@ -326,13 +328,16 @@ async def cb_ctrl_term_sess(callback: CallbackQuery):
                     terminated += 1
 
         if terminated > 0:
-            await callback.message.edit_text(callback.message.html_text + _("spectre", "sessions_terminated", username=username, ip=ip, terminated=terminated), parse_mode="HTML")
-            await callback.answer(_("spectre", "sessions_terminated_alert"), show_alert=False)
+            await safe_edit_text(
+                callback.message,
+                callback.message.html_text + get_spectre_text("sessions_terminated", username=username, ip=ip, terminated=terminated),
+            )
+            await safe_callback_answer(callback, get_spectre_text("sessions_terminated_alert"), show_alert=False)
         else:
-            await callback.answer(_("spectre", "no_active_sessions_err"), show_alert=True)
+            await safe_callback_answer(callback, get_spectre_text("no_active_sessions_err"), show_alert=True)
     except Exception as e:
         logging.error(f"Error terminating session via controller callback: {e}")
-        await callback.answer(_("spectre", "error_alert", error=str(e)), show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("error_alert", error=str(e)), show_alert=True)
 
 
 @router.callback_query(F.data.startswith("ctrl_reset_pwd:"))
@@ -345,78 +350,33 @@ async def cb_ctrl_reset_pwd(callback: CallbackQuery):
         if ":" in raw:
             p_key, username = raw.rsplit(":", 1)
         else:
-            await callback.answer(_("spectre", "data_format_err"), show_alert=True)
+            await safe_callback_answer(callback, get_spectre_text("data_format_err"), show_alert=True)
             return
 
     panel = spectre_manager.get_panel(p_key)
     if not panel:
-        await callback.answer(_("spectre", "panel_not_found_or_disabled"), show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("panel_not_found_or_disabled"), show_alert=True)
         return
 
     try:
-        import secrets
-        import string
-
-        # Генерируем надежный новый пароль
-        alphabet = string.ascii_letters + string.digits + "!@#$%&*+?="
-        new_pwd = "".join(secrets.choice(alphabet) for _ in range(16))
-
-        # Выполняем смену пароля через shell/docker exec/pct exec на VPS или LXC
-        success = False
-        error_msg = ""
-        
-        # Подготавливаем Python однострочник для выполнения внутри контейнера spectre-panel с безопасной сериализацией
-        import json
-        u_json = json.dumps(username)
-        p_json = json.dumps(new_pwd)
-        py_cmd = f"from backend.database.crud.auth import update_admin_password; import sys; sys.exit(0 if update_admin_password({u_json}, {p_json}) else 1)"
-        docker_cmd = ["docker", "exec", "spectre-panel", "python", "-c", py_cmd]
-
-        if panel.source_type == "lxc":
-            # На Proxmox LXC: pct exec <vmid> -- docker exec spectre-panel python -c "..."
-            vmid = panel.identifier
-            full_cmd = ["pct", "exec", str(vmid), "--"] + docker_cmd
-            proc = await asyncio.create_subprocess_exec(
-                *full_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await proc.communicate()
-            if proc.returncode == 0:
-                success = True
-            else:
-                error_msg = stderr.decode('utf-8', errors='ignore').strip() or f"exit code {proc.returncode}"
-                
-        elif panel.source_type == "vps":
-            # На удаленном VPS: выполняем по SSH
-            from core.remote_ssh import run_remote_ssh_cmd
-            # Нам нужен конфиг сервера для SSH подключения. Найдем его в настройках по IP
-            from core.config import settings
-            server_cfg = settings.find_remote_server(panel.identifier)
-            
-            if not server_cfg:
-                await callback.answer(_("spectre", "panel_not_found_or_disabled"), show_alert=True)
-                return
-                
-            ssh_ok, stdout, stderr = await run_remote_ssh_cmd(server_cfg, docker_cmd)
-            if ssh_ok:
-                success = True
-            else:
-                error_msg = stderr.strip() or "SSH execution failed"
-        else:
-            # Ручные/мануальные панели, у нас нет прямого доступа к шеллу ноды
-            await callback.answer(_("spectre", "reset_pwd_manual_unsupported"), show_alert=True)
+        status, new_pwd, error_msg = await spectre_manager.reset_panel_admin_password(panel, username)
+        if status == "not_found":
+            await safe_callback_answer(callback, get_spectre_text("panel_not_found_or_disabled"), show_alert=True)
             return
-
-        if success:
-            await callback.message.edit_text(callback.message.html_text + _("spectre", "reset_pwd_success", username=username, new_pwd=new_pwd), parse_mode="HTML")
-            await callback.answer(_("spectre", "reset_pwd_success_alert"), show_alert=False)
+        if status == "unsupported":
+            await safe_callback_answer(callback, get_spectre_text("reset_pwd_manual_unsupported"), show_alert=True)
+            return
+        if status == "ok" and new_pwd:
+            await safe_edit_text(
+                callback.message,
+                callback.message.html_text + get_spectre_text("reset_pwd_success", username=username, new_pwd=new_pwd),
+            )
+            await safe_callback_answer(callback, get_spectre_text("reset_pwd_success_alert"), show_alert=False)
         else:
-            await callback.answer(_("spectre", "reset_pwd_failed", error_info=error_msg), show_alert=True)
-            
+            await safe_callback_answer(callback, get_spectre_text("reset_pwd_failed", error_info=error_msg), show_alert=True)
     except Exception as e:
         logging.error(f"Error resetting password via controller callback: {e}")
-        await callback.answer(_("spectre", "error_alert", error=str(e)), show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("error_alert", error=str(e)), show_alert=True)
 
 
 # --- Управление клиентами и просмотр статистики ---
@@ -436,33 +396,33 @@ async def cb_spectre_clients(callback: CallbackQuery):
         
     panel = spectre_manager.get_panel(panel_key)
     if not panel:
-        await callback.answer(_("spectre", "panel_not_found"), show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("panel_not_found"), show_alert=True)
         return
         
-    await callback.message.edit_text(_("spectre", "loading_clients", name=panel.name), parse_mode="HTML")
+    await safe_edit_text(callback.message, get_spectre_text("loading_clients", name=panel.name))
     
     success, res = await panel.request("GET", "/api/security/search-client", params={"key": ""})
     if not success or not res.get("success"):
-        await callback.message.edit_text(
-            _("spectre", "load_clients_err", name=panel.name),
-            parse_mode="HTML",
+        await safe_edit_text(
+            callback.message,
+            get_spectre_text("load_clients_err", name=panel.name),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=_("spectre", "back_btn"), callback_data=f"spectre_menu:{panel_key}")]
-            ])
+                [build_inline_button(get_spectre_text("back_btn"), callback_data=f"spectre_menu:{panel_key}")]
+            ]),
         )
-        await callback.answer()
+        await safe_callback_answer(callback)
         return
         
     clients = res.get("clients", [])
     if not clients:
-        await callback.message.edit_text(
-            _("spectre", "clients_list_empty", name=panel.name),
-            parse_mode="HTML",
+        await safe_edit_text(
+            callback.message,
+            get_spectre_text("clients_list_empty", name=panel.name),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=_("spectre", "back_btn"), callback_data=f"spectre_menu:{panel_key}")]
-            ])
+                [build_inline_button(get_spectre_text("back_btn"), callback_data=f"spectre_menu:{panel_key}")]
+            ]),
         )
-        await callback.answer()
+        await safe_callback_answer(callback)
         return
         
     # Сортируем клиентов по email для удобства
@@ -497,125 +457,141 @@ async def cb_spectre_clients(callback: CallbackQuery):
         # Определяем статус-иконку для кнопки
         if client_info.get("enable") != 1:
             status_icon = "🔴"
+            status_emoji_key = "red"
         elif email in online_list:
             status_icon = "🟢"
+            status_emoji_key = "green"
         else:
             status_icon = "⚪"
-            
-        buttons.append([InlineKeyboardButton(
-            text=f"{status_icon} {email}", 
-            callback_data=f"spectre_client_view:{panel_key}:{email}"
+            status_emoji_key = None
+
+        buttons.append([build_inline_button(
+            f"{status_icon} {email}",
+            callback_data=f"spectre_client_view:{panel_key}:{email}",
+            emoji_key=status_emoji_key,
         )])
-        
-    nav_row = []
-    if page > 0:
-        nav_row.append(InlineKeyboardButton(text=_("spectre", "nav_back"), callback_data=f"spectre_clients:{panel_key}:{page - 1}"))
-    else:
-        nav_row.append(InlineKeyboardButton(text=_("spectre", "nav_start"), callback_data="noop"))
-        
-    nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
-    
-    if page < total_pages - 1:
-        nav_row.append(InlineKeyboardButton(text=_("spectre", "nav_forward"), callback_data=f"spectre_clients:{panel_key}:{page + 1}"))
-    else:
-        nav_row.append(InlineKeyboardButton(text=_("spectre", "nav_end"), callback_data="noop"))
-        
-    buttons.append(nav_row)
-    buttons.append([InlineKeyboardButton(text=_("spectre", "back_to_menu_btn"), callback_data=f"spectre_menu:{panel_key}")])
+
+    nav_row = build_inline_pagination_row(
+        page,
+        total_pages,
+        lambda p: f"spectre_clients:{panel_key}:{p}",
+        page_label=f"{page + 1}/{total_pages}",
+        prev_label=get_spectre_text("nav_back"),
+        next_label=get_spectre_text("nav_forward"),
+    )
+    if nav_row:
+        buttons.append(nav_row)
+    buttons.append([build_inline_button(get_spectre_text("back_to_menu_btn"), callback_data=f"spectre_menu:{panel_key}")])
     
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-    await callback.message.edit_text(
-        _("spectre", "clients_list_title", name=panel.name, total_clients=total_clients),
-        parse_mode="HTML",
-        reply_markup=kb
+    await safe_edit_text(
+        callback.message,
+        get_spectre_text("clients_list_title", name=panel.name, total_clients=total_clients),
+        reply_markup=kb,
     )
-    await callback.answer()
+    await safe_callback_answer(callback)
 
-@router.callback_query(F.data.startswith("spectre_client_view:"))
-async def cb_spectre_client_view(callback: CallbackQuery):
-    raw = callback.data.removeprefix("spectre_client_view:")
-    panel_key, email = spectre_manager.find_panel_by_prefix(raw)
-    if not panel_key:
-        if ":" in raw:
-            panel_key, email = raw.rsplit(":", 1)
-        else:
-            panel_key, email = raw, ""
-    
+async def render_spectre_client_view(chat_id: int, message_id: int, panel_key: str, email: str) -> tuple[bool, str | None]:
+    """Отрисовывает карточку клиента Spectre без мутации CallbackQuery."""
     panel = spectre_manager.get_panel(panel_key)
     if not panel:
-        await callback.answer(_("spectre", "panel_not_found"), show_alert=True)
-        return
-        
-    # Попробуем сначала получить текущие данные о клиенте через API панели
+        return False, get_spectre_text("panel_not_found")
+
     success, res = await panel.request("GET", "/api/security/search-client", params={"key": email})
-    if not success or not res.get("success") or not res.get("clients"):
-        await callback.message.edit_text(
-            _("spectre", "client_not_found_err", email=email),
+    if not success or not isinstance(res, dict) or not res.get("success") or not res.get("clients"):
+        from core.sender import edit_rich_message
+        await edit_rich_message(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=get_spectre_text("client_not_found_err", email=html.escape(email)),
+            parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=_("spectre", "back_to_list_btn"), callback_data=f"spectre_clients:{panel_key}:0")]
+                [build_inline_button(get_spectre_text("back_to_list_btn"), callback_data=f"spectre_clients:{panel_key}:0")]
             ])
         )
-        await callback.answer()
-        return
-        
+        return True, None
+
     item = res["clients"][0]
     c = item.get("client") if isinstance(item, dict) and "client" in item else item
-    up_gb = c["up"] / (1024**3)
-    down_gb = c["down"] / (1024**3)
-    total_gb = c["total"] / (1024**3) if c["total"] > 0 else _("spectre", "no_limit")
-    total_gb_str = f"{total_gb:.2f} GB" if isinstance(total_gb, float) else total_gb
-    
-    # Запрашиваем онлайн статус через API панели
+
     is_online = False
     try:
         success_online, online_res = await panel.request("POST", "/panel/api/clients/onlines")
-        if success_online and online_res.get("success"):
+        if success_online and isinstance(online_res, dict) and online_res.get("success"):
             online_list = online_res.get("obj", [])
             if email in online_list:
                 is_online = True
     except Exception as e:
         logging.error(f"Error checking online status for {email}: {e}")
-        
+
     if c.get("enable") == 1:
-        status_str = _("spectre", "status_online") if is_online else _("spectre", "status_offline")
-        action_btn = InlineKeyboardButton(text=_("spectre", "btn_ban_client"), callback_data=f"spectre_client_act:{panel_key}:{email}:ban")
+        action_btn = build_inline_button(
+            get_spectre_text("btn_ban_client"),
+            callback_data=f"spectre_client_act:{panel_key}:{email}:ban",
+            style="danger",
+        )
     else:
-        reason = c.get('block_reason') or _("spectre", "blocked_by_admin")
-        status_str = _("spectre", "status_blocked", reason=reason)
-        action_btn = InlineKeyboardButton(text=_("spectre", "btn_unban_client"), callback_data=f"spectre_client_act:{panel_key}:{email}:unban")
-        
-    exp_str = _("spectre", "expiry_never")
-    if c.get("expiry_time", 0) > 0:
-        dt = datetime.datetime.fromtimestamp(c["expiry_time"] / 1000)
-        exp_str = dt.strftime("%Y-%m-%d %H:%M:%S")
-        
-    # Формируем GFM Markdown Rich-таблицу для карточки клиента
-    msg = _(
-        "spectre", "client_profile_card",
-        email=email, panel_name=panel.name, down_gb=down_gb, up_gb=up_gb, total_gb_str=total_gb_str, exp_str=exp_str, status_str=status_str
-    )
-    
+        action_btn = build_inline_button(
+            get_spectre_text("btn_unban_client"),
+            callback_data=f"spectre_client_act:{panel_key}:{email}:unban",
+            emoji_key="green",
+            style="success",
+        )
+
+    msg = get_spectre_client_profile_card(panel.name, email, c, is_online=is_online)
+
+    from handlers.history import _encode_history_cb
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=_("spectre", "btn_conn_history"), callback_data=f"vpn_hist:{email}:0")],
+        [build_inline_button(get_spectre_text("btn_conn_history"), callback_data=_encode_history_cb(email, 0), emoji_key="chart", style="primary")],
         [action_btn],
-        [InlineKeyboardButton(text=_("spectre", "back_to_list_btn"), callback_data=f"spectre_clients:{panel_key}:0")]
+        [build_inline_button(get_spectre_text("back_to_list_btn"), callback_data=f"spectre_clients:{panel_key}:0")],
     ])
-    
+
     from core.sender import edit_rich_message
     await edit_rich_message(
-        chat_id=callback.message.chat.id,
-        message_id=callback.message.message_id,
+        chat_id=chat_id,
+        message_id=message_id,
         text=msg,
-        parse_mode="markdown",
+        parse_mode="HTML",
         reply_markup=kb
     )
-    await callback.answer()
+    return True, None
+
+
+@router.callback_query(F.data.startswith("spectre_client_view:"))
+async def cb_spectre_client_view(
+    callback: CallbackQuery,
+    panel_key: Optional[str] = None,
+    email: Optional[str] = None,
+    answer_callback: bool = True,
+):
+    if panel_key is None or email is None:
+        raw = callback.data.removeprefix("spectre_client_view:")
+        panel_key, email = spectre_manager.find_panel_by_prefix(raw)
+        if not panel_key:
+            if ":" in raw:
+                panel_key, email = raw.rsplit(":", 1)
+            else:
+                panel_key, email = raw, ""
+
+    ok, err_msg = await render_spectre_client_view(
+        callback.message.chat.id,
+        callback.message.message_id,
+        panel_key,
+        email,
+    )
+    if answer_callback:
+        if not ok and err_msg:
+            await safe_callback_answer(callback, err_msg, show_alert=True)
+        else:
+            await safe_callback_answer(callback)
+
 
 @router.callback_query(F.data.startswith("spectre_client_act:"))
 async def cb_spectre_client_act(callback: CallbackQuery):
     raw = callback.data.removeprefix("spectre_client_act:")
     if ":" not in raw:
-        await callback.answer(_("spectre", "data_format_err"), show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("data_format_err"), show_alert=True)
         return
     rest, action = raw.rsplit(":", 1)
     panel_key, email = spectre_manager.find_panel_by_prefix(rest)
@@ -624,27 +600,26 @@ async def cb_spectre_client_act(callback: CallbackQuery):
             panel_key, email = rest.rsplit(":", 1)
         else:
             panel_key, email = rest, ""
-    
+
     panel = spectre_manager.get_panel(panel_key)
     if not panel:
-        await callback.answer(_("spectre", "panel_not_found"), show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("panel_not_found"), show_alert=True)
         return
-        
+
     if action == "ban":
         success, res = await panel.request("POST", "/api/security/disable-client", data={"email": email})
-        success_msg = _("spectre", "act_banned_success")
+        success_msg = get_spectre_text("act_banned_success")
     else:
         success, res = await panel.request("POST", "/api/security/enable-client", data={"email": email})
-        success_msg = _("spectre", "act_unbanned_success")
-        
-    ok = success and res.get("success", False)
-    desc = res.get("msg", _("spectre", "act_panel_error") if not ok else "OK")
-    
+        success_msg = get_spectre_text("act_unbanned_success")
+
+    ok = success and isinstance(res, dict) and res.get("success", False)
+    desc = (res.get("msg") if isinstance(res, dict) else None) or (get_spectre_text("act_panel_error") if not ok else "OK")
+
     if ok:
-        await callback.answer(_("spectre", "act_success_alert", success_msg=success_msg), show_alert=True)
+        await safe_callback_answer(callback, get_spectre_text("act_success_alert", success_msg=success_msg), show_alert=True)
     else:
-        await callback.answer(_("spectre", "act_failed_alert", desc=desc), show_alert=True)
-        
-    # Возвращаемся в просмотр клиента
-    callback.data = f"spectre_client_view:{panel_key}:{email}"
-    await cb_spectre_client_view(callback)
+        await safe_callback_answer(callback, get_spectre_text("act_failed_alert", desc=desc), show_alert=True)
+
+    # Обновляем карточку клиента без мутации callback.data и без второго callback.answer()
+    await cb_spectre_client_view(callback, panel_key=panel_key, email=email, answer_callback=False)

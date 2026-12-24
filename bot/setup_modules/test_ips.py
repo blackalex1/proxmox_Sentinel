@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 from setup_modules.utils import (
     RED, GREEN, YELLOW, BLUE, CYAN, NC,
     print_header, print_success, print_warning, print_error, print_info,
-    modify_env_value, restart_bot_service, get_lang, echo_lang
+    modify_env_value, restart_bot_service, get_lang, echo_lang, print_lang
 )
 from setup_modules.checks import (
     check_systemd_service, check_sysctl, get_running_containers, get_running_vms
@@ -75,11 +75,14 @@ async def main():
     # 1. Вносим хост и временное имя скрипта в белый список, затем перезапускаем бота
     host_whitelist_modified = False
     cmdline_whitelist_modified = False
-    
+    orig_cmdline_wl = getattr(settings, "ips_temp_whitelist_cmdline", "") or ""
+
     if host_ip:
-        host_whitelist_modified = modify_env_value(env_path, "TRUSTED_ADMIN_IPS", host_ip, remove=False)
-        cmdline_whitelist_modified = modify_env_value(env_path, "IPS_TEMP_WHITELIST_CMDLINE", "test_ips.py", remove=False)
-        
+        if host_ip not in settings.get_trusted_admin_ips():
+            host_whitelist_modified = modify_env_value(env_path, "TRUSTED_ADMIN_IPS", host_ip, remove=False)
+        if orig_cmdline_wl != "test_ips.py":
+            cmdline_whitelist_modified = modify_env_value(env_path, "IPS_TEMP_WHITELIST_CMDLINE", "test_ips.py", remove=False)
+
         if host_whitelist_modified or cmdline_whitelist_modified:
             await restart_bot_service()
             
@@ -257,7 +260,10 @@ async def main():
                 "Очистка настроек после теста (IPS_TEMP_WHITELIST_CMDLINE)",
                 "Cleaning up settings after test (IPS_TEMP_WHITELIST_CMDLINE)"
             ))
-            modify_env_value(env_path, "IPS_TEMP_WHITELIST_CMDLINE", "test_ips.py", remove=True)
+            if orig_cmdline_wl:
+                modify_env_value(env_path, "IPS_TEMP_WHITELIST_CMDLINE", orig_cmdline_wl, remove=False)
+            else:
+                modify_env_value(env_path, "IPS_TEMP_WHITELIST_CMDLINE", "test_ips.py", remove=True)
             need_restart = True
             
         if need_restart:

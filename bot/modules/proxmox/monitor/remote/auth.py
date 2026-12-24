@@ -2,8 +2,10 @@ import asyncio
 import logging
 import datetime
 import re
+import time
+from collections import deque
 from modules.proxmox.monitor.utils import send_alert_to_admins
-from core.messages.auth import get_vps_ssh_login_alert
+from core.messages.auth import get_auth_text, get_vps_ssh_login_alert, get_sudo_alert, get_sudo_title
 from .ssh import run_remote_ssh_cmd
 from .helpers import (
     get_active_ssh_ports_for_vps,
@@ -12,13 +14,52 @@ from .helpers import (
     refresh_remote_key_cache
 )
 
+class _GoSyncedSudoDeque(deque):
+    """Буфер дедупликации sudo, сбрасывающий scope-кэш Go при явной очистке."""
+
+    def clear(self) -> None:
+        super().clear()
+        try:
+            from core import sentinel_core_bridge
+            sentinel_core_bridge.reset_auth_scope("")
+        except Exception:
+            pass
+
+
+_recent_sudo_events = _GoSyncedSudoDeque(maxlen=200)
+_SYSLOG_HOST_RE = re.compile(
+    r"^(?:[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+sudo(?:edit)?(?:\[\d+\])?:"
+)
+
+
+def _extract_log_hostname(line: str) -> str:
+    m = _SYSLOG_HOST_RE.match((line or "").strip())
+    return m.group(1).strip() if m else ""
+
+
+def _format_vps_sudo_target(server: dict, line: str) -> str:
+    server_ip = str(server.get("ip") or "unknown").strip()
+    server_name = str(server.get("name") or "").strip()
+    if server_name and server_ip not in server_name:
+        return f"VPS {server_name} ({server_ip})"
+    hostname = _extract_log_hostname(line)
+    if hostname and hostname != server_ip:
+        return f"VPS {server_ip} ({hostname})"
+    return f"VPS {server_ip}"
+
+
 async def handle_remote_ssh_auth_line(line, server=None):
     """Парсинг логов авторизаций SSH (успешные входы и попытки брутфорса) через ядро Sentinel-Core."""
     if not server or not line:
         return
     try:
         from core import sentinel_core_bridge
-        event = sentinel_core_bridge.parse_auth_line(line)
+        server_ip = str(server.get("ip") or "unknown")
+        auth_scope = f"vps:{server_ip}"
+        try:
+            event = sentinel_core_bridge.parse_auth_line(line, scope=auth_scope)
+        except TypeError:
+            event = sentinel_core_bridge.parse_auth_line(line)
         
         if event and event.get("type") == "SSH_LOGIN":
             sshd_pid = event.get("pid")
@@ -88,17 +129,11 @@ async def handle_remote_ssh_auth_line(line, server=None):
                         if not ip_is_trusted:
                             # Кейс 1: Утечка ключа, вход с неавторизованного IP
                             logging.warning("remote_ssh_auth_suspicious_activity", server['ip'], key_name or fingerprint, client_ip)
-                            security_warning_str = (
-                                "⚠️ <b>КРИТИЧЕСКАЯ УГРОЗА!</b> Вход по служебному SSH-ключу с неавторизованного IP! "
-                                "Возможна утечка приватного ключа."
-                            )
+                            security_warning_str = get_auth_text("service_key_leak_warning")
                         else:
                             # Кейс 2: Вход с IP бота, но процесс сторонний (компрометация контейнера!)
                             logging.warning("remote_ssh_auth_suspicious_activity_1", server['ip'], key_name or fingerprint, client_port)
-                            security_warning_str = (
-                                "⚠️ <b>КРИТИЧЕСКАЯ УГРОЗА!</b> Вход по служебному SSH-ключу с IP бота сторонним процессом. "
-                                "Высокий риск компрометации хоста/контейнера!"
-                            )
+                            security_warning_str = get_auth_text("service_key_compromise_warning")
 
             ignore_by_ip = False
             # Если IP в белом списке и ключ не используется (или используется другой не служебный ключ),
@@ -119,32 +154,23 @@ async def handle_remote_ssh_auth_line(line, server=None):
             )
             reply_markup = None
             if sshd_pid:
-                from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-                try:
-                    from aiogram.types import CopyTextButton
-                except ImportError:
-                    CopyTextButton = None
+                from modules.proxmox.monitor.utils import build_ssh_alert_keyboard
 
-                action_row = [
-                    InlineKeyboardButton(text="🔴 Сбросить SSH-сессию", callback_data=f"termssh:{server['ip']}:{sshd_pid}")
-                ]
-                
-                # Если вход выполнен по ключу, кэшируем его в БД и добавляем кнопку бана
-                if auth_method == "publickey" and fingerprint:
+                key_fp = fingerprint if (auth_method == "publickey" and fingerprint) else None
+
+                # Если вход выполнен по ключу, кэшируем его в БД для кнопки бана
+                if key_fp:
                     from core.db import get_state, set_state
                     cache = await get_state("ssh_key_cache", {})
-                    cache[f"{server['ip']}:{sshd_pid}"] = [fingerprint, username]
+                    cache[f"{server['ip']}:{sshd_pid}"] = [key_fp, username]
                     await set_state("ssh_key_cache", cache)
-                    action_row.append(InlineKeyboardButton(text="🔴 Заблокировать SSH-ключ", callback_data=f"bankey:{server['ip']}:{sshd_pid}"))
-                
-                kb = [action_row]
-                if CopyTextButton:
-                    copy_row = [InlineKeyboardButton(text="📋 Скопировать IP", copy_text=CopyTextButton(text=client_ip))]
-                    if fingerprint:
-                        copy_row.append(InlineKeyboardButton(text="📋 Скопировать ключ", copy_text=CopyTextButton(text=fingerprint)))
-                    kb.append(copy_row)
-                
-                reply_markup = InlineKeyboardMarkup(inline_keyboard=kb)
+
+                reply_markup = build_ssh_alert_keyboard(
+                    server['ip'],
+                    sshd_pid,
+                    ip=client_ip,
+                    fingerprint=fingerprint,
+                )
             
             # Сохраняем событие в историю
             event = {
@@ -153,7 +179,11 @@ async def handle_remote_ssh_auth_line(line, server=None):
                 'user': username,
                 'ip': client_ip,
                 'pid': sshd_pid,
-                'msg': f"Вход через {auth_method} (ключ: {key_name or 'N/A'})" if auth_method == "publickey" else f"Вход через {auth_method}"
+                'msg': (
+                    get_auth_text("hist_ssh_login_key", auth_method=auth_method, key_name=key_name or "N/A")
+                    if auth_method == "publickey"
+                    else get_auth_text("hist_ssh_login_method", auth_method=auth_method)
+                )
             }
             from modules.proxmox.monitor.state import lxc_auth_history
             lxc_auth_history[server['ip']].append(event)
@@ -171,12 +201,56 @@ async def handle_remote_ssh_auth_line(line, server=None):
                 'type': 'FAILED',
                 'user': username,
                 'ip': client_ip,
-                'msg': "Неверный пароль или SSH-ключ"
+                'msg': get_auth_text("hist_ssh_bad_creds")
             }
             from modules.proxmox.monitor.state import lxc_auth_history
             lxc_auth_history[server['ip']].append(hist_event)
             
             logging.warning(f"[Remote SSH Auth {server['ip']}] Failed login attempt for {username} from {client_ip}")
+
+        elif event and event.get("type") == "SUDO_EXEC":
+            from core.config import settings
+            if not settings.alert_sudo_execute:
+                return
+
+            username = event.get("user") or "unknown"
+            if settings.should_ignore_sudo_user(username):
+                return
+
+            server_ip = str(server.get("ip") or "unknown")
+            clean_line = line.strip()
+            if event.get("is_duplicate"):
+                return
+            now = time.monotonic()
+            for prev_ip, prev_line, prev_ts in list(_recent_sudo_events):
+                if prev_ip == server_ip and prev_line == clean_line and (now - prev_ts) < 2.0:
+                    return
+            _recent_sudo_events.append((server_ip, clean_line, now))
+
+            run_as = event.get("run_as") or "root"
+            command = event.get("command") or ""
+            reason = event.get("reason") or ""
+            timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+            target_str = _format_vps_sudo_target(server, line)
+            title_str = get_sudo_title("vps", denied_reason=reason)
+            msg = get_sudo_alert(title_str, "🖥", target_str, username, run_as, command, timestamp, line)
+
+            hist_event = {
+                'time': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                'type': 'SUDO',
+                'user': username,
+                'ip': 'LOCAL',
+                'msg': (
+                    f"sudo DENIED ({reason}) [{run_as}]: {command[:50]}"
+                    if reason
+                    else f"sudo [{run_as}]: {command[:50]}"
+                ),
+            }
+            from modules.proxmox.monitor.state import lxc_auth_history
+            lxc_auth_history[server_ip].append(hist_event)
+
+            await send_alert_to_admins(msg, parse_mode="markdown")
+            logging.info("[Remote SUDO %s] %s executed as %s: %s", server_ip, username, run_as, command)
 
     except Exception as e:
         logging.error("error_parsing_ssh_auth_log_line", server['ip'], e)

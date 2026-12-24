@@ -6,7 +6,7 @@ import re
 import socket
 import subprocess
 import time
-import aiohttp
+from typing import Any, Optional, Sequence, Tuple
 
 from core.config import settings
 from core.runtime_state import recent_bot_ports
@@ -98,49 +98,45 @@ def parse_tcp_file(file_path):
     try:
         with open(file_path, 'r') as f:
             lines = f.readlines()
-            for line in lines[1:]:
-                parts = line.strip().split()
-                if len(parts) >= 3:
-                    _, loc_port_hex = parts[1].split(':')
-                    rem_ip_hex, rem_port_hex = parts[2].split(':')
-                    local_port = int(loc_port_hex, 16)
-                    remote_port = int(rem_port_hex, 16)
-                    remote_ip = decode_hex_ip(rem_ip_hex)
-                    inode = 0
-                    if len(parts) >= 10:
-                        try:
-                            inode = int(parts[9])
-                        except Exception:
-                            pass
-                    connections.append((local_port, remote_ip, remote_port, inode))
+        from core import sentinel_core_bridge
+        go_conns = sentinel_core_bridge.parse_proc_net_tcp("\n".join(line.rstrip("\r\n") for line in lines))
+        if go_conns is not None:
+            return go_conns
+        for line in lines[1:]:
+            parts = line.strip().split()
+            if len(parts) >= 3:
+                _, loc_port_hex = parts[1].split(':')
+                rem_ip_hex, rem_port_hex = parts[2].split(':')
+                local_port = int(loc_port_hex, 16)
+                remote_port = int(rem_port_hex, 16)
+                remote_ip = decode_hex_ip(rem_ip_hex)
+                inode = 0
+                if len(parts) >= 10:
+                    try:
+                        inode = int(parts[9])
+                    except Exception:
+                        pass
+                connections.append((local_port, remote_ip, remote_port, inode))
     except Exception:
         pass
     return connections
 
 
 async def get_bot_public_ip():
-    """Автоопределение внешнего IP-адреса бота."""
+    """Автоопределение внешнего IP-адреса бота напрямую через Go-ядро sentinel_core."""
     global bot_public_ip
     if bot_public_ip:
         return bot_public_ip
+
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get('https://api.ipify.org', timeout=5) as resp:
-                if resp.status == 200:
-                    bot_public_ip = (await resp.text()).strip()
-                    logging.info("remote_ssh_auth_auto-detected_bot_public_ip", bot_public_ip)
-                    return bot_public_ip
+        from core import sentinel_core_bridge
+        core_ip = await asyncio.to_thread(sentinel_core_bridge.get_public_ip)
+        if core_ip:
+            bot_public_ip = core_ip
+            logging.info("remote_ssh_auth_auto-detected_bot_public_ip", bot_public_ip)
+            return bot_public_ip
     except Exception as e:
         logging.error("remote_ssh_auth_failed_to_determine_bot", e)
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get('https://ifconfig.me/ip', timeout=5) as resp:
-                    if resp.status == 200:
-                        bot_public_ip = (await resp.text()).strip()
-                        logging.info("remote_ssh_auth_bot_public_ip_auto_detected_backup", bot_public_ip)
-                        return bot_public_ip
-        except Exception as ex:
-            logging.error("remote_ssh_auth_failed_to_determine_bot_1", ex)
     return None
 
 
@@ -168,14 +164,9 @@ def get_host_local_ips() -> set:
         _host_local_ips_last_check = time.time()
 
     res = set(_host_local_ips_cache)
-    if getattr(settings, 'proxmox_host', None):
-        h = settings.proxmox_host
-        if '://' in h:
-            h = h.split('://', 1)[1]
-        if ':' in h:
-            h = h.split(':', 1)[0]
-        if h:
-            res.add(h.strip())
+    for ip in settings.get_proxmox_host_ips():
+        if ip:
+            res.add(ip)
     return res
 
 
@@ -192,24 +183,30 @@ async def is_local_bot_process(sport, dst_ip=None):
     if dst_ip:
         try:
             my_pid = os.getpid()
-            child_pids = get_child_pids(my_pid)
-            for pid in [my_pid] + child_pids:
-                try:
-                    comm_path = f"/proc/{pid}/comm"
-                    if not os.path.exists(comm_path):
-                        continue
-                    with open(comm_path, 'r') as f:
-                        if f.read().strip() != 'ssh':
+            from core import sentinel_core_bridge
+            go_ports = sentinel_core_bridge.find_local_bot_socket_ports(my_pid, str(dst_ip), "ssh")
+            if go_ports is not None:
+                if int(sport) in go_ports:
+                    return True
+            else:
+                child_pids = get_child_pids(my_pid)
+                for pid in [my_pid] + child_pids:
+                    try:
+                        comm_path = f"/proc/{pid}/comm"
+                        if not os.path.exists(comm_path):
                             continue
-                    process_inodes = get_process_socket_inodes(pid)
-                    if not process_inodes:
-                        continue
-                    for tcp_file in (f"/proc/{pid}/net/tcp", f"/proc/{pid}/net/tcp6"):
-                        for local_port, remote_ip, _, inode in parse_tcp_file(tcp_file):
-                            if local_port == sport and remote_ip == dst_ip and inode in process_inodes:
-                                return True
-                except Exception:
-                    pass
+                        with open(comm_path, 'r') as f:
+                            if f.read().strip() != 'ssh':
+                                continue
+                        process_inodes = get_process_socket_inodes(pid)
+                        if not process_inodes:
+                            continue
+                        for tcp_file in (f"/proc/{pid}/net/tcp", f"/proc/{pid}/net/tcp6"):
+                            for local_port, remote_ip, _, inode in parse_tcp_file(tcp_file):
+                                if local_port == sport and remote_ip == dst_ip and inode in process_inodes:
+                                    return True
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -217,6 +214,8 @@ async def is_local_bot_process(sport, dst_ip=None):
         return False
 
     try:
+        from core.firewall_common import find_ss_process_by_port
+
         proc = await asyncio.create_subprocess_exec(
             "ss", "-atnup",
             stdout=asyncio.subprocess.PIPE,
@@ -225,14 +224,10 @@ async def is_local_bot_process(sport, dst_ip=None):
         stdout_bytes, _ = await proc.communicate()
         stdout = stdout_bytes.decode('utf-8', errors='ignore')
 
-        for line in stdout.splitlines():
-            if f":{sport}" not in line:
-                continue
-            match = re.search(r'users:\(\("([^"]+)",(?:pid=)?(\d+)', line)
-            if not match:
-                continue
-            proc_name, pid = match.groups()
-            target_pid = int(pid)
+        ss_match = find_ss_process_by_port(stdout, int(sport))
+        if ss_match.get("has_process"):
+            proc_name = ss_match.get("process_name", "")
+            target_pid = int(ss_match.get("pid", 0) or 0)
 
             curr_pid = target_pid
             is_bot_ancestor = False
@@ -277,3 +272,117 @@ async def is_local_bot_process(sport, dst_ip=None):
     except Exception as e:
         logging.error("error_checking_local_bot_process", e)
     return False
+
+
+def format_bytes(b) -> str:
+    """Форматирует число байт в человекочитаемый вид (B/KB/MB/GB)."""
+    if isinstance(b, str):
+        return b
+    if b is None or b == 0:
+        return "0 B"
+    try:
+        b_val = float(b)
+    except (ValueError, TypeError):
+        return str(b)
+    if b_val < 1024:
+        return f"{int(b_val)} B"
+    if b_val < 1024 * 1024:
+        return f"{b_val / 1024:.2f} KB"
+    if b_val < 1024 * 1024 * 1024:
+        return f"{b_val / (1024 * 1024):.2f} MB"
+    return f"{b_val / (1024 * 1024 * 1024):.2f} GB"
+
+
+def make_progress_bar(pct: float, length: int = 10) -> str:
+    """Генерирует текстовую шкалу прогресса из символов ■ и □."""
+    pct = max(0.0, min(100.0, float(pct or 0.0)))
+    filled_length = int(round(length * pct / 100))
+    return "■" * filled_length + "□" * (length - filled_length)
+
+
+def parse_geoip_parts(geoip_info) -> tuple[str, str]:
+    """Разбирает строку/словарь GeoIP в кортеж (location_str, isp_str)."""
+    if not geoip_info:
+        return "", ""
+    if isinstance(geoip_info, dict):
+        country = geoip_info.get("country", "")
+        city = geoip_info.get("city", "")
+        isp = geoip_info.get("isp") or geoip_info.get("org") or ""
+        geo_parts = [p for p in (country, city) if p]
+        return (" - ".join(geo_parts) if geo_parts else ""), str(isp)
+    geo_str = str(geoip_info)
+    isp_str = ""
+    if " (" in geo_str and geo_str.endswith(")"):
+        geo_str, isp_str = geo_str.rsplit(" (", 1)
+        isp_str = isp_str.rstrip(")")
+    return geo_str, isp_str
+
+
+async def run_local_cmd(
+    cmd: Sequence[str],
+    *,
+    timeout: Optional[float] = 15.0,
+    cwd: Optional[str] = None,
+    capture_stdout: Optional[bool] = True,
+    capture_stderr: Optional[bool] = True,
+    decode: bool = True,
+    strip: bool = False,
+) -> Tuple[int, Any, Any, bool]:
+    """Runs a local subprocess without shell and enforces timeout/kill cleanup.
+
+    capture_stdout / capture_stderr:
+      - True -> asyncio.subprocess.PIPE
+      - False -> asyncio.subprocess.DEVNULL
+      - None -> inherit parent descriptor (omits kwarg)
+    Returns (returncode, stdout, stderr, timed_out).
+    """
+    exec_kwargs: dict[str, Any] = {}
+    if capture_stdout is True:
+        exec_kwargs["stdout"] = asyncio.subprocess.PIPE
+    elif capture_stdout is False:
+        exec_kwargs["stdout"] = asyncio.subprocess.DEVNULL
+    if capture_stderr is True:
+        exec_kwargs["stderr"] = asyncio.subprocess.PIPE
+    elif capture_stderr is False:
+        exec_kwargs["stderr"] = asyncio.subprocess.DEVNULL
+    if cwd is not None:
+        exec_kwargs["cwd"] = cwd
+
+    proc = await asyncio.create_subprocess_exec(*cmd, **exec_kwargs)
+    use_communicate = capture_stdout is True or capture_stderr is True
+    try:
+        if timeout is not None:
+            if use_communicate:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            else:
+                await asyncio.wait_for(proc.wait(), timeout=timeout)
+                stdout_b, stderr_b = b"", b""
+        else:
+            if use_communicate:
+                stdout_b, stderr_b = await proc.communicate()
+            else:
+                await proc.wait()
+                stdout_b, stderr_b = b"", b""
+    except asyncio.TimeoutError:
+        try:
+            if getattr(proc, "returncode", None) is None:
+                proc.kill()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        empty: Any = "" if decode else b""
+        return -1, empty, empty, True
+
+    rc = proc.returncode if proc.returncode is not None else 0
+    if not decode:
+        return rc, stdout_b or b"", stderr_b or b"", False
+
+    out_s = (stdout_b or b"").decode("utf-8", errors="ignore")
+    err_s = (stderr_b or b"").decode("utf-8", errors="ignore")
+    if strip:
+        out_s = out_s.strip()
+        err_s = err_s.strip()
+    return rc, out_s, err_s, False

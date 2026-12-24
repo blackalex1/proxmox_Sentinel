@@ -1,10 +1,8 @@
-import pytest
-from unittest.mock import AsyncMock, patch, MagicMock
-from aiogram.types import CallbackQuery
 from core.outbox import ResilientOutbox
 
-def test_drop_alerts_for_vmid():
-    outbox = ResilientOutbox()
+
+def test_drop_alerts_for_vmid(tmp_path):
+    outbox = ResilientOutbox(outbox_file=str(tmp_path / "outbox_queue.json"), load_disk=False)
     for item in (
         {"chat_id": 123, "text": "🚨 Threat in LXC 102 (torserver)", "kwargs": {}},
         {"chat_id": 123, "text": "Proxmox Sentinel • Панель управления", "kwargs": {}},

@@ -1,12 +1,13 @@
 import asyncio
 import logging
 import os
+from typing import Any, Optional
 from core.bot import bot
 from core.config import settings
 
 class LogTailer:
     """Асинхронный watcher для tail-мониторинга файлов логов или вывода команд (например, journalctl)."""
-    def __init__(self, source, callback, *args, concurrent: bool = True, **kwargs):
+    def __init__(self, source, callback, *args, concurrent: bool = True, max_concurrent_tasks: int = 32, **kwargs):
         self.source = source  # Может быть строкой (путь к файлу) или списком аргументов команды (list)
         self.callback = callback
         self.args = args
@@ -15,6 +16,7 @@ class LogTailer:
         self.running = False
         self.task = None
         self._background_tasks = set()
+        self._callback_sem = asyncio.Semaphore(max(1, int(max_concurrent_tasks)))
 
     async def start(self):
         self.running = True
@@ -26,14 +28,14 @@ class LogTailer:
         if self.task:
             self.task.cancel()
             try:
-                await self.task
-            except asyncio.CancelledError:
+                await asyncio.wait_for(self.task, timeout=3.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
                 pass
         for t in list(self._background_tasks):
             t.cancel()
         if self._background_tasks:
             try:
-                await asyncio.gather(*self._background_tasks, return_exceptions=True)
+                await asyncio.wait_for(asyncio.gather(*self._background_tasks, return_exceptions=True), timeout=2.0)
             except Exception:
                 pass
         logging.info("tailer_stopped_for_source", self.source)
@@ -52,10 +54,19 @@ class LogTailer:
             proc = await asyncio.create_subprocess_exec(
                 *self.source,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                limit=1024 * 1024,
             )
             while self.running:
-                line_bytes = await proc.stdout.readline()
+                try:
+                    line_bytes = await proc.stdout.readline()
+                except (asyncio.LimitOverrunError, ValueError) as over_err:
+                    logging.warning("logtailer_line_limit_exceeded: %s (%s)", self.source, over_err)
+                    try:
+                        await proc.stdout.readuntil(b"\n")
+                    except Exception:
+                        pass
+                    continue
                 if not line_bytes:
                     # EOF reached - subprocess closed stdout and terminated
                     await proc.wait()
@@ -67,7 +78,7 @@ class LogTailer:
                 line = line_bytes.decode('utf-8', errors='ignore')
                 await self._trigger_callback(line)
         except asyncio.CancelledError:
-            pass
+            raise
         except Exception as e:
             logging.error("error_in_cmd-tailer", self.source, e)
         finally:
@@ -85,7 +96,7 @@ class LogTailer:
                 # Если файл еще не создан, ждем его появления
                 while self.running and not os.path.exists(self.source):
                     await asyncio.sleep(5)
-                
+
                 if not self.running:
                     return
 
@@ -97,21 +108,23 @@ class LogTailer:
                             line = f.readline()
                             if not line:
                                 await asyncio.sleep(1)
-                                if os.path.exists(self.source):
-                                    try:
-                                        st = os.stat(self.source)
-                                        if (current_ino and st.st_ino != current_ino) or (st.st_size < f.tell()):
-                                            logging.info("logtailer_log_rotation_detected", self.source)
-                                            break
-                                    except Exception:
-                                        pass
+                                if not os.path.exists(self.source):
+                                    logging.info("logtailer_log_rotation_detected", self.source)
+                                    break
+                                try:
+                                    st = os.stat(self.source)
+                                    if (current_ino and st.st_ino != current_ino) or (st.st_size < f.tell()):
+                                        logging.info("logtailer_log_rotation_detected", self.source)
+                                        break
+                                except OSError:
+                                    break
                                 continue
                             await self._trigger_callback(line)
                 except (IOError, OSError) as open_err:
                     logging.warning("logtailer_file_read_warning", self.source, open_err)
                     await asyncio.sleep(2)
         except asyncio.CancelledError:
-            pass
+            raise
         except Exception as e:
             logging.error("error_in_file-tailer", self.source, e)
 
@@ -132,141 +145,15 @@ class LogTailer:
 
     async def _safe_invoke_callback(self, line):
         try:
-            await self.callback(line, *self.args, **self.kwargs)
+            async with self._callback_sem:
+                await self.callback(line, *self.args, **self.kwargs)
         except asyncio.CancelledError:
-            pass
+            raise
         except Exception as ex:
             logging.error("error_executing_callback_in_tailer", ex)
 
 
-def make_progress_bar(pct, length=10):
-    """Генерирует текстовую шкалу прогресса из символов ■ и □."""
-    pct = max(0.0, min(100.0, pct))
-    filled_length = int(round(length * pct / 100))
-    return "■" * filled_length + "□" * (length - filled_length)
-
-
-def convert_rich_html_to_standard(html):
-    import re
-    if not html:
-        return ""
-        
-    # 1. Mask code blocks (<pre><code>, <code>, ```...```, `...`)
-    code_blocks = []
-    def mask_code(match):
-        code_blocks.append(match.group(0))
-        return f"__CODE_BLOCK_MASK_{len(code_blocks)-1}__"
-        
-    html = re.sub(r'<pre\b[^>]*>.*?</pre>', mask_code, html, flags=re.DOTALL)
-    html = re.sub(r'<code\b[^>]*>.*?</code>', mask_code, html, flags=re.DOTALL)
-    html = re.sub(r'```[\s\S]*?```', mask_code, html)
-    html = re.sub(r'`[^`\n]+`', mask_code, html)
-        
-    # 2. Convert markdown headers: # Header -> <b>Header</b>
-    html = re.sub(r'^#+\s+(.*?)$', r'<b>\1</b>\n', html, flags=re.MULTILINE)
-    
-    # 3. Convert HTML header tags to bold
-    html = re.sub(r'</?h[1-6][^>]*>', lambda m: '<b>' if m.group(0).startswith('<h') else '</b>\n', html)
-    
-    # 4. Convert <hr> / <hr/> / --- to separator
-    html = re.sub(r'<hr\s*/?>', '\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n', html)
-    html = re.sub(r'^---\s*$', '⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯', html, flags=re.MULTILINE)
-    
-    # 5. Convert <details><summary>...</summary>...</details> to collapsible expandable blockquote
-    def process_details(match):
-        summary = match.group(1).strip()
-        body = match.group(2).strip()
-        summary_clean = re.sub(r'</?(?:b|strong)[^>]*>', '', summary)
-        return f"\n<blockquote expandable><b>{summary_clean}</b>\n{body}</blockquote>\n"
-
-    html = re.sub(r'<details\b[^>]*>\s*<summary\b[^>]*>(.*?)</summary>(.*?)</details>', process_details, html, flags=re.DOTALL | re.IGNORECASE)
-    html = re.sub(r'\s*</?details[^>]*>\s*', '\n', html)
-    html = re.sub(r'[ \t]*<summary[^>]*>', '<b>', html)
-    html = re.sub(r'</summary>\s*', '</b>\n', html)
-
-    # 6. Convert <tg-thinking>...</tg-thinking> to placeholder
-    html = re.sub(r'<tg-thinking\b[^>]*>(.*?)</tg-thinking>', r'⏳ <i>\1</i>', html, flags=re.DOTALL | re.IGNORECASE)
-    
-    # 7. Convert <aside> to blockquote
-    html = re.sub(r'<aside[^>]*>', '<blockquote>', html)
-    html = re.sub(r'</aside>', '</blockquote>', html)
-    
-    # 8. Convert footer/cite
-    html = re.sub(r'<footer[^>]*>', '<i>', html)
-    html = re.sub(r'</footer>', '</i>', html)
-    html = re.sub(r'<cite[^>]*>', '\n— ', html)
-    html = re.sub(r'</cite>', '', html)
-    
-    # 9. Convert <br/> to newline
-    html = re.sub(r'<br\s*/?>', '\n', html)
-    
-    # 10. For HTML tables, extract rows and clean up
-    def process_table(table_match):
-        table_content = table_match.group(1)
-        rows = re.findall(r'<tr\b[^>]*>(.*?)</tr>', table_content, flags=re.DOTALL)
-        result_rows = []
-        for row in rows:
-            headers = re.findall(r'<th\b[^>]*>(.*?)</th>', row, flags=re.DOTALL)
-            if headers:
-                continue
-            cells = re.findall(r'<td\b[^>]*>(.*?)</td>', row, flags=re.DOTALL)
-            if len(cells) == 2:
-                result_rows.append(f"{cells[0].strip()}: {cells[1].strip()}")
-            elif cells:
-                result_rows.append(" - ".join([c.strip() for c in cells]))
-        return "\n" + "\n".join(result_rows) + "\n"
-
-    html = re.sub(r'<table[^>]*>(.*?)</table>', process_table, html, flags=re.DOTALL)
-
-    # 11. For markdown tables: | Param | Value | -> Param: Value
-    lines = html.split('\n')
-    out_lines = []
-    for line in lines:
-        trimmed = line.strip()
-        if trimmed.startswith('|') and trimmed.endswith('|'):
-            parts = [p.strip() for p in trimmed.strip('|').split('|')]
-            if any(p.startswith(':--') or p.startswith('---') for p in parts):
-                continue
-            if len(parts) == 2:
-                if parts[0] in ("Параметр", "Parameter", "Metric", "Показатель"):
-                    continue
-                out_lines.append(f"{parts[0]}: {parts[1]}")
-            else:
-                out_lines.append(" - ".join(parts))
-        else:
-            out_lines.append(line)
-    html = '\n'.join(out_lines)
-    
-    # 12. Convert markdown bold **...** -> <b>...</b> and italic *...* -> <i>...</i>
-    html = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', html)
-    html = re.sub(r'(?<!\*)\*([^\*\n]+)\*(?!\*)', r'<i>\1</i>', html)
-    
-    # 13. Restore code blocks
-    for idx, block in enumerate(code_blocks):
-        if block.startswith('```') and block.endswith('```'):
-            inner = block.strip('`').strip('\n')
-            block = f"<pre><code>{inner}</code></pre>"
-        elif block.startswith('`') and block.endswith('`'):
-            inner = block.strip('`')
-            block = f"<code>{inner}</code>"
-        html = html.replace(f"__CODE_BLOCK_MASK_{idx}__", block)
-    
-    # 14. Strip any other unrecognized/unsupported HTML tags that might fail Telegram's parse_mode="HTML"
-    def strip_unsupported_tags(match):
-        full_tag = match.group(0)
-        tag = match.group(1).lower()
-        is_closing = tag.startswith('/')
-        tag_name = tag[1:] if is_closing else tag
-        if tag_name in ('a', 'b', 'strong', 'i', 'em', 'u', 'ins', 's', 'strike', 'del', 'span', 'code', 'pre', 'blockquote', 'tg-spoiler', 'tg-emoji'):
-            return full_tag
-        return ''
-        
-    html = re.sub(r'<(/?[a-zA-Z0-9_-]+)(?:\s+[^>]*)?>', strip_unsupported_tags, html)
-    
-    # Clean double spaces and double newlines
-    html = re.sub(r'[ \t]+', ' ', html)
-    html = re.sub(r'\n{3,}', '\n\n', html)
-    return html.strip()
+from core.sys_utils import make_progress_bar
 
 
 from core.sender import (
@@ -281,35 +168,39 @@ from core.sender import (
 
 
 def is_private_ip(ip):
-    """Проверяет, относится ли IP-адрес к приватным/локальным диапазонам RFC 1918 / RFC 4193."""
+    """Проверяет, относится ли IP-адрес к приватным/локальным диапазонам RFC 1918 / RFC 4193 / CGNAT."""
     if not ip or ip == 'UNKNOWN':
         return True
     if ip == '::1' or ip == 'localhost':
         return True
     try:
+        from core import sentinel_core_bridge
+        go_priv = sentinel_core_bridge.is_private_ip(str(ip).strip())
+        if go_priv is not None:
+            return go_priv
+    except Exception:
+        pass
+    try:
         import ipaddress
         addr = ipaddress.ip_address(ip.strip())
-        return addr.is_private or addr.is_loopback or addr.is_link_local
+        if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.IPv4Network("100.64.0.0/10"):
+            return True
+        return addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_unspecified
     except Exception:
         pass
     try:
         parts = list(map(int, ip.split('.')))
         if len(parts) != 4:
             return False
-        # 127.0.0.0/8 (Loopback)
-        if parts[0] == 127:
+        if parts[0] == 127 or parts[0] == 10:
             return True
-        # 10.0.0.0/8 (Private)
-        if parts[0] == 10:
-            return True
-        # 172.16.0.0/12 (Private)
         if parts[0] == 172 and (16 <= parts[1] <= 31):
             return True
-        # 192.168.0.0/16 (Private)
         if parts[0] == 192 and parts[1] == 168:
             return True
-        # 169.254.0.0/16 (Link-Local)
         if parts[0] == 169 and parts[1] == 254:
+            return True
+        if parts[0] == 100 and (64 <= parts[1] <= 127):
             return True
         return False
     except Exception:
@@ -317,38 +208,133 @@ def is_private_ip(ip):
 
 
 async def get_geoip_info(ip: str) -> str:
-    """Получает геологикационную информацию (страна, город, провайдер) для IP-адреса."""
+    """Получает геолокационную информацию (страна, город, провайдер) напрямую через sentinel_core."""
+    from core.messages.traffic import get_traffic_text
     if not ip or ip == "unknown" or ip == "WEB_GUI" or ip == "LOCAL" or is_private_ip(ip):
-        return "Локальная сеть"
-        
+        return get_traffic_text("geoip_local_network")
+
     try:
-        import aiohttp
-        url = f"http://ip-api.com/json/{ip}?fields=status,country,city,isp,org"
-        session = await bot.session.create_session()
-        try:
-            async with session.get(url, timeout=3.0) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    if data.get("status") == "success":
-                        country = data.get("country", "")
-                        city = data.get("city", "")
-                        isp = data.get("isp") or data.get("org") or ""
-                        geo_parts = []
-                        if country:
-                            geo_parts.append(country)
-                        if city:
-                            geo_parts.append(city)
-                        geo_str = " - ".join(geo_parts) if geo_parts else ""
-                        if isp:
-                            if geo_str:
-                                return f"{geo_str} ({isp})"
-                            return isp
-                        return geo_str or "Определено"
-        finally:
-            await session.close()
+        from core import sentinel_core_bridge
+        res = await asyncio.to_thread(sentinel_core_bridge.lookup_geoip, ip)
+        if isinstance(res, dict) and (res.get("success") or res.get("local")) and res.get("summary"):
+            return str(res["summary"])
     except Exception as e:
         logging.warning("geoip_failed_to_obtain_data_for", ip, e)
-    return "Неизвестно"
+    return get_traffic_text("geoip_unknown")
+
+
+def trim_bounded_dict(mapping: dict, max_entries: int = 500) -> None:
+    """Ограничивает размер словаря, вытесняя старейшие записи при превышении лимита."""
+    while len(mapping) > max_entries:
+        try:
+            mapping.pop(next(iter(mapping)), None)
+        except Exception:
+            break
+
+
+def build_ssh_alert_keyboard(target_ref: str, sshd_pid: Any, *, ip: Optional[str] = None, fingerprint: Optional[str] = None):
+    """Формирует стилизованную inline-клавиатуру для SSH-уведомлений (сброс сессии, бан ключа, копирование)."""
+    from aiogram.types import InlineKeyboardMarkup
+    from core.messages.auth import get_auth_text
+    from core.rich import build_copy_inline_button, build_inline_button
+
+    action_row = [
+        build_inline_button(
+            get_auth_text("btn_drop_ssh_session"),
+            callback_data=f"termssh:{target_ref}:{sshd_pid}",
+            style="danger",
+            emoji_key="bolt",
+        )
+    ]
+    if fingerprint:
+        action_row.append(
+            build_inline_button(
+                get_auth_text("btn_ban_ssh_key"),
+                callback_data=f"bankey:{target_ref}:{sshd_pid}",
+                style="danger",
+                emoji_key="lock",
+            )
+        )
+
+    kb = [action_row]
+    copy_row = []
+    if ip and ip != "WEB_GUI":
+        copy_row.append(
+            build_copy_inline_button(
+                get_auth_text("btn_copy_ip"),
+                ip,
+                fallback_callback=f"copy:ip:{ip}",
+            )
+        )
+    if fingerprint:
+        copy_row.append(
+            build_copy_inline_button(
+                get_auth_text("btn_copy_key"),
+                fingerprint,
+            )
+        )
+    if copy_row:
+        kb.append(copy_row)
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+async def handle_sustained_resource_alert(
+    exceeded: bool,
+    key,
+    now: float,
+    high_load_start: dict,
+    alert_throttle: dict,
+    build_msg,
+    *,
+    sustained_seconds: float = 300.0,
+    throttle_interval: float = 600.0,
+    send_fn=None,
+    reply_markup=None,
+) -> None:
+    """Обрабатывает пороговый ресурсный алерт с окном удержания и троттлингом."""
+    if exceeded:
+        if key not in high_load_start:
+            high_load_start[key] = now
+            trim_bounded_dict(high_load_start)
+        if now - high_load_start[key] >= sustained_seconds:
+            last_alert = alert_throttle.get(key, 0)
+            if now - last_alert > throttle_interval:
+                alert_throttle[key] = now
+                trim_bounded_dict(alert_throttle)
+                sender = send_fn or send_alert_to_admins
+                if reply_markup is not None:
+                    await sender(build_msg(), parse_mode="markdown", reply_markup=reply_markup)
+                else:
+                    await sender(build_msg(), parse_mode="markdown")
+    else:
+        high_load_start.pop(key, None)
+        alert_throttle.pop(key, None)
+
+
+async def handle_throttled_resource_alert(
+    exceeded: bool,
+    key,
+    now: float,
+    alert_throttle: dict,
+    build_msg,
+    *,
+    throttle_interval: float = 600.0,
+    send_fn=None,
+    reply_markup=None,
+) -> None:
+    """Обрабатывает мгновенный ресурсный алерт с троттлингом (например, диск)."""
+    if exceeded:
+        last_alert = alert_throttle.get(key, 0)
+        if now - last_alert > throttle_interval:
+            alert_throttle[key] = now
+            trim_bounded_dict(alert_throttle)
+            sender = send_fn or send_alert_to_admins
+            if reply_markup is not None:
+                await sender(build_msg(), parse_mode="markdown", reply_markup=reply_markup)
+            else:
+                await sender(build_msg(), parse_mode="markdown")
+    else:
+        alert_throttle.pop(key, None)
 
 
 

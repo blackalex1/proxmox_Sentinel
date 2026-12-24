@@ -1,55 +1,62 @@
 import asyncio
 import logging
-from core.bot import bot
 from core.config import settings
-from modules.proxmox.api import proxmox
+from modules.proxmox.api import proxmox_manager
 from core.messages.nodes import get_node_offline_alert, get_node_online_alert
 
-# Кэш для мониторинга
+# Кэш для мониторинга падений нод: (host_id, node_name)
 offline_nodes_cache = set()
 
+
 async def monitor_nodes():
-    """Фоновая задача для алерта о падении нод"""
+    """Фоновая задача для алерта о падении нод на всех настроенных хостах Proxmox."""
+    err_streak = 0
     while True:
         try:
             admin_ids = settings.get_admin_ids()
             if admin_ids:
-                nodes = proxmox.get_nodes()
-                
-                for node in nodes:
-                    node_name = node['node']
-                    is_offline = (node['status'] != "online")
-                    
-                    if is_offline:
-                        if node_name not in offline_nodes_cache:
-                            offline_nodes_cache.add(node_name)
-                            for admin_id in admin_ids:
-                                try:
-                                    from modules.proxmox.monitor import send_rich_message
-                                    msg = get_node_offline_alert(node_name, node['status'])
-                                    await send_rich_message(
-                                        admin_id, 
-                                        msg, 
-                                        parse_mode="markdown"
-                                    )
-                                except:
-                                    pass
-                    else:
-                        if node_name in offline_nodes_cache:
-                            offline_nodes_cache.remove(node_name)
-                            for admin_id in admin_ids:
-                                try:
-                                    from modules.proxmox.monitor import send_rich_message
-                                    msg = get_node_online_alert(node_name)
-                                    await send_rich_message(
-                                        admin_id, 
-                                        msg, 
-                                        parse_mode="markdown"
-                                    )
-                                except:
-                                    pass
-        except Exception as e:
-            logging.error("error_in_background_proxmox_monitoring", e)
-            
-        await asyncio.sleep(60)
+                clients = proxmox_manager.iter_clients()
+                multi = len(clients) > 1
+                results = await asyncio.gather(
+                    *(asyncio.to_thread(c.get_nodes) for c in clients),
+                    return_exceptions=True,
+                )
 
+                for client, nodes in zip(clients, results):
+                    if isinstance(nodes, Exception) or not nodes:
+                        continue
+                    for node in nodes:
+                        node_name = node['node']
+                        cache_key = (client.host_id, node_name)
+                        display_node = f"[{client.display_name}] {node_name}" if multi else node_name
+                        is_offline = (node.get('status') != "online")
+
+                        if is_offline:
+                            if cache_key not in offline_nodes_cache:
+                                offline_nodes_cache.add(cache_key)
+                                for admin_id in admin_ids:
+                                    try:
+                                        from modules.proxmox.monitor.utils import send_rich_message
+                                        msg = get_node_offline_alert(display_node, node.get('status', 'offline'))
+                                        await send_rich_message(admin_id, msg, parse_mode="markdown")
+                                    except Exception:
+                                        pass
+                        else:
+                            if cache_key in offline_nodes_cache:
+                                offline_nodes_cache.remove(cache_key)
+                                for admin_id in admin_ids:
+                                    try:
+                                        from modules.proxmox.monitor.utils import send_rich_message
+                                        msg = get_node_online_alert(display_node)
+                                        await send_rich_message(admin_id, msg, parse_mode="markdown")
+                                    except Exception:
+                                        pass
+            err_streak = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            err_streak += 1
+            logging.error("error_in_background_proxmox_monitoring", e)
+
+        sleep_sec = 60 if err_streak == 0 else min(60 * (2 ** min(err_streak - 1, 3)), 300)
+        await asyncio.sleep(sleep_sec)

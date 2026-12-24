@@ -7,12 +7,8 @@ import json
 import os
 import platform
 import shutil
-import socket
-import ssl
 import subprocess
-import sys
 import time
-import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from .common import (
@@ -31,8 +27,6 @@ from .common import (
     log_success,
     log_warn,
 )
-
-socket.setdefaulttimeout(8.0)
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
@@ -70,7 +64,7 @@ class Downloader:
         """Fetches Content-Length header by following redirects (-L)."""
         if shutil.which("curl"):
             try:
-                cmd = ["curl", "-sIL", "-k", "--connect-timeout", "3", "--max-time", "5", "-H", f"User-Agent: {USER_AGENT}"]
+                cmd = ["curl", "-sIL", "--connect-timeout", "3", "--max-time", "5", "-H", f"User-Agent: {USER_AGENT}"]
                 if use_proxy and self.proxy_url:
                     p = self.proxy_url
                     if p.startswith("socks5://"):
@@ -118,7 +112,7 @@ class Downloader:
         pbar = ProgressBar(filename=filename_label, total_bytes=total_size)
 
         curl_cmd = [
-            "curl", "-fsSL", "-k",
+            "curl", "-fsSL",
             "--connect-timeout", "4",
             "--max-time", str(int(timeout)),
             "--speed-time", "4",
@@ -208,113 +202,6 @@ class Downloader:
 
         return False
 
-    def _download_with_urllib(
-        self,
-        url: str,
-        dest: str,
-        use_proxy: bool,
-        filename_label: str,
-        expected_size: int = 0,
-        timeout: float = 25.0,
-        progress_callback: Optional[Any] = None,
-    ) -> bool:
-        """Fallback urllib streaming downloader with live ProgressBar."""
-        cb = progress_callback or self.progress_callback
-        tmp_dest = f"{dest}.tmp.{os.getpid()}"
-        if os.path.isfile(tmp_dest):
-            try:
-                os.remove(tmp_dest)
-            except Exception:
-                pass
-
-        pbar: Optional[ProgressBar] = None
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            handlers: list = [urllib.request.HTTPSHandler(context=ctx)]
-
-            if use_proxy and self.proxy_url and not self.proxy_url.startswith("socks"):
-                handlers.append(urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url}))
-
-            opener = urllib.request.build_opener(*handlers)
-            start_time = time.time()
-
-            with opener.open(req, timeout=6.0) as resp, open(tmp_dest, "wb") as f_out:
-                if resp.status == 200:
-                    cl_header = resp.headers.get("Content-Length")
-                    total_bytes = expected_size if expected_size > 0 else (int(cl_header) if cl_header and cl_header.isdigit() else 0)
-                    pbar = ProgressBar(filename=filename_label, total_bytes=total_bytes)
-                    last_cb_time = time.time()
-
-                    while True:
-                        if time.time() - start_time > timeout:
-                            break
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        f_out.write(chunk)
-                        pbar.update(len(chunk))
-                        now = time.time()
-                        if cb and (now - last_cb_time >= 0.1 or (total_bytes > 0 and pbar.downloaded_bytes >= total_bytes)):
-                            last_cb_time = now
-                            pct, spd, eta = self._compute_progress_stats(pbar.downloaded_bytes, total_bytes, start_time, pbar.current_speed)
-                            try:
-                                cb({
-                                    "stage": f"Загрузка {filename_label}",
-                                    "percent": pct,
-                                    "downloaded_bytes": pbar.downloaded_bytes,
-                                    "total_bytes": total_bytes,
-                                    "speed": spd,
-                                    "eta": eta,
-                                    "filename": filename_label,
-                                    "finished": False,
-                                })
-                            except Exception:
-                                pass
-
-            if os.path.isfile(tmp_dest):
-                file_size = os.path.getsize(tmp_dest)
-                min_size = 2 * 1024 * 1024 if (dest.endswith(".so") or dest.endswith("sentinel-core") or dest.endswith(".dll")) else 100
-                if file_size >= min_size:
-                    if platform.system() != "Windows" and not dest.endswith(".h"):
-                        try:
-                            # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
-                            os.chmod(tmp_dest, 0o755)
-                        except Exception:
-                            pass
-                    os.replace(tmp_dest, dest)
-                    if pbar:
-                        pbar.finish(success=True)
-                    if cb:
-                        try:
-                            cb({
-                                "stage": f"Загрузка {filename_label} завершена",
-                                "percent": 100,
-                                "downloaded_bytes": file_size,
-                                "total_bytes": total_bytes or file_size,
-                                "speed": "",
-                                "eta": "0s",
-                                "filename": filename_label,
-                                "finished": False,
-                            })
-                        except Exception:
-                            pass
-                    return True
-        except Exception:
-            pass
-        finally:
-            if pbar:
-                pbar.finish(success=False)
-            if os.path.isfile(tmp_dest):
-                try:
-                    os.remove(tmp_dest)
-                except Exception:
-                    pass
-
-        return False
-
     def download_file_with_mirrors(
         self,
         direct_url: str,
@@ -340,8 +227,6 @@ class Downloader:
 
         for url, use_proxy in candidate_urls:
             if self._download_with_curl(url, dest_path, use_proxy=use_proxy, filename_label=log_name, expected_size=expected_size, timeout=30.0, progress_callback=cb):
-                return True
-            if self._download_with_urllib(url, dest_path, use_proxy=use_proxy, filename_label=log_name, expected_size=expected_size, timeout=25.0, progress_callback=cb):
                 return True
 
         log_error(f"Не удалось загрузить {log_name} ни с одного источника.")
@@ -393,49 +278,31 @@ class Downloader:
         if not self.proxy_url:
             api_candidates.append((clean_url, False))
 
+        if not shutil.which("curl"):
+            log_error("Утилита curl не найдена для запроса GitHub API.")
+            return None
+
         for api_url, use_proxy in api_candidates:
-            if shutil.which("curl"):
-                try:
-                    curl_cmd = [
-                        "curl", "-fsSL", "-k",
-                        "--connect-timeout", "3",
-                        "--max-time", str(int(timeout)),
-                        "-H", f"User-Agent: {USER_AGENT}",
-                        "-H", "Accept: application/vnd.github.v3+json",
-                    ]
-                    if use_proxy and self.proxy_url:
-                        p = self.proxy_url
-                        if p.startswith("socks5://"):
-                            p = "socks5h://" + p[len("socks5://"):]
-                        curl_cmd.extend(["-x", p])
-                    else:
-                        curl_cmd.extend(["--noproxy", "*"])
-
-                    curl_cmd.append(api_url)
-                    res = subprocess.run(curl_cmd, capture_output=True, text=True, timeout=timeout + 1.0)
-                    if res.returncode == 0 and res.stdout.strip():
-                        return json.loads(res.stdout)
-                except Exception:
-                    pass
-
             try:
-                req = urllib.request.Request(
-                    api_url,
-                    headers={
-                        "User-Agent": USER_AGENT,
-                        "Accept": "application/vnd.github.v3+json",
-                    },
-                )
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                handlers = [urllib.request.HTTPSHandler(context=ctx)]
-                if use_proxy and self.proxy_url and not self.proxy_url.startswith("socks"):
-                    handlers.append(urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url}))
-                opener = urllib.request.build_opener(*handlers)
-                with opener.open(req, timeout=timeout) as resp:
-                    if resp.status == 200:
-                        return json.loads(resp.read().decode("utf-8"))
+                curl_cmd = [
+                    "curl", "-fsSL",
+                    "--connect-timeout", "3",
+                    "--max-time", str(int(timeout)),
+                    "-H", f"User-Agent: {USER_AGENT}",
+                    "-H", "Accept: application/vnd.github.v3+json",
+                ]
+                if use_proxy and self.proxy_url:
+                    p = self.proxy_url
+                    if p.startswith("socks5://"):
+                        p = "socks5h://" + p[len("socks5://"):]
+                    curl_cmd.extend(["-x", p])
+                else:
+                    curl_cmd.extend(["--noproxy", "*"])
+
+                curl_cmd.append(api_url)
+                res = subprocess.run(curl_cmd, capture_output=True, text=True, timeout=timeout + 1.0)
+                if res.returncode == 0 and res.stdout.strip():
+                    return json.loads(res.stdout)
             except Exception:
                 pass
 

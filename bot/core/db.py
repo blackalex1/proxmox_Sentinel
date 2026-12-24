@@ -3,6 +3,7 @@ import sqlite3
 import json
 import logging
 import asyncio
+import threading
 from typing import Dict, List, Tuple, Optional, Set, Any
 
 # Находим корневой каталог проекта
@@ -11,171 +12,190 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.abspath(os.path.join(current_dir, '../config/vpn_history.db'))
 JSON_FILE = os.path.abspath(os.path.join(current_dir, '../config/vpn_connections_history.json'))
 
-# Глобальная блокировка для синхронизации записи в SQLite
+# Глобальная блокировка для синхронизации записи в SQLite и ленивой инициализации
 _db_lock = asyncio.Lock()
+_state_lock = asyncio.Lock()
+_init_lock = threading.Lock()
+_initialized_db_files: Set[str] = set()
 
-def get_db_connection() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
-    conn = sqlite3.connect(DB_FILE, timeout=10.0)
+
+def get_state_lock() -> asyncio.Lock:
+    """Возвращает общий asyncio.Lock для атомарного чтения-модификации-записи в bot_state."""
+    return _state_lock
+
+
+def get_db_connection(skip_init: bool = False) -> sqlite3.Connection:
+    db_abs = os.path.abspath(DB_FILE)
+    db_dir = os.path.dirname(db_abs)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+    if not os.path.exists(db_abs):
+        _initialized_db_files.discard(db_abs)
+    if not skip_init and db_abs not in _initialized_db_files:
+        init_db()
+    conn = sqlite3.connect(db_abs, timeout=10.0)
     conn.row_factory = sqlite3.Row
-    # Включаем WAL режим для параллельного чтения и быстрой записи
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=10000;")
     return conn
+
 
 def init_db():
     """Инициализирует таблицы БД и запускает автоматическую миграцию старых данных."""
-    conn = get_db_connection()
-    try:
-        with conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS vpn_sessions (
-                    session_id TEXT,
-                    username TEXT,
-                    ip TEXT,
-                    connect_time TEXT,
-                    disconnect_time TEXT,
-                    duration TEXT,
-                    is_new_ip INTEGER,
-                    download_bytes INTEGER DEFAULT 0,
-                    upload_bytes INTEGER DEFAULT 0,
-                    PRIMARY KEY (username, session_id)
-                );
-            """)
-            
-            # Автоматическая миграция: добавляем новые колонки для трафика, если их нет
+    db_abs = os.path.abspath(DB_FILE)
+    with _init_lock:
+        conn = get_db_connection(skip_init=True)
+        try:
             try:
-                conn.execute("ALTER TABLE vpn_sessions ADD COLUMN download_bytes INTEGER DEFAULT 0;")
-            except sqlite3.OperationalError:
-                pass # уже существует
-            try:
-                conn.execute("ALTER TABLE vpn_sessions ADD COLUMN upload_bytes INTEGER DEFAULT 0;")
-            except sqlite3.OperationalError:
-                pass # уже существует
-            try:
-                conn.execute("ALTER TABLE vpn_sessions ADD COLUMN cumulative_tx INTEGER DEFAULT 0;")
-            except sqlite3.OperationalError:
-                pass # уже существует
-            try:
-                conn.execute("ALTER TABLE vpn_sessions ADD COLUMN cumulative_rx INTEGER DEFAULT 0;")
-            except sqlite3.OperationalError:
-                pass # уже существует
+                conn.execute("PRAGMA journal_mode=WAL;")
+            except Exception as wal_err:
+                logging.debug("Failed to enable WAL mode for %s: %s", db_abs, wal_err)
+            with conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS vpn_sessions (
+                        session_id TEXT,
+                        username TEXT,
+                        ip TEXT,
+                        connect_time TEXT,
+                        disconnect_time TEXT,
+                        duration TEXT,
+                        is_new_ip INTEGER,
+                        download_bytes INTEGER DEFAULT 0,
+                        upload_bytes INTEGER DEFAULT 0,
+                        PRIMARY KEY (username, session_id)
+                    );
+                """)
 
+                # Автоматическая миграция: добавляем новые колонки для трафика, если их нет
+                try:
+                    conn.execute("ALTER TABLE vpn_sessions ADD COLUMN download_bytes INTEGER DEFAULT 0;")
+                except sqlite3.OperationalError:
+                    pass # уже существует
+                try:
+                    conn.execute("ALTER TABLE vpn_sessions ADD COLUMN upload_bytes INTEGER DEFAULT 0;")
+                except sqlite3.OperationalError:
+                    pass # уже существует
+                try:
+                    conn.execute("ALTER TABLE vpn_sessions ADD COLUMN cumulative_tx INTEGER DEFAULT 0;")
+                except sqlite3.OperationalError:
+                    pass # уже существует
+                try:
+                    conn.execute("ALTER TABLE vpn_sessions ADD COLUMN cumulative_rx INTEGER DEFAULT 0;")
+                except sqlite3.OperationalError:
+                    pass # уже существует
 
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_username ON vpn_sessions (username);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_ip ON vpn_sessions (ip);")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS bot_state (
-                    key TEXT PRIMARY KEY,
-                    value TEXT
-                );
-            """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS temp_bans (
-                    server_ip TEXT,
-                    dst_ip TEXT,
-                    expire_time TEXT,
-                    reason TEXT DEFAULT 'Вручную',
-                    PRIMARY KEY (server_ip, dst_ip)
-                );
-            """)
-            try:
-                conn.execute("ALTER TABLE temp_bans ADD COLUMN reason TEXT DEFAULT 'Вручную';")
-            except sqlite3.OperationalError:
-                pass # уже существует
-            
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS ips_incidents (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    attacker_ip TEXT,
-                    tunnel_name TEXT,
-                    attacker_email TEXT,
-                    reaction_time TEXT,
-                    timestamp TEXT
-                );
-            """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS approved_ips (
-                    username TEXT,
-                    ip TEXT,
-                    PRIMARY KEY (username, ip)
-                );
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_approved_ips_username ON approved_ips (username);")
-            conn.execute("DELETE FROM approved_ips WHERE ip = 'ip' OR (ip NOT LIKE '%.%' AND ip NOT LIKE '%:%');")
-            
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS temp_port_bans (
-                    server_ip TEXT,
-                    client_ip TEXT,
-                    port INTEGER,
-                    protocol TEXT DEFAULT 'tcp',
-                    expire_time TEXT,
-                    reason TEXT DEFAULT 'Вручную',
-                    PRIMARY KEY (server_ip, client_ip, port, protocol)
-                );
-            """)
-            
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS router_allowed_ports (
-                    server_ip TEXT DEFAULT 'router',
-                    client_ip TEXT,
-                    port INTEGER,
-                    protocol TEXT DEFAULT 'tcp',
-                    created_at TEXT,
-                    reason TEXT DEFAULT 'Вручную',
-                    PRIMARY KEY (server_ip, client_ip, port, protocol)
-                );
-            """)
-            
-        logging.info("database_database_tables_successfully_verified_created_with")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_username ON vpn_sessions (username);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_ip ON vpn_sessions (ip);")
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS bot_state (
+                        key TEXT PRIMARY KEY,
+                        value TEXT
+                    );
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS temp_bans (
+                        server_ip TEXT,
+                        dst_ip TEXT,
+                        expire_time TEXT,
+                        reason TEXT DEFAULT 'Вручную',
+                        PRIMARY KEY (server_ip, dst_ip)
+                    );
+                """)
+                try:
+                    conn.execute("ALTER TABLE temp_bans ADD COLUMN reason TEXT DEFAULT 'Вручную';")
+                except sqlite3.OperationalError:
+                    pass # уже существует
+
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS ips_incidents (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        attacker_ip TEXT,
+                        tunnel_name TEXT,
+                        attacker_email TEXT,
+                        reaction_time TEXT,
+                        timestamp TEXT
+                    );
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS approved_ips (
+                        username TEXT,
+                        ip TEXT,
+                        PRIMARY KEY (username, ip)
+                    );
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_approved_ips_username ON approved_ips (username);")
+                conn.execute("DELETE FROM approved_ips WHERE ip = 'ip' OR (ip NOT LIKE '%.%' AND ip NOT LIKE '%:%');")
+
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS temp_port_bans (
+                        server_ip TEXT,
+                        client_ip TEXT,
+                        port INTEGER,
+                        protocol TEXT DEFAULT 'tcp',
+                        expire_time TEXT,
+                        reason TEXT DEFAULT 'Вручную',
+                        PRIMARY KEY (server_ip, client_ip, port, protocol)
+                    );
+                """)
+
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS router_allowed_ports (
+                        server_ip TEXT DEFAULT 'router',
+                        client_ip TEXT,
+                        port INTEGER,
+                        protocol TEXT DEFAULT 'tcp',
+                        created_at TEXT,
+                        reason TEXT DEFAULT 'Вручную',
+                        PRIMARY KEY (server_ip, client_ip, port, protocol)
+                    );
+                """)
+
+            logging.info("database_database_tables_successfully_verified_created_with")
         
-        # Миграция из JSON файла при первом запуске
-        if os.path.exists(JSON_FILE):
-            logging.info("database_old_json_history_file_detected_starting")
-            try:
-                with open(JSON_FILE, 'r', encoding='utf-8') as f:
-                    history = json.load(f)
-                
-                migrated_count = 0
-                with conn:
-                    for username, sessions in history.items():
-                        for s in sessions:
-                            # Проверяем, существует ли уже эта сессия
-                            cursor = conn.execute(
-                                "SELECT 1 FROM vpn_sessions WHERE username = ? AND session_id = ?",
-                                (username, str(s['session_id']))
-                            )
-                            if not cursor.fetchone():
-                                conn.execute("""
-                                    INSERT INTO vpn_sessions (session_id, username, ip, connect_time, disconnect_time, duration, is_new_ip)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                                """, (
-                                    str(s['session_id']),
-                                    username,
-                                    s.get('ip'),
-                                    s.get('connect_time'),
-                                    s.get('disconnect_time'),
-                                    s.get('duration'),
-                                    1 if s.get('is_new_ip') else 0
-                                ))
-                                migrated_count += 1
-                                
-                logging.info("database_migration_completed_successfully_transferred_records", migrated_count)
-                
-                # Переименовываем старый JSON файл в бэкап, чтобы не сканировать повторно
-                backup_file = JSON_FILE + ".backup"
-                if os.path.exists(backup_file):
-                    os.remove(backup_file)
-                os.rename(JSON_FILE, backup_file)
-                logging.info("database_staryy_fayl_istorii_pereimenovan_v", os.path.basename(backup_file))
-            except Exception as e:
-                logging.error("database_error_migrating_old_history", e)
-    finally:
-        conn.close()
+            # Миграция из JSON файла при первом запуске
+            if os.path.exists(JSON_FILE):
+                logging.info("database_old_json_history_file_detected_starting")
+                try:
+                    with open(JSON_FILE, 'r', encoding='utf-8') as f:
+                        history = json.load(f)
 
-# Запускаем инициализацию при импорте модуля
-init_db()
+                    migrated_count = 0
+                    with conn:
+                        for username, sessions in history.items():
+                            for s in sessions:
+                                # Проверяем, существует ли уже эта сессия
+                                cursor = conn.execute(
+                                    "SELECT 1 FROM vpn_sessions WHERE username = ? AND session_id = ?",
+                                    (username, str(s['session_id']))
+                                )
+                                if not cursor.fetchone():
+                                    conn.execute("""
+                                        INSERT INTO vpn_sessions (session_id, username, ip, connect_time, disconnect_time, duration, is_new_ip)
+                                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    """, (
+                                        str(s['session_id']),
+                                        username,
+                                        s.get('ip'),
+                                        s.get('connect_time'),
+                                        s.get('disconnect_time'),
+                                        s.get('duration'),
+                                        1 if s.get('is_new_ip') else 0
+                                    ))
+                                    migrated_count += 1
+
+                    logging.info("database_migration_completed_successfully_transferred_records", migrated_count)
+
+                    # Переименовываем старый JSON файл в бэкап, чтобы не сканировать повторно
+                    backup_file = JSON_FILE + ".backup"
+                    if os.path.exists(backup_file):
+                        os.remove(backup_file)
+                    os.rename(JSON_FILE, backup_file)
+                    logging.info("database_staryy_fayl_istorii_pereimenovan_v", os.path.basename(backup_file))
+                except Exception as e:
+                    logging.error("database_error_migrating_old_history", e)
+            _initialized_db_files.add(db_abs)
+        finally:
+            conn.close()
 
 # --- Асинхронные обертки для операций БД ---
 
@@ -225,6 +245,26 @@ async def execute_read_one(query: str, params: tuple = ()) -> Optional[dict]:
     return await asyncio.to_thread(_read)
 
 
+async def execute_write_many(query: str, params_list: List[tuple]) -> bool:
+    """Выполняет пакетную запись (executemany) в SQLite в одной транзакции."""
+    if not params_list:
+        return True
+
+    def _write_many():
+        conn = get_db_connection()
+        try:
+            with conn:
+                conn.executemany(query, params_list)
+            return True
+        except Exception as e:
+            logging.error("database_error_write_error_query", e, query)
+            return False
+        finally:
+            conn.close()
+
+    return await asyncio.to_thread(_write_many)
+
+
 async def get_state(key: str, default=None):
     """Считывает сериализованный JSON-объект состояния из БД по ключу."""
     row = await execute_read_one("SELECT value FROM bot_state WHERE key = ?", (key,))
@@ -266,31 +306,68 @@ async def save_node_whitelists(whitelists: dict) -> bool:
     """Сохраняет все белые списки нод."""
     return await set_state("ips_node_whitelists", whitelists)
 
-async def get_trusted_vpn_vmids() -> List[int]:
-    """Возвращает список VMID доверенных контейнеров (VPN / транзитных узлов)."""
+def _normalize_trusted_entry(entry: Any) -> Optional[Tuple[str, int]]:
+    if isinstance(entry, int):
+        return "local", entry
+    if isinstance(entry, tuple) and len(entry) == 2 and str(entry[1]).isdigit():
+        hid = str(entry[0]).strip() or "local"
+        return hid, int(entry[1])
+    s = str(entry).strip()
+    if s.isdigit():
+        return "local", int(s)
+    if ":" in s:
+        hid, v = s.rsplit(":", 1)
+        if v.isdigit():
+            return (hid.strip() or "local"), int(v)
+    return None
+
+
+async def get_trusted_vpn_entries() -> List[Tuple[str, int]]:
+    """Возвращает все записи доверенных VPN-контейнеров в формате (host_id, vmid)."""
     val = await get_state("trusted_vpn_vmids", [])
+    entries: List[Tuple[str, int]] = []
     if isinstance(val, list):
-        return [int(x) for x in val if str(x).isdigit()]
-    return []
+        for item in val:
+            parsed = _normalize_trusted_entry(item)
+            if parsed and parsed not in entries:
+                entries.append(parsed)
+    return entries
 
-async def add_trusted_vpn_vmid(vmid: int) -> bool:
-    """Добавляет VMID в список доверенных контейнеров."""
-    vmids = await get_trusted_vpn_vmids()
-    if vmid not in vmids:
-        vmids.append(vmid)
-        return await set_state("trusted_vpn_vmids", vmids)
-    return True
 
-async def remove_trusted_vpn_vmid(vmid: int) -> bool:
-    """Удаляет VMID из списка доверенных контейнеров."""
-    vmids = await get_trusted_vpn_vmids()
-    if vmid in vmids:
-        vmids.remove(vmid)
-        return await set_state("trusted_vpn_vmids", vmids)
-    return True
+async def get_trusted_vpn_vmids(host_id: Optional[str] = None) -> List[int]:
+    """Возвращает список VMID доверенных контейнеров (для local или указанного host_id)."""
+    target_hid = host_id or "local"
+    return [v for hid, v in await get_trusted_vpn_entries() if hid == target_hid]
 
-def get_trusted_vpn_vmids_sync_from_db() -> List[int]:
-    """Синхронное чтение доверенных контейнеров из SQLite при первом старте/инициализации."""
+
+async def add_trusted_vpn_vmid(vmid: int, host_id: Optional[str] = None) -> bool:
+    """Добавляет VMID (с опциональным host_id) в список доверенных контейнеров."""
+    async with _state_lock:
+        val = await get_state("trusted_vpn_vmids", [])
+        items = list(val) if isinstance(val, list) else []
+        token: Any = int(vmid) if (not host_id or host_id == "local") else f"{host_id}:{int(vmid)}"
+        target_pair = ((host_id or "local"), int(vmid))
+        for existing in items:
+            if _normalize_trusted_entry(existing) == target_pair:
+                return True
+        items.append(token)
+        return await set_state("trusted_vpn_vmids", items)
+
+
+async def remove_trusted_vpn_vmid(vmid: int, host_id: Optional[str] = None) -> bool:
+    """Удаляет VMID (для local или указанного host_id) из списка доверенных контейнеров."""
+    async with _state_lock:
+        val = await get_state("trusted_vpn_vmids", [])
+        items = list(val) if isinstance(val, list) else []
+        target_pair = ((host_id or "local"), int(vmid))
+        new_items = [item for item in items if _normalize_trusted_entry(item) != target_pair]
+        if len(new_items) != len(items):
+            return await set_state("trusted_vpn_vmids", new_items)
+        return True
+
+
+def get_trusted_vpn_entries_sync_from_db() -> List[Tuple[str, int]]:
+    """Синхронное чтение всех записей (host_id, vmid) доверенных контейнеров из SQLite."""
     conn = get_db_connection()
     try:
         cursor = conn.execute("SELECT value FROM bot_state WHERE key = 'trusted_vpn_vmids'")
@@ -298,12 +375,23 @@ def get_trusted_vpn_vmids_sync_from_db() -> List[int]:
         if row and row['value']:
             val = json.loads(row['value'])
             if isinstance(val, list):
-                return [int(x) for x in val if str(x).isdigit()]
+                entries: List[Tuple[str, int]] = []
+                for item in val:
+                    parsed = _normalize_trusted_entry(item)
+                    if parsed and parsed not in entries:
+                        entries.append(parsed)
+                return entries
     except Exception:
         pass
     finally:
         conn.close()
     return []
+
+
+def get_trusted_vpn_vmids_sync_from_db(host_id: Optional[str] = None) -> List[int]:
+    """Синхронное чтение доверенных контейнеров из SQLite при первом старте/инициализации."""
+    target_hid = host_id or "local"
+    return [v for hid, v in get_trusted_vpn_entries_sync_from_db() if hid == target_hid]
 
 async def is_whitelisted(node: str, ip: Optional[str] = None, port: Optional[int] = None, process: Optional[str] = None) -> bool:
     """
@@ -326,18 +414,39 @@ async def is_whitelisted(node: str, ip: Optional[str] = None, port: Optional[int
                 
         # Проверяем IP и Порт
         if ip:
+            norm_target_ip = str(ip).strip()
+            try:
+                norm_target_ip = str(ipaddress.ip_address(norm_target_ip))
+            except ValueError:
+                pass
             ip_port_wl = wl.get("ip_ports", [])
-            for entry in ip_port_wl:
-                entry = entry.strip()
-                if ":" in entry:
-                    entry_ip, entry_port = entry.rsplit(":", 1)
-                    if entry_ip == ip or entry_ip == "*":
-                        if entry_port == "*" or (port is not None and str(entry_port) == str(port)):
-                            logging.info("whitelist_check_connection_matched_rule_on_node", ip, port, entry, n)
-                            return True
-                else:
-                    if entry == ip or entry == "*":
-                        logging.info("whitelist_check_ip_matched_rule_on_node", ip, entry, n)
+            for raw_entry in ip_port_wl:
+                entry = str(raw_entry).strip()
+                if not entry:
+                    continue
+                entry_ip = entry
+                entry_port = None
+                try:
+                    # Если правило — чистый IPv4/IPv6 без порта
+                    entry_ip = str(ipaddress.ip_address(entry))
+                except ValueError:
+                    if entry.startswith("[") and "]" in entry:
+                        idx = entry.index("]")
+                        entry_ip = entry[1:idx]
+                        rest = entry[idx + 1:]
+                        if rest.startswith(":"):
+                            entry_port = rest[1:]
+                    elif ":" in entry:
+                        entry_ip, entry_port = entry.rsplit(":", 1)
+                    try:
+                        if entry_ip != "*":
+                            entry_ip = str(ipaddress.ip_address(entry_ip))
+                    except ValueError:
+                        pass
+
+                if entry_ip == norm_target_ip or entry_ip == "*":
+                    if entry_port is None or entry_port == "*" or (port is not None and str(entry_port) == str(port)):
+                        logging.info("whitelist_check_connection_matched_rule_on_node" if entry_port is not None else "whitelist_check_ip_matched_rule_on_node", ip, *( [port, entry, n] if entry_port is not None else [entry, n] ))
                         return True
                         
     return False
@@ -347,31 +456,54 @@ async def is_whitelisted(node: str, ip: Optional[str] = None, port: Optional[int
 
 _router_allowed_ports_cache: Set[Tuple[str, int, str]] = set()
 _router_allowed_cache_initialized: bool = False
+_router_cache_lock = threading.Lock()
+
+
+def _parse_db_datetime(raw: str):
+    """Разбирает строку времени из SQLite (YYYY-MM-DD HH:MM:SS или ISO) в naive local datetime."""
+    import datetime
+    val = str(raw or "").strip()
+    if not val:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S",):
+        try:
+            return datetime.datetime.strptime(val, fmt)
+        except ValueError:
+            pass
+    dt = datetime.datetime.fromisoformat(val)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
+
 
 def get_router_allowed_ports_cache() -> Set[Tuple[str, int, str]]:
-    """Возвращает быстрый in-memory кэш разрешенных портов клиентов роутера (client_ip, port, proto)."""
+    """Возвращает снимок кэша разрешенных портов клиентов роутера (client_ip, port, proto)."""
     global _router_allowed_ports_cache, _router_allowed_cache_initialized
-    if not _router_allowed_cache_initialized:
-        try:
-            conn = get_db_connection()
+    with _router_cache_lock:
+        if not _router_allowed_cache_initialized:
             try:
-                cursor = conn.execute("SELECT client_ip, port, protocol FROM router_allowed_ports WHERE server_ip = 'router'")
-                for row in cursor.fetchall():
-                    _router_allowed_ports_cache.add((row['client_ip'], int(row['port']), row['protocol'].lower()))
-                _router_allowed_cache_initialized = True
-            finally:
-                conn.close()
-        except Exception as e:
-            logging.debug("Failed to sync load router allowed ports cache: %s", e)
-    return _router_allowed_ports_cache
+                conn = get_db_connection()
+                try:
+                    cursor = conn.execute("SELECT client_ip, port, protocol FROM router_allowed_ports WHERE server_ip = 'router'")
+                    for row in cursor.fetchall():
+                        _router_allowed_ports_cache.add((row['client_ip'], int(row['port']), row['protocol'].lower()))
+                    _router_allowed_cache_initialized = True
+                finally:
+                    conn.close()
+            except Exception as e:
+                logging.debug("Failed to sync load router allowed ports cache: %s", e)
+        return set(_router_allowed_ports_cache)
+
 
 async def init_router_allowed_ports_cache():
     """Асинхронная инициализация кэша разрешенных портов роутера."""
     global _router_allowed_ports_cache, _router_allowed_cache_initialized
     try:
         rows = await execute_read_all("SELECT client_ip, port, protocol FROM router_allowed_ports WHERE server_ip = 'router'")
-        _router_allowed_ports_cache = {(r['client_ip'], int(r['port']), r['protocol'].lower()) for r in rows}
-        _router_allowed_cache_initialized = True
+        new_cache = {(r['client_ip'], int(r['port']), r['protocol'].lower()) for r in rows}
+        with _router_cache_lock:
+            _router_allowed_ports_cache = new_cache
+            _router_allowed_cache_initialized = True
     except Exception as e:
         logging.error("Error initializing router allowed ports cache: %s", e)
 
@@ -394,7 +526,8 @@ async def add_router_allowed_port(client_ip: str, port: int, protocol: str = 'tc
         ("router", client_ip, int(port), proto, created_at, reason)
     )
     if ok:
-        get_router_allowed_ports_cache().add((client_ip, int(port), proto))
+        with _router_cache_lock:
+            _router_allowed_ports_cache.add((client_ip, int(port), proto))
     return ok
 
 async def remove_router_allowed_port(client_ip: str, port: int, protocol: str = 'tcp') -> bool:
@@ -405,7 +538,8 @@ async def remove_router_allowed_port(client_ip: str, port: int, protocol: str = 
         ("router", client_ip, int(port), proto)
     )
     if ok:
-        get_router_allowed_ports_cache().discard((client_ip, int(port), proto))
+        with _router_cache_lock:
+            _router_allowed_ports_cache.discard((client_ip, int(port), proto))
     return ok
 
 async def is_router_port_allowed(client_ip: str, port: int, protocol: str = 'tcp') -> bool:
@@ -504,11 +638,14 @@ async def save_vpn_connect(username: str, ip: str, connect_time_str: str, tx: in
     session_id = str(uuid.uuid4())
     
     # 3. Записываем в базу данных
-    await execute_write(
+    ok = await execute_write(
         "INSERT INTO vpn_sessions (session_id, username, ip, connect_time, disconnect_time, duration, is_new_ip, download_bytes, upload_bytes) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)",
         (session_id, username, ip, connect_time_str, is_new_ip, tx, rx)
     )
-    logging.info("[Database] Connection registered: %s (%s), is_approved=%s, is_new_ip=%s, session_id=%s", username, ip, is_approved, is_new_ip, session_id)
+    if ok:
+        logging.info("[Database] Connection registered: %s (%s), is_approved=%s, is_new_ip=%s, session_id=%s", username, ip, is_approved, is_new_ip, session_id)
+    else:
+        logging.error("controller_database_error_saving_connection", f"INSERT failed for {username} ({ip})")
     return session_id
 
 
@@ -545,26 +682,23 @@ async def save_vpn_disconnect(username: str, ip: str, disconnect_time_str: str, 
         
         # Расчет длительности
         try:
-            import datetime
-            conn_dt = datetime.datetime.strptime(connect_time_str, "%Y-%m-%d %H:%M:%S")
-            disc_dt = datetime.datetime.strptime(disconnect_time_str, "%Y-%m-%d %H:%M:%S")
-            duration_sec = int((disc_dt - conn_dt).total_seconds())
+            conn_dt = _parse_db_datetime(connect_time_str)
+            disc_dt = _parse_db_datetime(disconnect_time_str)
+            duration_sec = max(0, int((disc_dt - conn_dt).total_seconds())) if (conn_dt and disc_dt) else 0
         except Exception:
             duration_sec = 0
             
-        if duration_sec < 60:
-            duration_str = f"{duration_sec} сек"
-        elif duration_sec < 3600:
-            duration_str = f"{duration_sec // 60} мин {duration_sec % 60} сек"
-        else:
-            duration_str = f"{duration_sec // 3600} ч {(duration_sec % 3600) // 60} мин"
+        from core.messages.history import format_session_duration
+        duration_str = format_session_duration(duration_sec)
             
-        await execute_write(
+        ok = await execute_write(
             "UPDATE vpn_sessions SET disconnect_time = ?, duration = ?, download_bytes = ?, upload_bytes = ?, cumulative_tx = ?, cumulative_rx = ? WHERE username = ? AND session_id = ?",
             (disconnect_time_str, duration_str, diff_tx, diff_rx, tx, rx, username, session_id)
         )
+        if not ok:
+            logging.error("controller_database_error_saving_disconnection", f"UPDATE failed for {username} ({ip})")
         is_noise = (duration_sec <= 3 and diff_tx == 0 and diff_rx == 0)
-        if not is_noise:
+        if ok and not is_noise:
             logging.info("database_disconnection_registered_used_tx_rx", username, ip, diff_tx, diff_rx, session_id)
         return session_id, duration_sec, diff_tx, diff_rx
     else:
@@ -577,7 +711,8 @@ async def save_vpn_disconnect(username: str, ip: str, disconnect_time_str: str, 
             (username, ip)
         )
         is_new_ip = 0 if row else 1
-        duration_str = "неизвестно"
+        from core.messages.history import format_session_duration
+        duration_str = format_session_duration(None)
 
         prev = await execute_read_one(
             "SELECT cumulative_tx, cumulative_rx FROM vpn_sessions WHERE username = ? AND cumulative_tx > 0 ORDER BY connect_time DESC LIMIT 1",
@@ -588,11 +723,14 @@ async def save_vpn_disconnect(username: str, ip: str, disconnect_time_str: str, 
         diff_tx = max(0, tx - prev_tx) if tx >= prev_tx else tx
         diff_rx = max(0, rx - prev_rx) if rx >= prev_rx else rx
         
-        await execute_write(
+        ok = await execute_write(
             "INSERT INTO vpn_sessions (session_id, username, ip, connect_time, disconnect_time, duration, is_new_ip, download_bytes, upload_bytes, cumulative_tx, cumulative_rx) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (session_id, username, ip, disconnect_time_str, disconnect_time_str, duration_str, is_new_ip, diff_tx, diff_rx, tx, rx)
         )
-        logging.info("database_disconnection_registered_without_connection_session_id", username, ip, session_id)
+        if ok:
+            logging.info("database_disconnection_registered_without_connection_session_id", username, ip, session_id)
+        else:
+            logging.error("controller_database_error_saving_disconnection", f"INSERT fallback failed for {username} ({ip})")
         return session_id, 0, diff_tx, diff_rx
 
 

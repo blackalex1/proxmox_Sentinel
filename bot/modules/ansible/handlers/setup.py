@@ -1,43 +1,39 @@
 import asyncio
+import html
 import os
 import logging
 from aiogram import F
 from aiogram.types import CallbackQuery
-from aiogram.exceptions import TelegramBadRequest
 
-from core.config import settings, base_dir
-ANSIBLE_PLAYBOOKS_DIR = settings.ansible_playbooks_dir or os.path.join(base_dir, 'ansible')
+from core.config import settings
+from core.sender import safe_edit_text
 from modules.ansible.keyboards import get_ansible_setup_keyboard
 from modules.ansible.keys import check_and_generate_ansible_keys
 from .playbooks import router
+from .setup_common import (
+    build_ansible_check_key_cmd,
+    fetch_running_lxc_resources,
+    read_ansible_pubkey,
+    run_subprocess_checked,
+)
 
-async def check_lxc_ansible_status(vmid: int, pub_key_content: str) -> bool:
-    """Checks if user 'ansible' is configured in LXC container."""
+async def check_lxc_ansible_status(vmid: int, pub_key_content: str, host_id: str | None = None) -> bool:
+    """Checks if user 'ansible' is configured in LXC container (local or remote PVE)."""
     if not pub_key_content:
         return False
     try:
-        parts = pub_key_content.strip().split()
-        key_body = parts[1] if len(parts) >= 2 else pub_key_content.strip()
-        
-        check_cmd = [
-            "pct", "exec", str(vmid), "--", "bash", "-c",
-            f"id ansible && test -f /home/ansible/.ssh/authorized_keys && grep -q '{key_body}' /home/ansible/.ssh/authorized_keys"
-        ]
-        
-        proc = await asyncio.create_subprocess_exec(
-            *check_cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL
+        from modules.proxmox.api import proxmox_manager
+        if proxmox_manager.is_local_host(host_id):
+            check_cmd = [
+                "pct", "exec", str(vmid), "--", "bash", "-c",
+                build_ansible_check_key_cmd(pub_key_content),
+            ]
+            ok, _, _ = await run_subprocess_checked(check_cmd, timeout=5.0)
+            return ok
+        ok, _, _ = await proxmox_manager.exec_lxc(
+            host_id, int(vmid), ["bash", "-c", build_ansible_check_key_cmd(pub_key_content)], timeout=8.0
         )
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            return False
-        return proc.returncode == 0
+        return ok
     except Exception as e:
         logging.error(f"Error checking ansible status in LXC {vmid}: {e}")
         return False
@@ -48,172 +44,120 @@ async def check_vps_ansible_status(server: dict, pub_key_content: str) -> bool:
         return False
     from core.remote_ssh import run_remote_ssh_cmd
     try:
-        parts = pub_key_content.strip().split()
-        key_body = parts[1] if len(parts) >= 2 else pub_key_content.strip()
-        
-        check_cmd = f"id ansible && test -f /home/ansible/.ssh/authorized_keys && grep -q '{key_body}' /home/ansible/.ssh/authorized_keys"
+        check_cmd = build_ansible_check_key_cmd(pub_key_content)
         success, _, _ = await run_remote_ssh_cmd(server, [check_cmd])
         return success
     except Exception as e:
         logging.error(f"Error checking ansible status on VPS {server.get('ip')}: {e}")
         return False
 
-async def check_host_ansible_status(pub_key_content: str) -> bool:
-    """Checks if user 'ansible' is configured on the Proxmox Host."""
+async def check_host_ansible_status(pub_key_content: str, host_id: str | None = None) -> bool:
+    """Checks if user 'ansible' is configured on the Proxmox Host (local or remote)."""
     if not pub_key_content:
         return False
     try:
-        parts = pub_key_content.strip().split()
-        key_body = parts[1] if len(parts) >= 2 else pub_key_content.strip()
-        
-        check_cmd = [
-            "bash", "-c",
-            f"id ansible && test -f /home/ansible/.ssh/authorized_keys && grep -q '{key_body}' /home/ansible/.ssh/authorized_keys"
-        ]
-        
-        proc = await asyncio.create_subprocess_exec(
-            *check_cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL
+        from modules.proxmox.api import proxmox_manager
+        if proxmox_manager.is_local_host(host_id):
+            check_cmd = ["bash", "-c", build_ansible_check_key_cmd(pub_key_content)]
+            ok, _, _ = await run_subprocess_checked(check_cmd, timeout=5.0)
+            return ok
+        ok, _, _ = await proxmox_manager.exec_host(
+            host_id, [build_ansible_check_key_cmd(pub_key_content)], timeout=8.0
         )
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            return False
-        return proc.returncode == 0
+        return ok
     except Exception as e:
         logging.error(f"Error checking ansible status on Proxmox Host: {e}")
         return False
 
-from core.messages.ansible import get_ansible_setup_loading_text, get_ansible_setup_menu_text
+from core.messages.ansible import (
+    get_ansible_setup_loading_text,
+    get_ansible_setup_menu_text,
+    get_ansible_setup_status_text,
+    get_ansible_text,
+)
 
 @router.callback_query(F.data.in_({"ansible_setup_menu", "ansible_setup_env"}))
 async def process_ansible_setup_menu(callback: CallbackQuery):
     """
     Shows Ansible setup menu and scans PVE host, LXC, and VPS.
     """
-    await callback.answer("Проверяю статус хостов...")
+    await callback.answer(get_ansible_text("checking_hosts_status"))
     
-    status_msg = callback.message
-    loading_text = get_ansible_setup_loading_text()
-    try:
-        await callback.message.edit_text(
-            loading_text,
-            parse_mode="HTML"
-        )
-    except TelegramBadRequest as e:
-        if "there is no text in the message to edit" in str(e):
-            await callback.message.delete()
-            status_msg = await callback.message.answer(
-                loading_text,
-                parse_mode="HTML"
-            )
-        elif "message is not modified" not in str(e):
-            raise e
+    status_msg, _ = await safe_edit_text(
+        callback.message,
+        get_ansible_setup_loading_text(),
+        recreate_on_no_text=True,
+    )
     
     # Генерируем/проверяем ключи
-    check_and_generate_ansible_keys(ANSIBLE_PLAYBOOKS_DIR)
-    
-    pub_key_path = os.path.join(ANSIBLE_PLAYBOOKS_DIR, 'id_ed25519_ansible.pub')
-    pub_key_content = ""
-    if os.path.exists(pub_key_path):
-        try:
-            with open(pub_key_path, 'r', encoding='utf-8') as f:
-                pub_key_content = f.read().strip()
-        except Exception as e:
-            logging.error(f"Error reading public key: {e}")
-            
-    # Получаем список активных LXC
-    from modules.proxmox.api import proxmox
+    playbooks_dir = settings.get_ansible_playbooks_dir()
+    check_and_generate_ansible_keys(playbooks_dir)
+
+    pub_key_content, key_err = read_ansible_pubkey(playbooks_dir)
+    if key_err:
+        logging.error(f"Error reading public key: {key_err}")
+    pub_key_content = pub_key_content or ""
+
+    # Получаем список активных LXC без блокировки event loop
     lxc_hosts = []
-    if proxmox.proxmox:
-        try:
-            resources = proxmox.proxmox.cluster.resources.get(type='vm')
-            for res in resources:
-                if res.get('type') == 'lxc' and res.get('status') == 'running':
-                    lxc_hosts.append({
-                        'vmid': res.get('vmid'),
-                        'name': res.get('name'),
-                        'node': res.get('node')
-                    })
-        except Exception as e:
-            logging.error(f"Error fetching PVE resources for status check: {e}")
+    try:
+        lxc_hosts = await fetch_running_lxc_resources()
+    except Exception as e:
+        logging.error(f"Error fetching PVE resources for status check: {e}")
             
     # Получаем список VPS
     vps_hosts = settings.get_remote_servers()
-    
+
+    from modules.proxmox.api import proxmox_manager
+    pve_clients = proxmox_manager.iter_clients()
+    multi_pve = len(pve_clients) > 1
+
     # Опрашиваем хосты в параллели
     lxc_results = []
     vps_results = []
+    host_results = []
     tasks = []
-    host_is_ok = [False]
-    
+
     async def check_lxc(l_host):
-        is_ok = await check_lxc_ansible_status(l_host['vmid'], pub_key_content)
+        is_ok = await check_lxc_ansible_status(l_host['vmid'], pub_key_content, host_id=l_host.get('host_id'))
         lxc_results.append((l_host, is_ok))
-        
+
     async def check_vps(v_host):
         is_ok = await check_vps_ansible_status(v_host, pub_key_content)
         vps_results.append((v_host, is_ok))
-        
-    async def check_host():
-        is_ok = await check_host_ansible_status(pub_key_content)
-        host_is_ok[0] = is_ok
-        
-    tasks.append(check_host())
+
+    async def check_host(pve_client):
+        is_ok = await check_host_ansible_status(pub_key_content, host_id=pve_client.host_id)
+        host_results.append((pve_client, is_ok))
+
+    for pve_client in pve_clients:
+        tasks.append(check_host(pve_client))
     for lxc in lxc_hosts:
         tasks.append(check_lxc(lxc))
     for vps in vps_hosts:
         tasks.append(check_vps(vps))
-        
+
     if tasks:
         await asyncio.gather(*tasks)
-        
+
     # Сортируем
-    lxc_results.sort(key=lambda x: x[0]['vmid'])
+    lxc_results.sort(key=lambda x: (x[0].get('host_id', 'local'), int(x[0]['vmid'])))
     vps_results.sort(key=lambda x: x[0].get('ip', ''))
-    
+
     # Формируем статус-текст
-    status_text = ""
-    
-    # Добавляем Proxmox Host
-    pve_ip = "127.0.0.1"
-    if settings.proxmox_host:
-        pve_ip = settings.proxmox_host.split(':')[0]
-    host_emoji = "🟢" if host_is_ok[0] else "🔴"
-    status_text += f"<b>Хост Proxmox VE:</b>\n{host_emoji} proxmox ({pve_ip})\n\n"
-    
-    if lxc_results:
-        status_text += "<b>Контейнеры LXC:</b>\n"
-        for l_host, is_ok in lxc_results:
-            emoji = "🟢" if is_ok else "🔴"
-            status_text += f"{emoji} LXC {l_host['vmid']} ({l_host['name']})\n"
-        status_text += "\n"
-    else:
-        status_text += "<b>Контейнеры LXC:</b>\n<i>Нет активных контейнеров</i>\n\n"
-        
-    if vps_results:
-        status_text += "<b>Удаленные VPS серверы:</b>\n"
-        for v_host, is_ok in vps_results:
-            emoji = "🟢" if is_ok else "🔴"
-            label = v_host.get('label') or 'VPS'
-            status_text += f"{emoji} {label} ({v_host.get('ip')})\n"
-        status_text += "\n"
-    else:
-        status_text += "<b>Удаленные VPS серверы:</b>\n<i>Нет настроенных VPS серверов</i>\n\n"
+    fallback_pve_ip = (settings.proxmox_host or "127.0.0.1").split(':')[0]
+    status_text = get_ansible_setup_status_text(
+        host_results=host_results,
+        lxc_results=lxc_results,
+        vps_results=vps_results,
+        multi_pve=multi_pve,
+        fallback_pve_ip=fallback_pve_ip,
+    )
         
     menu_text = get_ansible_setup_menu_text(status_text)
-    try:
-        await status_msg.edit_text(
-            menu_text,
-            parse_mode="HTML",
-            reply_markup=get_ansible_setup_keyboard()
-        )
-    except TelegramBadRequest as e:
-        if "message is not modified" not in str(e):
-            raise e
+    await safe_edit_text(
+        status_msg,
+        menu_text,
+        reply_markup=get_ansible_setup_keyboard(),
+    )
 

@@ -22,11 +22,13 @@ from .common import (
     RESET,
     WHITE,
     YELLOW,
+    call_bin_core_ffi,
     log_banner,
     log_error,
     log_info,
     log_success,
     log_warn,
+    get_platform_info,
 )
 from .downloader import Downloader
 
@@ -55,43 +57,26 @@ class SentinelCoreManager:
 
     def _get_platform_info(self) -> Tuple[str, str, str]:
         """Detects OS, Arch, and dynamic library extension."""
-        system = platform.system().lower()
-        machine = platform.machine().lower()
-
-        os_name = "linux"
-        if "darwin" in system:
-            os_name = "darwin"
-        elif "windows" in system:
-            os_name = "windows"
-
-        arch = "amd64"
-        if "aarch64" in machine or "arm64" in machine:
-            arch = "arm64"
-        elif "arm" in machine:
-            arch = "armv7"
-        elif "x86_64" in machine or "amd64" in machine:
-            arch = "amd64"
-
-        ext = ".so"
-        if os_name == "windows":
-            ext = ".dll"
-        elif os_name == "darwin":
-            ext = ".dylib"
-
-        return os_name, arch, ext
+        info = get_platform_info()
+        return info["os_name"], info["arch"], info["lib_ext"]
 
     def get_installed_version(self) -> Tuple[bool, str]:
         """Detects currently installed core version via C-shared library ctypes FFI or binary CLI."""
-        _, _, ext = self._get_platform_info()
-        so_path = os.path.join(self.bin_dir, f"libsentinel-core{ext}")
-        if not os.path.isfile(so_path):
-            so_path = os.path.join(self.bin_dir, "libsentinel-core.so")
+        os_name, arch, ext = self._get_platform_info()
+        exe_ext = ".exe" if os_name == "windows" else ""
+        so_candidates = [
+            os.path.join(self.bin_dir, f"libsentinel-core-{os_name}-{arch}{ext}"),
+            os.path.join(self.bin_dir, f"libsentinel-core{ext}"),
+            os.path.join(self.bin_dir, "libsentinel-core.so"),
+        ]
+        so_path = next((p for p in so_candidates if os.path.isfile(p)), so_candidates[0])
 
         if os.path.isfile(so_path):
             try:
                 ffi_cmd = [
                     sys.executable, "-c",
-                    f'import ctypes, re; lib = ctypes.CDLL("{so_path}"); lib.SentinelGetEngineVersion.restype = ctypes.c_char_p; v = lib.SentinelGetEngineVersion().decode("utf-8").strip(); print("v" + v if re.match(r"^\\d+\\.\\d+", v) else v)'
+                    'import ctypes, re, sys; lib = ctypes.CDLL(sys.argv[1]); lib.SentinelGetEngineVersion.restype = ctypes.c_char_p; v = lib.SentinelGetEngineVersion().decode("utf-8").strip(); print("v" + v if re.match(r"^\\d+\\.\\d+", v) else v)',
+                    so_path,
                 ]
                 v_out = subprocess.check_output(ffi_cmd, stderr=subprocess.DEVNULL, timeout=2).decode().strip()
                 if v_out and v_out != "dev":
@@ -99,9 +84,11 @@ class SentinelCoreManager:
             except Exception:
                 pass
 
-        exe_path = os.path.join(self.bin_dir, "sentinel-core")
-        if platform.system() == "Windows":
-            exe_path += ".exe"
+        cli_candidates = [
+            os.path.join(self.bin_dir, f"sentinel-core-{os_name}-{arch}{exe_ext}"),
+            os.path.join(self.bin_dir, f"sentinel-core{exe_ext}"),
+        ]
+        exe_path = next((p for p in cli_candidates if os.path.isfile(p)), cli_candidates[0])
 
         if os.path.isfile(exe_path):
             if platform.system() != "Windows":
@@ -127,16 +114,48 @@ class SentinelCoreManager:
         return False, "Не установлена"
 
 
+    @staticmethod
+    def _extract_release_triplet(items: list) -> Tuple[str, str, str]:
+        """Normalizes a list of GitHub/FFI release dicts into (stable, prerelease, latest_any)."""
+        def _tag(item: dict) -> str:
+            return str(item.get("tag") or item.get("tag_name") or "")
+
+        def _is_pre(item: dict) -> bool:
+            return bool(item.get("prerelease") or item.get("is_prerelease"))
+
+        dicts = [r for r in items if isinstance(r, dict) and _tag(r)]
+        if not dicts:
+            return "", "", ""
+        stable = next((_tag(r) for r in dicts if not _is_pre(r)), "")
+        prerelease = _tag(dicts[0]) if _is_pre(dicts[0]) else ""
+        latest_any = _tag(dicts[0])
+        return stable, prerelease, latest_any
+
     def fetch_releases(self) -> Tuple[str, str, str]:
-        """Queries GitHub API (via proxy or mirrors) and returns (stable_ver, prerelease_ver, latest_any)."""
+        """Queries sentinel-core C-FFI first, falling back to GitHub API and git ls-remote."""
         log_info(f"Опрос GitHub Releases для {BOLD}{self.REPO}{RESET}...")
+
+        ffi_res = call_bin_core_ffi(
+            self.bin_dir,
+            "SentinelListReleases",
+            {
+                "target": "sentinel-core",
+                "channel": "beta",
+                "includePrerelease": True,
+                "limit": 20,
+                "proxyUrl": self.proxy_url or "",
+            },
+        )
+        if isinstance(ffi_res, dict) and ffi_res.get("success") and isinstance(ffi_res.get("releases"), list):
+            triplet = self._extract_release_triplet(ffi_res["releases"])
+            if any(triplet):
+                return triplet
 
         data = self.downloader.fetch_github_api(f"https://api.github.com/repos/{self.REPO}/releases", timeout=5.0)
         if isinstance(data, list) and len(data) > 0:
-            stable = next((r["tag_name"] for r in data if not r.get("prerelease")), "")
-            prerelease = data[0]["tag_name"] if data[0].get("prerelease") else ""
-            latest_any = data[0]["tag_name"]
-            return stable, prerelease, latest_any
+            triplet = self._extract_release_triplet(data)
+            if any(triplet):
+                return triplet
 
         # Fallback to git ls-remote
         if shutil.which("git"):
@@ -313,7 +332,8 @@ class SentinelCoreManager:
             f"sentinel-core-{os_name}-{arch}{lib_ext}",
         ]
         lib_asset = next((c for c in lib_candidates if c in size_map or c in checksum_map), lib_candidates[0])
-        target_lib = os.path.join(self.bin_dir, f"libsentinel-core{lib_ext}")
+        target_lib = os.path.join(self.bin_dir, f"libsentinel-core-{os_name}-{arch}{lib_ext}")
+        plain_lib = os.path.join(self.bin_dir, f"libsentinel-core{lib_ext}")
 
         if self.progress_callback:
             try:
@@ -366,7 +386,8 @@ class SentinelCoreManager:
         # Download CLI Binary if present in release assets
         exe_ext = ".exe" if os_name == "windows" else ""
         cli_asset = f"sentinel-core-{os_name}-{arch}{exe_ext}"
-        target_cli = os.path.join(self.bin_dir, f"sentinel-core{exe_ext}")
+        target_cli = os.path.join(self.bin_dir, cli_asset)
+        plain_cli = os.path.join(self.bin_dir, f"sentinel-core{exe_ext}")
         if cli_asset in size_map or cli_asset in checksum_map:
             if self.progress_callback:
                 try:
@@ -390,15 +411,22 @@ class SentinelCoreManager:
                     os.chmod(target_cli, 0o755)
                 except Exception:
                     pass
+            try:
+                if os.path.exists(target_cli) and not os.path.exists(plain_cli):
+                    if os_name != "windows":
+                        os.symlink(target_cli, plain_cli)
+                    else:
+                        shutil.copy2(target_cli, plain_cli)
+            except Exception:
+                pass
 
-        # Create alias in project bin (sentinel-core.dll/so <-> libsentinel-core.dll/so)
-        alt_lib = os.path.join(self.bin_dir, f"sentinel-core{lib_ext}")
+        # Ensure standard libsentinel-core.{so,dll,dylib} alias alongside versioned lib
         try:
-            if not os.path.exists(alt_lib) and os.path.exists(target_lib):
+            if not os.path.exists(plain_lib) and os.path.exists(target_lib):
                 if os_name != "windows":
-                    os.symlink(target_lib, alt_lib)
+                    os.symlink(target_lib, plain_lib)
                 else:
-                    shutil.copy2(target_lib, alt_lib)
+                    shutil.copy2(target_lib, plain_lib)
         except Exception:
             pass
 

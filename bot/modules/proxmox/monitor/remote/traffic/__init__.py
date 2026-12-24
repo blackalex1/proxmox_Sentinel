@@ -1,10 +1,15 @@
 import asyncio
+import html
 import json
 import re
 import datetime
 import logging
+import time
 from typing import Optional, Tuple, Dict, Any, List
 from core.config import settings
+from core.db import is_whitelisted
+from core.firewall_common import find_ss_process_by_port, match_ss_local_port
+from core.runtime_state import GoSyncedThrottleDict
 
 from modules.proxmox.monitor.utils import send_alert_to_admins
 from core.messages.traffic import (
@@ -16,19 +21,126 @@ from core.messages.traffic import (
     get_ips_whitelisted_alert,
     get_ips_process_killed_alert,
     get_ips_process_warning_alert,
+    get_ips_vps_suspicious_alert,
+    get_traffic_text,
+    is_unusual_port_label,
 )
 from ..ssh import run_remote_ssh_cmd
-from .firewall import block_remote_ip, cleanup_remote_blocks_on_startup
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from .firewall import block_remote_ip, cleanup_remote_blocks_on_startup, setup_remote_vps_iptables, cleanup_remote_vps_iptables
+from core.rich import build_copy_inline_button, build_inline_button
+from aiogram.types import InlineKeyboardMarkup
 
-# Память для троттлинга алертов трафика удаленного VPS (IP -> timestamp)
-recent_remote_traffic_alerts = {}
+# Память для троттлинга алертов трафика удаленного VPS (key -> monotonic timestamp)
+recent_remote_traffic_alerts: Dict[str, float] = GoSyncedThrottleDict(("remote",))
+_remote_storm_counters: Dict[str, Tuple[int, float]] = GoSyncedThrottleDict(("remote",))
 active_investigations = set()
+_ALERT_THROTTLE_TTL = 300.0
+_ALERT_THROTTLE_MAX = 2000
+
+
+def _evaluate_remote_throttle(
+    alert_key: str,
+    *,
+    cooldown_sec: int,
+    storm_key: str = "",
+    storm_window_sec: int = 0,
+    storm_limit: int = 0,
+    now: Optional[float] = None,
+) -> bool:
+    """Evaluates VPS alert cooldown & anti-storm limits via Go Guard AlertThrottleManager with Python fallback."""
+    from core import sentinel_core_bridge
+
+    go_res = sentinel_core_bridge.evaluate_alert_throttle(
+        "remote",
+        alert_key,
+        storm_key,
+        cooldown_sec=cooldown_sec,
+        storm_window_sec=storm_window_sec,
+        storm_limit=storm_limit,
+    )
+    if go_res is not None:
+        return bool(go_res.get("allowed", False))
+
+    ts_now = time.monotonic() if now is None else now
+    _prune_remote_throttle(ts_now)
+    if storm_key and storm_window_sec > 0 and storm_limit > 0:
+        storm_count, storm_ts = _remote_storm_counters.get(storm_key, (0, 0.0))
+        if ts_now - storm_ts > storm_window_sec:
+            storm_info = (1, ts_now)
+        else:
+            storm_info = (storm_count + 1, storm_ts)
+        _remote_storm_counters[storm_key] = storm_info
+        if storm_info[0] > storm_limit:
+            return False
+
+    if alert_key and cooldown_sec > 0:
+        last_alert = recent_remote_traffic_alerts.get(alert_key, 0.0)
+        if ts_now - last_alert < cooldown_sec:
+            return False
+        recent_remote_traffic_alerts[alert_key] = ts_now
+    return True
+
+
+def _prune_remote_throttle(now: float) -> None:
+    """Evicts expired entries so the throttle maps stay bounded."""
+    if len(recent_remote_traffic_alerts) <= _ALERT_THROTTLE_MAX and not _remote_storm_counters and now % 60 > 5:
+        return
+    cutoff = now - _ALERT_THROTTLE_TTL
+    stale = [
+        k for k, ts in recent_remote_traffic_alerts.items()
+        if isinstance(ts, (int, float)) and ts < cutoff
+    ]
+    for k in stale:
+        recent_remote_traffic_alerts.pop(k, None)
+    while len(recent_remote_traffic_alerts) > _ALERT_THROTTLE_MAX:
+        recent_remote_traffic_alerts.pop(next(iter(recent_remote_traffic_alerts)), None)
+
+    stale_storm = [k for k, (_, ts) in _remote_storm_counters.items() if now - ts > _ALERT_THROTTLE_TTL]
+    for k in stale_storm:
+        _remote_storm_counters.pop(k, None)
+
+
+def _build_vps_alert_keyboard(target_ip: str) -> InlineKeyboardMarkup:
+    """Формирует единую клавиатуру Варианта 1 для WARN/ALERT-уведомлений VPS."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            build_inline_button(
+                get_traffic_text("btn_allow_ip_everywhere"),
+                callback_data=f"qwl:global:ip:{target_ip}",
+                style="success",
+                emoji_key="globe",
+            ),
+            build_copy_inline_button(
+                get_traffic_text("btn_copy_ip"),
+                target_ip,
+                fallback_callback=f"copy:ip:{target_ip}",
+            ),
+        ],
+        [
+            build_inline_button(
+                get_traffic_text("btn_open_bans"),
+                callback_data="ban_center_main",
+                style="danger",
+                emoji_key="ban",
+            ),
+            build_inline_button(
+                get_traffic_text("btn_open_status"),
+                callback_data="status_check",
+                style="primary",
+                emoji_key="chart",
+            ),
+        ],
+    ])
 
 def parse_remote_iptables_line(line):
-    """Парсинг логов iptables с префиксами REMOTE_CONN_IN/OUT через Go-ядро sentinel_core."""
+    """Парсинг логов iptables с префиксами REMOTE_CONN / REMOTE_CONN_OUT через Go-ядро sentinel_core."""
     from core import sentinel_core_bridge
     return sentinel_core_bridge.parse_iptables_line(line)
+
+
+def _match_ss_local_port(line: str, spt: int) -> bool:
+    """Matches spt strictly against the Local Address:Port column of `ss -atnup`."""
+    return match_ss_local_port(line, spt)
 
 
 async def get_and_kill_remote_process(server, spt):
@@ -37,33 +149,41 @@ async def get_and_kill_remote_process(server, spt):
     Возвращает кортеж (proc_name, pid) в случае успеха, иначе (None, None).
     """
     try:
+        spt_int = int(spt)
+    except (TypeError, ValueError):
+        return None, None
+    node_name = f"vps_{server['ip']}"
+    try:
         success, stdout, stderr = await asyncio.wait_for(run_remote_ssh_cmd(server, ["ss -atnup"]), timeout=5.0)
         if not success:
             logging.error("remote_ips_failed_to_execute_ss_-atnup", server['ip'], stderr)
             return None, None
             
-        for line in stdout.splitlines():
-            if f":{spt} " in line:
-                match = re.search(r'users:\(\("([^"]+)",(?:pid=)?(\d+)', line)
-                if match:
-                    proc_name, pid = match.groups()
-                    proc_name_lower = proc_name.lower().strip()
-                    is_critical = (
-                        any(kw in proc_name_lower for kw in ["hysteria", "xray", "sing-box"]) or
-                        settings.is_process_whitelisted(proc_name) or
-                        await is_whitelisted(node_name, process=proc_name)
-                    )
-                    if is_critical:
-                        logging.info("remote_ips_process_pid_whitelisted_termination_cancelled", server['ip'], proc_name, pid)
-                        return proc_name, "WHITELISTED"
-                    
-                    kill_success, _, kill_err = await run_remote_ssh_cmd(server, [f"kill -9 {pid}"])
-                    if kill_success:
-                        logging.info("remote_ips_process_pid_port_vps_successfully_terminated", server['ip'], proc_name, pid, spt)
-                        return proc_name, pid
-                    else:
-                        logging.error("remote_ips_failed_terminate_process_pid_vps", server['ip'], proc_name, pid, kill_err)
-                        return proc_name, None
+        ss_match = find_ss_process_by_port(stdout, spt_int)
+        if ss_match.get("has_process"):
+            proc_name = str(ss_match.get("process_name") or "")
+            pid = int(ss_match.get("pid") or 0)
+            if proc_name and pid > 0:
+                proc_name_lower = proc_name.lower().strip()
+                is_critical = (
+                    any(kw in proc_name_lower for kw in ["hysteria", "xray", "sing-box"]) or
+                    settings.is_process_whitelisted(proc_name) or
+                    await is_whitelisted(node_name, process=proc_name)
+                )
+                if is_critical:
+                    logging.info("remote_ips_process_pid_whitelisted_termination_cancelled", server['ip'], proc_name, pid)
+                    return proc_name, "WHITELISTED"
+
+                kill_success, _, kill_err = await asyncio.wait_for(
+                    run_remote_ssh_cmd(server, [f"kill -9 {pid}"]),
+                    timeout=5.0,
+                )
+                if kill_success:
+                    logging.info("remote_ips_process_pid_port_vps_successfully_terminated", server['ip'], proc_name, pid, spt_int)
+                    return proc_name, str(pid)
+                else:
+                    logging.error("remote_ips_failed_terminate_process_pid_vps", server['ip'], proc_name, pid, kill_err)
+                    return proc_name, None
     except Exception as e:
         logging.error("remote_ips_error_searching_and_killing_process", server['ip'], e)
     return None, None
@@ -138,6 +258,50 @@ async def _safe_get_client_by_connection(manager, client_ip, dst_ip, port, sourc
         return None
 
 
+async def _find_upstream_lxc_culprit(spectre_manager, dst_ip, dpt, exclude_email=None):
+    """Searches upstream LXC panels for the originating client matching dst_ip:dpt."""
+    for p in spectre_manager.get_lxc_panels():
+        try:
+            res_conn = await _safe_get_client_by_connection(
+                spectre_manager,
+                client_ip=None,
+                dst_ip=dst_ip,
+                port=dpt,
+                source_type=p.source_type,
+                source_id=str(p.identifier),
+                strict_target_only=True,
+            )
+            if res_conn:
+                email, panel, _source, _real_ip, tag = res_conn
+                if email and email != exclude_email and panel and str(panel.identifier) == str(p.identifier):
+                    return email, panel, tag
+        except Exception as e:
+            logging.debug(f"Investigation error on LXC panel {p.name}: {e}")
+    return None, None, None
+
+
+async def _disable_client_or_skip_if_banned(spectre_manager, panel, email: str):
+    """Disables client on target panel or everywhere; returns None if already blocked."""
+    if panel:
+        success_req, res_req = await panel.request("POST", "/api/security/disable-client", data={"email": email})
+        msg = res_req.get("msg", "") if isinstance(res_req, dict) else ""
+        if success_req and "already blocked" in msg.lower():
+            logging.info("Client %s is already blocked on %s, skipping duplicate alert", email, panel.name)
+            return None
+        ok = success_req and (res_req.get("success", False) if isinstance(res_req, dict) else False)
+        return [(panel.name, ok, msg or ("OK" if ok else "Error"))]
+
+    block_res = await spectre_manager.disable_client_everywhere(email)
+    all_already_blocked = len(block_res) > 0 and all(
+        "already blocked" in item[2].lower() or "not found" in item[2].lower()
+        for item in block_res
+    )
+    if all_already_blocked:
+        logging.info("Client %s was already blocked everywhere, skipping duplicate alert", email)
+        return None
+    return block_res
+
+
 async def investigate_and_resolve_remote_attack(server, dst_ip, dpt, tunnel_email, proto, src_ip, spt, source="tunnel"):
     """
     Асинхронная задача универсального расследования каскадной атаки:
@@ -163,49 +327,18 @@ async def investigate_and_resolve_remote_attack(server, dst_ip, dpt, tunnel_emai
         # 1. Ждем запись логов
         await asyncio.sleep(1.5)
         
-        culprit_client = None
-        target_panel = None
-        inbound_tag = None
-        
         # 2. Ищем виновника на upstream LXC панелях напрямую в их логах
-        lxc_panels = spectre_manager.get_lxc_panels()
-        for p in lxc_panels:
-            try:
-                res_conn = await _safe_get_client_by_connection(
-                    spectre_manager,
-                    client_ip=None,
-                    dst_ip=dst_ip,
-                    port=dpt,
-                    source_type=p.source_type,
-                    source_id=str(p.identifier),
-                    strict_target_only=True
-                )
-                if res_conn:
-                    email, panel, u_source, real_client_ip, tag = res_conn
-                    if email and email != tunnel_email and panel.identifier == str(p.identifier):
-                        culprit_client = email
-                        target_panel = panel
-                        inbound_tag = tag
-                        break
-            except Exception as e:
-                logging.debug(f"Investigation error on LXC panel {p.name}: {e}")
+        culprit_client, target_panel, inbound_tag = await _find_upstream_lxc_culprit(
+            spectre_manager, dst_ip, dpt, exclude_email=tunnel_email
+        )
                 
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
         
         if culprit_client:
             # Фаза 2: Нарушитель найден на upstream LXC!
-            if target_panel:
-                success, res = await target_panel.request("POST", "/api/security/disable-client", data={"email": culprit_client})
-                if success and "already blocked" in res.get("msg", "").lower():
-                    logging.info("Culprit %s was already blocked on %s, skipping duplicate alert", culprit_client, target_panel.name)
-                    return
-                block_res = [(target_panel.name, success and res.get("success", False), res.get("msg", "OK"))]
-            else:
-                block_res = await spectre_manager.disable_client_everywhere(culprit_client)
-                all_already_blocked = len(block_res) > 0 and all("already blocked" in item[2].lower() or "not found" in item[2].lower() for item in block_res)
-                if all_already_blocked:
-                    logging.info("Culprit %s was already blocked everywhere, skipping duplicate alert", culprit_client)
-                    return
+            block_res = await _disable_client_or_skip_if_banned(spectre_manager, target_panel, culprit_client)
+            if block_res is None:
+                return
                 
             _, block_details = spectre_manager.parse_action_results(block_res, action="ban")
             block_details_str = "\n".join(block_details)
@@ -214,13 +347,19 @@ async def investigate_and_resolve_remote_attack(server, dst_ip, dpt, tunnel_emai
             vps_panel = spectre_manager.get_panel_by_vps_ip(server['ip'])
             if vps_panel and tunnel_email:
                 success, res = await vps_panel.request("POST", "/api/security/enable-client", data={"email": tunnel_email})
-                unblock_res = [(vps_panel.name, success and res.get("success", False), res.get("msg", "OK"))]
+                res_msg = res.get("msg", "OK") if isinstance(res, dict) else "OK"
+                res_ok = res.get("success", False) if isinstance(res, dict) else False
+                unblock_res = [(vps_panel.name, success and res_ok, res_msg)]
             elif tunnel_email:
                 unblock_res = await spectre_manager.enable_client_everywhere(tunnel_email)
             else:
                 unblock_res = []
                 
-            _, unblock_details = spectre_manager.parse_action_results(unblock_res, action="unban") if unblock_res else ("", ["🟢 Туннель активен"])
+            _, unblock_details = (
+                spectre_manager.parse_action_results(unblock_res, action="unban")
+                if unblock_res
+                else ("", [get_traffic_text("remote_tunnel_active")])
+            )
             unblock_details_str = "\n".join(unblock_details)
             
             real_tunnel_display = await resolve_cascaded_tunnel_name(target_panel, server, vps_client_email=tunnel_email if tunnel_email != culprit_client else None, proto=proto)
@@ -263,8 +402,12 @@ async def investigate_and_resolve_remote_attack(server, dst_ip, dpt, tunnel_emai
                             if lines:
                                 break
                         if lines:
-                            last_lines = lines[-5:]
-                            xray_logs_summary += f"\n<b>Логи ({p.name}):</b>\n<code>" + "\n".join(last_lines) + "</code>\n"
+                            last_lines = [html.escape(l) for l in lines[-5:]]
+                            xray_logs_summary += get_traffic_text(
+                                "remote_logs_lxc_header",
+                                panel_name=html.escape(p.name),
+                                logs="\n".join(last_lines),
+                            )
                     except Exception as e:
                         logging.error(f"Failed to gather LXC logs: {e}")
                             
@@ -286,17 +429,28 @@ async def investigate_and_resolve_remote_attack(server, dst_ip, dpt, tunnel_emai
                         if success_ssh and stdout_ssh:
                             lines = stdout_ssh.splitlines()
                     if lines:
-                        clean_lines = [re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', line) for line in lines[-5:]]
-                        hysteria_logs_summary += f"\n<b>Логи Hysteria (VPS {server['ip']}):</b>\n<code>" + "\n".join(clean_lines) + "</code>\n"
+                        clean_lines = [html.escape(re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', line)) for line in lines[-5:]]
+                        hysteria_logs_summary += get_traffic_text(
+                            "remote_logs_hysteria_header",
+                            ip=html.escape(str(server['ip'])),
+                            logs="\n".join(clean_lines),
+                        )
                 except Exception as e:
                     logging.error(f"Failed to gather VPS logs: {e}")
                     
                 logs_text = xray_logs_summary + hysteria_logs_summary
                 if not logs_text.strip():
-                    logs_text = "<i>(Не удалось собрать фрагменты логов)</i>"
+                    logs_text = get_traffic_text("remote_logs_empty")
                     
                 keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="🔓 Разблокировать туннель", callback_data=f"unban_tunnel:{tunnel_email}")]
+                    [
+                        build_inline_button(
+                            get_traffic_text("btn_unban_tunnel"),
+                            callback_data=f"unban_tunnel:{tunnel_email}",
+                            style="primary",
+                            emoji_key="lock",
+                        )
+                    ]
                 ])
                 
                 msg = get_ips_investigation_failed_alert(
@@ -306,24 +460,19 @@ async def investigate_and_resolve_remote_attack(server, dst_ip, dpt, tunnel_emai
             else:
                 # Прямой клиент Xray/Singbox на самом VPS — перманентно баним его на панели VPS
                 vps_panel = spectre_manager.get_panel_by_vps_ip(server['ip'])
-                if vps_panel:
-                    success_req, res_req = await vps_panel.request("POST", "/api/security/disable-client", data={"email": tunnel_email})
-                    if success_req and "already blocked" in res_req.get("msg", "").lower():
-                        logging.info("Direct client %s is already blocked, skipping duplicate alert", tunnel_email)
-                        return
-                    block_res = [(vps_panel.name, success_req and res_req.get("success", False), res_req.get("msg", "OK"))]
-                else:
-                    block_res = await spectre_manager.disable_client_everywhere(tunnel_email)
-                    all_already_blocked = len(block_res) > 0 and all("already blocked" in item[2].lower() or "not found" in item[2].lower() for item in block_res)
-                    if all_already_blocked:
-                        logging.info("Direct client %s is already blocked everywhere, skipping duplicate alert", tunnel_email)
-                        return
+                block_res = await _disable_client_or_skip_if_banned(spectre_manager, vps_panel, tunnel_email)
+                if block_res is None:
+                    return
                     
                 _, block_details = spectre_manager.parse_action_results(block_res, action="ban")
                 block_details_str = "\n".join(block_details)
                 
                 proc_name, killed_pid = await get_and_kill_remote_process(server, spt)
-                proc_info = f" (Процесс: <code>{proc_name}</code>, PID: <code>{killed_pid}</code>)" if proc_name and killed_pid else ""
+                proc_info = (
+                    get_traffic_text("remote_proc_info", proc_name=html.escape(proc_name), killed_pid=killed_pid)
+                    if proc_name and killed_pid
+                    else ""
+                )
                 msg = get_ips_xray_attack_alert(
                     server['ip'], tunnel_email, proto, src_ip, spt, dst_ip, dpt, block_details_str, proc_info, timestamp
                 )
@@ -351,20 +500,18 @@ async def handle_remote_traffic_line(line, server=None):
         if dst in ['127.0.0.1', '::1', 'localhost'] or src in ['127.0.0.1', '::1', 'localhost'] or dst == src:
             return
             
-        is_sensitive = dpt in [22, 3389, 3306, 5432, 27017, 8006]
+        is_sensitive = settings.is_sensitive_lxc_port(dpt)
         
-        now = asyncio.get_event_loop().time()
+        now = time.monotonic()
+        _prune_remote_throttle(now)
         throttle_key = f"remote_traffic_{server['ip']}_{direction}_{src}_{dst}_{dpt}"
         
         if direction == 'IN' and is_sensitive:
             if not settings.is_trusted_admin_ip(src):
-                last_alert = recent_remote_traffic_alerts.get(throttle_key, 0)
-                if now - last_alert < 60:
+                if not _evaluate_remote_throttle(throttle_key, cooldown_sec=60, now=now):
                     return
-                recent_remote_traffic_alerts[throttle_key] = now
 
                 node_name = f"vps_{server['ip']}"
-                from core.db import is_whitelisted
                 if await is_whitelisted(node_name, ip=src, port=dpt):
                     logging.info("remote_ips_incoming_connection_from_to_is", server['ip'], src, dpt)
                     return
@@ -373,15 +520,12 @@ async def handle_remote_traffic_line(line, server=None):
                 msg = get_ips_sensitive_access_alert(
                     server['ip'], proto, src, spt, dst, dpt, timestamp
                 )
-                await send_alert_to_admins(msg, parse_mode="markdown")
+                await send_alert_to_admins(msg, parse_mode="markdown", reply_markup=_build_vps_alert_keyboard(src))
         elif direction == 'OUT' and is_sensitive:
-            last_alert = recent_remote_traffic_alerts.get(throttle_key, 0)
-            if now - last_alert < 60:
+            if not _evaluate_remote_throttle(throttle_key, cooldown_sec=60, now=now):
                 return
-            recent_remote_traffic_alerts[throttle_key] = now
 
             node_name = f"vps_{server['ip']}"
-            from core.db import is_whitelisted
             if await is_whitelisted(node_name, ip=dst, port=dpt):
                 logging.info("remote_ips_outgoing_connection_to_is_whitelisted", server['ip'], dst, dpt)
                 return
@@ -390,31 +534,10 @@ async def handle_remote_traffic_line(line, server=None):
             from core.spectre_client import spectre_manager
 
             # 1. Сначала проверяем, не пришел ли этот трафик через каскад с домашней LXC-панели
-            culprit_client = None
-            target_panel = None
-            upstream_inbound_tag = None
-            
             lxc_panels = spectre_manager.get_lxc_panels()
-            for p in lxc_panels:
-                try:
-                    res_upstream = await _safe_get_client_by_connection(
-                        spectre_manager,
-                        client_ip=None,
-                        dst_ip=dst,
-                        port=dpt,
-                        source_type=p.source_type,
-                        source_id=str(p.identifier),
-                        strict_target_only=True
-                    )
-                    if res_upstream:
-                        u_email, u_panel, u_source, u_real_ip, u_tag = res_upstream
-                        if u_email and u_panel.identifier == str(p.identifier):
-                            culprit_client = u_email
-                            target_panel = u_panel
-                            upstream_inbound_tag = u_tag
-                            break
-                except Exception as e:
-                    logging.debug(f"Error checking upstream LXC panel {p.name}: {e}")
+            culprit_client, target_panel, upstream_inbound_tag = await _find_upstream_lxc_culprit(
+                spectre_manager, dst, dpt
+            )
 
             # 2. Ищем учетную запись на самом удаленном VPS (строго на этом VPS)
             res_connection = None
@@ -428,7 +551,7 @@ async def handle_remote_traffic_line(line, server=None):
                     source_id=server['ip'],
                     strict_target_only=True
                 )
-                if raw_conn and raw_conn[1].source_type == 'vps' and str(raw_conn[1].identifier) == str(server['ip']):
+                if raw_conn and raw_conn[1] is not None and raw_conn[1].source_type == 'vps' and str(raw_conn[1].identifier) == str(server['ip']):
                     res_connection = raw_conn
             except Exception as e:
                 logging.error(f"Error resolving remote traffic client on VPS: {e}")
@@ -437,11 +560,9 @@ async def handle_remote_traffic_line(line, server=None):
             # СЦЕНАРИЙ 1: Найден реальный нарушитель на домашней LXC-панели!
             if culprit_client:
                 # Блокируем ТОЛЬКО нарушителя на его домашней панели LXC
-                success_req, res_req = await target_panel.request("POST", "/api/security/disable-client", data={"email": culprit_client})
-                if success_req and "already blocked" in res_req.get("msg", "").lower():
-                    logging.info("Client %s is already blocked on %s, skipping duplicate alert", culprit_client, target_panel.name)
+                block_res = await _disable_client_or_skip_if_banned(spectre_manager, target_panel, culprit_client)
+                if block_res is None:
                     return
-                block_res = [(target_panel.name, success_req and res_req.get("success", False), res_req.get("msg", "OK"))]
                 _, block_details = spectre_manager.parse_action_results(block_res, action="ban")
                 block_details_str = "\n".join(block_details)
                 
@@ -455,13 +576,17 @@ async def handle_remote_traffic_line(line, server=None):
                     if vps_panel:
                         await vps_panel.request("POST", "/api/security/enable-client", data={"email": vps_inbound_account})
                         
-                unblock_details_str = f"• {server['ip']}: 🟢 Транзитный канал ({real_tunnel_display}) активен для всех остальных клиентов"
+                unblock_details_str = get_traffic_text(
+                    "remote_transit_active",
+                    ip=html.escape(str(server['ip'])),
+                    tunnel=html.escape(real_tunnel_display),
+                )
                 
                 from core.db import log_ips_incident
-                await log_ips_incident(attacker_ip=src, tunnel_name=f"Cascaded-{target_panel.name}", attacker_email=culprit_client, reaction_time="< 0.5s")
+                await log_ips_incident(attacker_ip=src, tunnel_name=f"Cascaded-{target_panel.name if target_panel else 'LXC'}", attacker_email=culprit_client, reaction_time="< 0.5s")
                 
                 msg = get_ips_investigation_success_alert(
-                    culprit_client, real_tunnel_display, target_panel.name,
+                    culprit_client, real_tunnel_display, target_panel.name if target_panel else 'LXC',
                     server['ip'], dst, dpt, block_details_str, unblock_details_str, timestamp,
                     inbound_tag=upstream_inbound_tag
                 )
@@ -487,7 +612,15 @@ async def handle_remote_traffic_line(line, server=None):
                             await panel.request("POST", "/api/security/disable-client", data={"email": email})
                         recent_remote_traffic_alerts[tunnel_throttle_key] = now
                         msg = get_ips_hysteria_attack_alert(
-                            server['ip'], email, proto, src_display, spt, dst, dpt, f"• {panel.name if panel else server['ip']}: Временная заморозка туннеля", timestamp
+                            server['ip'],
+                            email,
+                            proto,
+                            src_display,
+                            spt,
+                            dst,
+                            dpt,
+                            get_traffic_text("remote_tunnel_frozen", target=html.escape(panel.name if panel else str(server['ip']))),
+                            timestamp,
                         )
                         await send_alert_to_admins(msg, parse_mode="markdown")
                         
@@ -497,23 +630,14 @@ async def handle_remote_traffic_line(line, server=None):
                     return
                 else:
                     # Это автономный VPS без каскадных LXC панелей — баним прямого клиента VPS
-                    start_time = asyncio.get_event_loop().time()
-                    if panel:
-                        success_req, res_req = await panel.request("POST", "/api/security/disable-client", data={"email": email})
-                        if success_req and "already blocked" in res_req.get("msg", "").lower():
-                            logging.info("Client %s is already blocked, skipping duplicate alert", email)
-                            return
-                        block_res = [(panel.name, success_req and res_req.get("success", False), res_req.get("msg", "OK"))]
-                    else:
-                        block_res = await spectre_manager.disable_client_everywhere(email)
-                        all_already_blocked = len(block_res) > 0 and all("already blocked" in item[2].lower() or "not found" in item[2].lower() for item in block_res)
-                        if all_already_blocked:
-                            logging.info("Client %s is already blocked everywhere, skipping duplicate alert", email)
-                            return
+                    start_time = time.monotonic()
+                    block_res = await _disable_client_or_skip_if_banned(spectre_manager, panel, email)
+                    if block_res is None:
+                        return
                         
                     recent_remote_traffic_alerts[tunnel_throttle_key] = now
                         
-                    reaction_time = f"{asyncio.get_event_loop().time() - start_time:.3f}s"
+                    reaction_time = f"{time.monotonic() - start_time:.3f}s"
                     from core.db import log_ips_incident
                     await log_ips_incident(attacker_ip=src, tunnel_name="Direct-VPS", attacker_email=email, reaction_time=reaction_time)
                     
@@ -521,7 +645,11 @@ async def handle_remote_traffic_line(line, server=None):
                     block_details_str = "\n".join(block_details)
                     
                     proc_name, killed_pid = await get_and_kill_remote_process(server, spt)
-                    proc_info = f" (Процесс: <code>{proc_name}</code>, PID: <code>{killed_pid}</code>)" if proc_name and killed_pid else ""
+                    proc_info = (
+                        get_traffic_text("remote_proc_info", proc_name=html.escape(proc_name), killed_pid=killed_pid)
+                        if proc_name and killed_pid
+                        else ""
+                    )
                     msg = get_ips_xray_attack_alert(
                         server['ip'], email, proto, src_display, spt, dst, dpt, block_details_str, proc_info, timestamp, inbound_tag=inbound_tag
                     )
@@ -545,11 +673,55 @@ async def handle_remote_traffic_line(line, server=None):
                         server['ip'], proc_name, killed_pid, proto, src, spt, dst, dpt, timestamp
                     )
             else:
-                proc_info = f" (Процесс: <code>{proc_name}</code>)" if proc_name else ""
                 msg = get_ips_process_warning_alert(
                     server['ip'], proc_name, proto, src, spt, dst, dpt, timestamp
                 )
+                await send_alert_to_admins(msg, parse_mode="markdown", reply_markup=_build_vps_alert_keyboard(dst))
+                return
             await send_alert_to_admins(msg, parse_mode="markdown")
+        elif not is_sensitive:
+            target_ip = src if direction == 'IN' else dst
+            if direction == 'IN' and settings.is_trusted_admin_ip(src):
+                return
+
+            from core import sentinel_core_bridge
+            lang = getattr(settings, "bot_language", "ru") or "ru"
+            classify_ev = dict(event)
+            classify_ev.setdefault("source_scope", "vps")
+            risk_level, label, desc = sentinel_core_bridge.classify_connection(
+                classify_ev,
+                policy=settings.get_classifier_policy_defaults(),
+                lang=lang,
+            )
+            if risk_level not in ("WARNING", "CRITICAL"):
+                return
+
+            node_name = f"vps_{server['ip']}"
+            if await is_whitelisted(node_name, ip=target_ip, port=dpt):
+                return
+
+            # Защита от спама и троттлинг через Go AlertThrottleManager (с fallback на dicts)
+            storm_key = (
+                f"remote_storm_{server['ip']}"
+                if (direction == 'OUT' and is_unusual_port_label(label))
+                else ""
+            )
+            susp_key = f"remote_suspicious_{server['ip']}_{direction}_{target_ip}_{dpt}"
+            if not _evaluate_remote_throttle(
+                susp_key,
+                cooldown_sec=30,
+                storm_key=storm_key,
+                storm_window_sec=30,
+                storm_limit=3,
+                now=now,
+            ):
+                return
+
+            timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+            msg = get_ips_vps_suspicious_alert(
+                server['ip'], label, desc, direction, proto, src, spt, dst, dpt, timestamp
+            )
+            await send_alert_to_admins(msg, parse_mode="markdown", reply_markup=_build_vps_alert_keyboard(target_ip))
     except Exception as e:
         logging.error("error_traffic_logs_handler_remote_server", server['ip'], e)
 

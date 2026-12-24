@@ -17,7 +17,7 @@ from ..core.common import (
     log_info,
     log_success,
     log_warn,
-    run_command,
+    reload_enable_restart_systemd,
 )
 
 
@@ -75,17 +75,7 @@ class ServiceManager:
             except Exception as e:
                 log_warn(f"Не удалось обновить unit-файл {self.AGENT_SERVICE_NAME}: {e}")
 
-            try:
-                run_command(["systemctl", "daemon-reload"], check=False, timeout=10.0)
-                run_command(["systemctl", "enable", self.AGENT_SERVICE_NAME], check=False, timeout=10.0)
-                res = run_command(["systemctl", "restart", self.AGENT_SERVICE_NAME], check=False, timeout=25.0)
-                if res.returncode == 0:
-                    log_success(f"Служба {BOLD}{self.AGENT_SERVICE_NAME}.service{RESET} успешно перезапущена!")
-                else:
-                    log_warn(f"Не удалось перезапустить {self.AGENT_SERVICE_NAME}.service (код {res.returncode})")
-                    success = False
-            except Exception as e:
-                log_warn(f"Ошибка при перезапуске {self.AGENT_SERVICE_NAME}: {e}")
+            if not reload_enable_restart_systemd(self.AGENT_SERVICE_NAME, warn_on_error=True):
                 success = False
 
         # 2. Update & restart Sentinel Panel if service unit exists
@@ -99,16 +89,7 @@ class ServiceManager:
                 except Exception as e:
                     log_warn(f"Не удалось скопировать unit-файл панели: {e}")
 
-            try:
-                run_command(["systemctl", "daemon-reload"], check=False, timeout=10.0)
-                run_command(["systemctl", "enable", self.PANEL_SERVICE_NAME], check=False, timeout=10.0)
-                res = run_command(["systemctl", "restart", self.PANEL_SERVICE_NAME], check=False, timeout=25.0)
-                if res.returncode == 0:
-                    log_success(f"Служба {BOLD}{self.PANEL_SERVICE_NAME}.service{RESET} успешно перезапущена!")
-                else:
-                    success = False
-            except Exception as e:
-                log_warn(f"Предупреждение при перезапуске службы панели: {e}")
+            if not reload_enable_restart_systemd(self.PANEL_SERVICE_NAME, warn_on_error=True):
                 success = False
 
         return success
