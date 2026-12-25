@@ -137,6 +137,9 @@ class Settings(BaseSettings):
     opnsense_verify_ssl: bool = Field(default=False, validation_alias='OPNSENSE_VERIFY_SSL')
     opnsense_ban_alias: str = Field(default='sentinel_blocked_ips', validation_alias='OPNSENSE_BAN_ALIAS')
     opnsense_lan_interface: str = Field(default='lan', validation_alias='OPNSENSE_LAN_INTERFACE')
+    opnsense_syslog_host: str = Field(default='0.0.0.0', validation_alias='OPNSENSE_SYSLOG_HOST')
+    opnsense_syslog_port: int = Field(default=5514, validation_alias='OPNSENSE_SYSLOG_PORT')
+    opnsense_syslog_allowed_ips: List[str] | str = Field(default_factory=list, validation_alias='OPNSENSE_SYSLOG_ALLOWED_IPS')
 
     # Параметры удаленных серверов
     # Параметры удаленных серверов
@@ -277,16 +280,36 @@ class Settings(BaseSettings):
 
     def get_router_gateway_ips(self) -> List[str]:
         """Возвращает список IP-адресов шлюза/роутера для корректной работы gateway_attack детектора."""
+        import ipaddress
+        from urllib.parse import urlparse
+
         ips: List[str] = ["127.0.0.1", "::1"]
         raw = getattr(self, "router_gateway_ip", "") or ""
         for item in str(raw).split(","):
             ip = self._extract_ip_from_host(item)
             if ip and ip not in ips:
                 ips.append(ip)
-        ssh_ip = self._extract_ip_from_host(getattr(self, "router_ssh_host", "") or "")
-        if ssh_ip and ssh_ip not in ips:
-            ips.append(ssh_ip)
-        if not raw and not ssh_ip:
+
+        raw_api = (getattr(self, "opnsense_api_url", "") or "").strip()
+        api_ip = ""
+        if raw_api and (getattr(self, "router_type", "") or "").strip().lower() == "opnsense":
+            parsed = urlparse(raw_api if "://" in raw_api else f"https://{raw_api}")
+            host_candidate = parsed.hostname or ""
+            try:
+                ipaddress.ip_address(host_candidate)
+                api_ip = host_candidate
+            except ValueError:
+                api_ip = ""
+            if api_ip and api_ip not in ips:
+                ips.append(api_ip)
+
+        mode = (getattr(self, "router_monitor_mode", "") or "").strip().lower()
+        ssh_host = getattr(self, "router_ssh_host", "") or ""
+        ssh_ip = self._extract_ip_from_host(ssh_host)
+        if ssh_ip and (not raw and not api_ip or (mode != "syslog_udp" and "router_ssh_host" in self.model_fields_set)):
+            if ssh_ip not in ips:
+                ips.append(ssh_ip)
+        if not raw and not ssh_ip and not api_ip:
             ips.append("192.168.1.1")
         return ips
 
@@ -315,6 +338,38 @@ class Settings(BaseSettings):
         if parsed.port:
             return int(parsed.port)
         return 80 if parsed.scheme == "http" else 443
+
+    def get_opnsense_syslog_allowed_ips(self) -> List[str]:
+        """Возвращает список разрешённых IP/CIDR/хостов отправителя для UDP syslog OPNsense."""
+        from urllib.parse import urlparse
+
+        explicit = list(self.opnsense_syslog_allowed_ips or [])
+        if explicit:
+            return explicit
+
+        allowed: List[str] = []
+
+        def _add(candidate: str) -> None:
+            val = self._extract_ip_from_host(candidate)
+            if val and val not in allowed:
+                allowed.append(val)
+
+        raw_gw = getattr(self, "router_gateway_ip", "") or ""
+        for item in str(raw_gw).split(","):
+            _add(item)
+
+        raw_api = (getattr(self, "opnsense_api_url", "") or "").strip()
+        if raw_api:
+            parsed = urlparse(raw_api if "://" in raw_api else f"https://{raw_api}")
+            if parsed.hostname:
+                _add(parsed.hostname)
+
+        mode = (getattr(self, "router_monitor_mode", "") or "").strip().lower()
+        ssh_host = getattr(self, "router_ssh_host", "") or ""
+        if ssh_host and (not allowed or (mode != "syslog_udp" and "router_ssh_host" in self.model_fields_set)):
+            _add(ssh_host)
+
+        return allowed
 
     def get_classifier_policy_defaults(self, proxmox_host: Optional[str] = None) -> Dict[str, Any]:
         return {
@@ -421,7 +476,7 @@ class Settings(BaseSettings):
         return parsed
 
     @field_validator(
-        'trusted_admin_ips', 'vpn_ignore_users', 'ips_process_whitelist', 'remote_monitor_ignore_keys', 'remote_monitor_ignore_ips', 'sudo_ignore_users',
+        'trusted_admin_ips', 'vpn_ignore_users', 'ips_process_whitelist', 'remote_monitor_ignore_keys', 'remote_monitor_ignore_ips', 'sudo_ignore_users', 'opnsense_syslog_allowed_ips',
         mode='before'
     )
     @classmethod

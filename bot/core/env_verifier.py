@@ -71,15 +71,21 @@ def verify_env_configuration():
         # 5. Блокировки на роутере
         is_router_missing_details = False
         is_opnsense_missing_api = False
+        is_opnsense_missing_host = False
+        router_type = (settings.router_type or "").strip().lower()
+        router_mode = (getattr(settings, "router_monitor_mode", "") or "").strip().lower()
+        is_opnsense_syslog_udp = router_type == "opnsense" and router_mode == "syslog_udp"
         if settings.router_monitor_enable:
-            if not all([settings.router_ssh_host, settings.router_ssh_user]):
+            if not is_opnsense_syslog_udp and not all([settings.router_ssh_host, settings.router_ssh_user]):
                 is_router_missing_details = True
                 missing.append(_("logs", "env_verifier_router_ssh"))
-            if (settings.router_type or "").strip().lower() == "opnsense" and not (
-                settings.opnsense_api_key and settings.opnsense_api_secret
-            ):
-                is_opnsense_missing_api = True
-                missing.append(_("logs", "env_verifier_opnsense_api"))
+            if router_type == "opnsense":
+                if not settings.get_opnsense_api_base_url():
+                    is_opnsense_missing_host = True
+                    missing.append(_("logs", "env_verifier_opnsense_url"))
+                if not (settings.opnsense_api_key and settings.opnsense_api_secret):
+                    is_opnsense_missing_api = True
+                    missing.append(_("logs", "env_verifier_opnsense_api"))
         else:
             missing.append(_("logs", "env_verifier_router_enable"))
             
@@ -159,6 +165,10 @@ def verify_env_configuration():
                     prompt_variable("ROUTER_SSH_USER", 
                                     echo_lang("Имя пользователя SSH роутера (ROUTER_SSH_USER)", "Router SSH username (ROUTER_SSH_USER)"), 
                                     "root")
+                if is_opnsense_missing_host:
+                    prompt_variable("OPNSENSE_API_URL",
+                                    echo_lang("URL OPNsense REST API (например, https://192.168.1.1)", "OPNsense REST API URL (e.g., https://192.168.1.1)"),
+                                    "https://192.168.1.1")
                 if is_opnsense_missing_api:
                     prompt_variable("OPNSENSE_API_KEY",
                                     echo_lang("Ключ OPNsense REST API (OPNSENSE_API_KEY)", "OPNsense REST API Key (OPNSENSE_API_KEY)"))

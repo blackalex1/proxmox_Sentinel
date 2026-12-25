@@ -518,80 +518,118 @@ except Exception as e:
             prompt_var "PROXY_URL" "$(echo_lang "Прокси для Telegram (PROXY_URL, оставьте пустым если не требуется)" "Proxy for Telegram (PROXY_URL, leave empty if not required)")" "${INSTALL_PROXY}"
             prompt_bool "ENABLE_FREE_PROXY_ROTATION" "$(echo_lang "Включить автоматическую ротацию бесплатных прокси при сбое?" "Enable automatic free proxy rotation on failure?")" "False"
         
-            # Мониторинг роутера через SSH conntrack/iptables
-            prompt_bool "ROUTER_MONITOR_ENABLE" "$(echo_lang "Включить мониторинг трафика роутера через SSH?" "Enable router traffic monitoring via SSH?")" "False"
+            # Мониторинг трафика и блокировки на роутере
+            prompt_bool "ROUTER_MONITOR_ENABLE" "$(echo_lang "Включить мониторинг трафика и блокировки на роутере?" "Enable router traffic monitoring and blocking?")" "False"
             router_enabled=$(grep -E "^ROUTER_MONITOR_ENABLE=" "${ENV_FILE}" | cut -d'=' -f2- | tr '[:upper:]' '[:lower:]')
             if [ "${router_enabled}" = "true" ] || [ "${router_enabled}" = "1" ] || [ "${router_enabled}" = "y" ] || [ "${router_enabled}" = "yes" ]; then
                 while true; do
-                    # 1. Сначала опрашиваем параметры подключения для проведения теста
-                    prompt_var "ROUTER_SSH_HOST" "$(echo_lang "IP-адрес SSH роутера (ROUTER_SSH_HOST)" "Router SSH IP address (ROUTER_SSH_HOST)")" "192.168.1.1"
-                    prompt_var "ROUTER_SSH_PORT" "$(echo_lang "Порт SSH роутера (ROUTER_SSH_PORT)" "Router SSH port (ROUTER_SSH_PORT)")" "22"
-                    prompt_var "ROUTER_SSH_USER" "$(echo_lang "Имя пользователя SSH роутера (ROUTER_SSH_USER)" "Router SSH username (ROUTER_SSH_USER)")" "root"
-                    
-                    local current_pass=""
-                    local current_key=""
-                    if [ -f "${ENV_FILE}" ]; then
-                        current_pass=$(grep -E "^ROUTER_SSH_PASSWORD=" "${ENV_FILE}" | cut -d'=' -f2-)
-                        current_key=$(grep -E "^ROUTER_SSH_KEY=" "${ENV_FILE}" | cut -d'=' -f2-)
-                    fi
-
-                    local default_method="1"
-                    if [ -z "${current_pass}" ] && [ -n "${current_key}" ] && [ "${current_key}" != "config/id_rsa_router" ]; then
-                        default_method="2"
-                    fi
-
-                    print_lang "\n${BLUE}👉 Выберите метод авторизации на роутере:${NC}" "\n${BLUE}👉 Select router authorization method:${NC}"
-                    print_lang "   1) По паролю (ROUTER_SSH_PASSWORD)" "   1) By password (ROUTER_SSH_PASSWORD)"
-                    print_lang "   2) По SSH-ключу (ROUTER_SSH_KEY)" "   2) By SSH key (ROUTER_SSH_KEY)"
-                    if [ "${INSTALL_LANG}" = "ru" ]; then
-                        read -rp "   Выберите вариант (1 или 2) [по умолчанию: ${default_method}]: " auth_method
-                    else
-                        read -rp "   Select option (1 or 2) [default: ${default_method}]: " auth_method
-                    fi
-                    if [ -z "${auth_method}" ]; then
-                        auth_method="${default_method}"
-                    fi
-
-                    if [ "${auth_method}" = "2" ]; then
-                        set_env_var "ROUTER_SSH_PASSWORD" "" "${ENV_FILE}"
-                        prompt_var "ROUTER_SSH_KEY" "$(echo_lang "Путь к приватному SSH ключу роутера (ROUTER_SSH_KEY)" "Path to router private SSH key (ROUTER_SSH_KEY)")" "config/id_rsa_router"
-                    else
-                        set_env_var "ROUTER_SSH_KEY" "" "${ENV_FILE}"
-                        prompt_var "ROUTER_SSH_PASSWORD" "$(echo_lang "Пароль SSH роутера (ROUTER_SSH_PASSWORD)" "Router SSH password (ROUTER_SSH_PASSWORD)")" ""
-                    fi
-
                     prompt_var "ROUTER_TYPE" "$(echo_lang "Тип операционной системы роутера (openwrt/keenetic/generic/opnsense)" "Router operating system type (openwrt/keenetic/generic/opnsense)")" "openwrt"
                     local selected_router_type
                     selected_router_type=$(grep -E "^ROUTER_TYPE=" "${ENV_FILE}" | cut -d'=' -f2- | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ')
+
+                    local opnsense_mode="filterlog"
                     if [ "${selected_router_type}" = "opnsense" ]; then
-                        prompt_var "OPNSENSE_API_URL" "$(echo_lang "URL OPNsense REST API (оставьте пустым для https://<ROUTER_SSH_HOST>)" "OPNsense REST API URL (leave empty for https://<ROUTER_SSH_HOST>)")" ""
+                        print_lang "\n${BLUE}👉 Выберите режим работы с OPNsense:${NC}" "\n${BLUE}👉 Select OPNsense integration mode:${NC}"
+                        print_lang "   1) Remote Syslog UDP + REST API (Рекомендуется, БЕЗ SSH)" "   1) Remote Syslog UDP + REST API (Recommended, NO SSH)"
+                        print_lang "   2) SSH + REST API (стрим /var/log/filter/latest.log)" "   2) SSH + REST API (/var/log/filter/latest.log stream)"
+                        if [ "${INSTALL_LANG}" = "ru" ]; then
+                            read -rp "   Выберите вариант (1 или 2) [по умолчанию: 1]: " opnsense_choice
+                        else
+                            read -rp "   Select option (1 or 2) [default: 1]: " opnsense_choice
+                        fi
+                        if [ -z "${opnsense_choice}" ] || [ "${opnsense_choice}" = "1" ]; then
+                            opnsense_mode="syslog_udp"
+                        else
+                            opnsense_mode="filterlog"
+                        fi
+                        set_env_var "ROUTER_MONITOR_MODE" "${opnsense_mode}" "${ENV_FILE}"
+                    fi
+
+                    if [ "${selected_router_type}" = "opnsense" ] && [ "${opnsense_mode}" = "syslog_udp" ]; then
+                        set_env_var "ROUTER_SSH_HOST" "" "${ENV_FILE}"
+                        set_env_var "ROUTER_SSH_PASSWORD" "" "${ENV_FILE}"
+                        set_env_var "ROUTER_SSH_KEY" "" "${ENV_FILE}"
+                        prompt_var "OPNSENSE_API_URL" "$(echo_lang "URL OPNsense REST API (например, https://192.168.1.1)" "OPNsense REST API URL (e.g., https://192.168.1.1)")" "https://192.168.1.1"
                         prompt_var "OPNSENSE_API_KEY" "$(echo_lang "Ключ OPNsense REST API (OPNSENSE_API_KEY)" "OPNsense REST API Key (OPNSENSE_API_KEY)")" ""
                         prompt_var "OPNSENSE_API_SECRET" "$(echo_lang "Секрет OPNsense REST API (OPNSENSE_API_SECRET)" "OPNsense REST API Secret (OPNSENSE_API_SECRET)")" ""
                         prompt_var "OPNSENSE_BAN_ALIAS" "$(echo_lang "Имя Alias для блокировок на OPNsense (OPNSENSE_BAN_ALIAS)" "OPNsense ban alias name (OPNSENSE_BAN_ALIAS)")" "sentinel_blocked_ips"
                         prompt_var "OPNSENSE_LAN_INTERFACE" "$(echo_lang "Имя LAN-интерфейса OPNsense (OPNSENSE_LAN_INTERFACE)" "OPNsense LAN interface name (OPNSENSE_LAN_INTERFACE)")" "lan"
-                        prompt_var "ROUTER_GATEWAY_IP" "$(echo_lang "LAN IP шлюза OPNsense (если отличается от ROUTER_SSH_HOST)" "OPNsense LAN gateway IP (if different from ROUTER_SSH_HOST)")" ""
+                        prompt_var "ROUTER_GATEWAY_IP" "$(echo_lang "LAN IP шлюза OPNsense (если отличается от хоста в OPNSENSE_API_URL)" "OPNsense LAN gateway IP (if different from OPNSENSE_API_URL host)")" ""
+                        prompt_var "OPNSENSE_SYSLOG_HOST" "$(echo_lang "Локальный IP для приёма UDP syslog (OPNSENSE_SYSLOG_HOST)" "Local bind IP for UDP syslog listener (OPNSENSE_SYSLOG_HOST)")" "0.0.0.0"
+                        prompt_var "OPNSENSE_SYSLOG_PORT" "$(echo_lang "UDP-порт для приёма Remote Syslog от OPNsense (OPNSENSE_SYSLOG_PORT)" "UDP port for OPNsense Remote Syslog listener (OPNSENSE_SYSLOG_PORT)")" "5514"
+                        prompt_var "OPNSENSE_SYSLOG_ALLOWED_IPS" "$(echo_lang "Разрешённые IP OPNsense через запятую (пусто = авто, * = любые)" "Allowed OPNsense syslog source IPs, comma-separated (empty = auto, * = any)")" ""
+                    else
+                        # 1. Опрашиваем параметры SSH-подключения
+                        prompt_var "ROUTER_SSH_HOST" "$(echo_lang "IP-адрес SSH роутера (ROUTER_SSH_HOST)" "Router SSH IP address (ROUTER_SSH_HOST)")" "192.168.1.1"
+                        prompt_var "ROUTER_SSH_PORT" "$(echo_lang "Порт SSH роутера (ROUTER_SSH_PORT)" "Router SSH port (ROUTER_SSH_PORT)")" "22"
+                        prompt_var "ROUTER_SSH_USER" "$(echo_lang "Имя пользователя SSH роутера (ROUTER_SSH_USER)" "Router SSH username (ROUTER_SSH_USER)")" "root"
+
+                        local current_pass=""
+                        local current_key=""
+                        if [ -f "${ENV_FILE}" ]; then
+                            current_pass=$(grep -E "^ROUTER_SSH_PASSWORD=" "${ENV_FILE}" | cut -d'=' -f2-)
+                            current_key=$(grep -E "^ROUTER_SSH_KEY=" "${ENV_FILE}" | cut -d'=' -f2-)
+                        fi
+
+                        local default_method="1"
+                        if [ -z "${current_pass}" ] && [ -n "${current_key}" ] && [ "${current_key}" != "config/id_rsa_router" ]; then
+                            default_method="2"
+                        fi
+
+                        print_lang "\n${BLUE}👉 Выберите метод авторизации на роутере:${NC}" "\n${BLUE}👉 Select router authorization method:${NC}"
+                        print_lang "   1) По паролю (ROUTER_SSH_PASSWORD)" "   1) By password (ROUTER_SSH_PASSWORD)"
+                        print_lang "   2) По SSH-ключу (ROUTER_SSH_KEY)" "   2) By SSH key (ROUTER_SSH_KEY)"
+                        if [ "${INSTALL_LANG}" = "ru" ]; then
+                            read -rp "   Выберите вариант (1 или 2) [по умолчанию: ${default_method}]: " auth_method
+                        else
+                            read -rp "   Select option (1 or 2) [default: ${default_method}]: " auth_method
+                        fi
+                        if [ -z "${auth_method}" ]; then
+                            auth_method="${default_method}"
+                        fi
+
+                        if [ "${auth_method}" = "2" ]; then
+                            set_env_var "ROUTER_SSH_PASSWORD" "" "${ENV_FILE}"
+                            prompt_var "ROUTER_SSH_KEY" "$(echo_lang "Путь к приватному SSH ключу роутера (ROUTER_SSH_KEY)" "Path to router private SSH key (ROUTER_SSH_KEY)")" "config/id_rsa_router"
+                        else
+                            set_env_var "ROUTER_SSH_KEY" "" "${ENV_FILE}"
+                            prompt_var "ROUTER_SSH_PASSWORD" "$(echo_lang "Пароль SSH роутера (ROUTER_SSH_PASSWORD)" "Router SSH password (ROUTER_SSH_PASSWORD)")" ""
+                        fi
+
+                        if [ "${selected_router_type}" = "opnsense" ]; then
+                            prompt_var "OPNSENSE_API_URL" "$(echo_lang "URL OPNsense REST API (оставьте пустым для https://<ROUTER_SSH_HOST>)" "OPNsense REST API URL (leave empty for https://<ROUTER_SSH_HOST>)")" ""
+                            prompt_var "OPNSENSE_API_KEY" "$(echo_lang "Ключ OPNsense REST API (OPNSENSE_API_KEY)" "OPNsense REST API Key (OPNSENSE_API_KEY)")" ""
+                            prompt_var "OPNSENSE_API_SECRET" "$(echo_lang "Секрет OPNsense REST API (OPNSENSE_API_SECRET)" "OPNsense REST API Secret (OPNSENSE_API_SECRET)")" ""
+                            prompt_var "OPNSENSE_BAN_ALIAS" "$(echo_lang "Имя Alias для блокировок на OPNsense (OPNSENSE_BAN_ALIAS)" "OPNsense ban alias name (OPNSENSE_BAN_ALIAS)")" "sentinel_blocked_ips"
+                            prompt_var "OPNSENSE_LAN_INTERFACE" "$(echo_lang "Имя LAN-интерфейса OPNsense (OPNSENSE_LAN_INTERFACE)" "OPNsense LAN interface name (OPNSENSE_LAN_INTERFACE)")" "lan"
+                            prompt_var "ROUTER_GATEWAY_IP" "$(echo_lang "LAN IP шлюза OPNsense (если отличается от ROUTER_SSH_HOST)" "OPNsense LAN gateway IP (if different from ROUTER_SSH_HOST)")" ""
+                        fi
                     fi
-                    
+
                     # Временно записываем ROUTER_MONITOR_ENABLE=True для корректного считывания тестовым скриптом
                     set_env_var "ROUTER_MONITOR_ENABLE" "True" "${ENV_FILE}"
-        
+
                     # 2. Выполняем предварительное автотестирование, выбор режима и автоустановку
                     print_lang "\n${YELLOW}Запуск диагностики доступности роутера и выбора режима мониторинга...${NC}" "\n${YELLOW}Launching router availability diagnostics and monitoring mode selection...${NC}"
                     if "${SCRIPT_DIR}/venv/bin/python" "${SCRIPT_DIR}/setup_modules/test_router_only.py"; then
                         print_lang "${GREEN}✓ Диагностика, выбор режима и настройка роутера завершены успешно!${NC}" "${GREEN}✓ Diagnostics, mode selection, and router setup completed successfully!${NC}"
                         break
                     else
-                        print_lang "${RED}❌ Не удалось подключиться к роутеру по SSH.${NC}" "${RED}❌ Failed to connect to the router via SSH.${NC}"
+                        if [ "${selected_router_type}" = "opnsense" ] && [ "${opnsense_mode}" = "syslog_udp" ]; then
+                            print_lang "${RED}❌ Проверка OPNsense REST API / UDP syslog не пройдена.${NC}" "${RED}❌ OPNsense REST API / UDP syslog verification failed.${NC}"
+                        else
+                            print_lang "${RED}❌ Не удалось подключиться к роутеру по SSH.${NC}" "${RED}❌ Failed to connect to the router via SSH.${NC}"
+                        fi
                         if [ ! -t 0 ]; then
-                            print_lang "${YELLOW}⚠️ Нет интерактивного ввода (stdin закрыт). Прерывание повторных попыток SSH.${NC}" "${YELLOW}⚠️ Non-interactive stdin (EOF). Aborting SSH retry loop.${NC}"
+                            print_lang "${YELLOW}⚠️ Нет интерактивного ввода (stdin закрыт). Прерывание повторных попыток настройки роутера.${NC}" "${YELLOW}⚠️ Non-interactive stdin (EOF). Aborting router retry loop.${NC}"
                             break
                         fi
-                        print_lang "Хотите скорректировать параметры подключения по SSH и попробовать снова? (y/n) [y]" "Do you want to adjust SSH connection parameters and try again? (y/n) [y]"
+                        print_lang "Хотите скорректировать параметры подключения роутера и попробовать снова? (y/n) [y]" "Do you want to adjust router connection parameters and try again? (y/n) [y]"
                         if ! read -rp ">> " retry_ssh; then
                             break
                         fi
                         if [ -z "${retry_ssh}" ] || [ "${retry_ssh}" = "y" ] || [ "${retry_ssh}" = "Y" ]; then
-                            print_lang "${YELLOW}Повторный ввод параметров SSH...${NC}" "${YELLOW}Re-entering SSH parameters...${NC}"
+                            print_lang "${YELLOW}Повторный ввод параметров роутера...${NC}" "${YELLOW}Re-entering router parameters...${NC}"
                             continue
                         else
                             print_lang "${YELLOW}⚠️ Вы решили пропустить перенастройку. Вы можете отредактировать параметры мониторинга в .env вручную.${NC}" "${YELLOW}⚠️ You chose to skip reconfiguration. You can edit the monitoring parameters in .env manually.${NC}"

@@ -2,6 +2,7 @@ import logging
 
 from core.config import settings
 from core.sentinel_core_bridge import apply_runtime_core_config
+from .opnsense_syslog import monitor_router_opnsense_syslog
 from .opnsense_worker import monitor_router_opnsense
 from .ssh_workers import monitor_router_conntrack, monitor_router_syslog
 
@@ -17,6 +18,9 @@ async def monitor_router_connections():
     mode = (getattr(settings, "router_monitor_mode", "conntrack") or "conntrack").strip().lower()
 
     if router_type == "opnsense":
+        if mode == "syslog_udp":
+            await monitor_router_opnsense_syslog()
+            return
         if mode in ("filterlog", "pflog", "conntrack"):
             if mode == "conntrack":
                 logging.info("[Router Monitor] OPNsense uses filterlog instead of Linux conntrack; starting filterlog stream.")

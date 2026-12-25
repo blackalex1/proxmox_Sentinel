@@ -1,9 +1,10 @@
 import ipaddress
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.config import settings
+from core.config import resolve_config_path, settings
 from core.messages.router import get_router_text
 from .base import SSHRunner
 from .opnsense_api import OPNsenseAPIClient
@@ -86,11 +87,18 @@ class OPNsenseRouterBackend:
 
     @staticmethod
     def _has_ssh_credentials() -> bool:
-        return bool(
-            settings.router_ssh_host
-            and settings.router_ssh_user
-            and (settings.router_ssh_password or settings.router_ssh_key)
-        )
+        host = (getattr(settings, "router_ssh_host", "") or "").strip()
+        user = (getattr(settings, "router_ssh_user", "") or "").strip()
+        if not (host and user):
+            return False
+        pw = (getattr(settings, "router_ssh_password", "") or "").strip()
+        if pw and pw != "your_router_password":
+            return True
+        key = (getattr(settings, "router_ssh_key", "") or "").strip()
+        if not key:
+            return False
+        resolved_key = resolve_config_path(key)
+        return bool(resolved_key and os.path.isfile(resolved_key))
 
     async def _kill_ip_states(self, api: OPNsenseAPIClient, ip: str, runner: SSHRunner) -> None:
         is_v6 = ipaddress.ip_address(ip).version == 6
@@ -416,12 +424,19 @@ class OPNsenseRouterBackend:
             return False
 
         api = self._get_api()
+        api_ok = False
         if api.is_configured:
-            ok, err = await api.ensure_ban_alias_and_rule(self._alias_name, interface=self._lan_iface)
-            if not ok:
+            api_ok, err = await api.ensure_ban_alias_and_rule(self._alias_name, interface=self._lan_iface)
+            if not api_ok:
                 logging.warning("[OPNsense] Ban alias check warning: %s", err)
 
-        if self._has_ssh_credentials():
+        mode = (getattr(settings, "router_monitor_mode", "") or "").strip().lower()
+        if mode == "syslog_udp":
+            syslog_port = int(getattr(settings, "opnsense_syslog_port", 5514))
+            logging.info("router_ips_opnsense_syslog_udp_ready", syslog_port)
+            return api_ok if api.is_configured else True
+
+        if ssh_cmd is not None or self._has_ssh_credentials():
             ok_log, _, err_log = await runner("test -r /var/log/filter/latest.log")
             if ok_log:
                 logging.info("router_ips_opnsense_filterlog_ready")
