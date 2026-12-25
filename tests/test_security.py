@@ -622,6 +622,103 @@ async def test_remote_vps_bot_sudo_suppressed_and_unauthorized_alerts():
             assert mock_alert.await_count == 1
 
 
+@pytest.mark.asyncio
+async def test_real_world_sudo_quoting_and_escaping_formats_suppressed():
+    from types import SimpleNamespace
+    from core.config import settings
+    from core.remote_ssh import (
+        build_ssh_tailer_cmd,
+        clear_bot_sudo_commands,
+        run_remote_ssh_cmd,
+    )
+    from modules.proxmox.monitor.auth import handle_auth_log_line
+    from modules.proxmox.monitor.remote.auth import handle_remote_ssh_auth_line
+
+    clear_bot_sudo_commands()
+    vps_server = {"ip": "213.176.77.170", "port": 22, "user": "bot", "key": "/tmp/id_rsa_remote"}
+    pve_ssh = {"ip": "router.proxmox.home", "port": 22, "user": "bot", "key": "/tmp/id_rsa_pve_router"}
+    pve_client = SimpleNamespace(
+        host_id="pve-router",
+        display_name="PVE-Router",
+        host="router.proxmox.home:8006",
+        ssh_server=pve_ssh,
+    )
+
+    mock_conn = MagicMock()
+    mock_conn.run = AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout="", stderr=""))
+    fmt_arg = '{{range .Mounts}}{{if eq .Destination "/app/config"}}{{.Source}}{{end}}{{end}}'
+
+    with patch("core.remote_ssh.get_ssh_connection", AsyncMock(return_value=mock_conn)):
+        # Реальные вызовы discover_panels на VPS и PVE + pvedaemon tailer
+        await run_remote_ssh_cmd(vps_server, ["docker", "inspect", "spectre-panel", "--format", fmt_arg])
+        await run_remote_ssh_cmd(pve_ssh, ["pct", "exec", "102", "--", "docker", "inspect", "spectre-panel", "--format", fmt_arg])
+
+    pve_sh = (
+        "if [ -f /var/log/auth.log ] || [ -f /var/log/secure ]; then "
+        "if command -v stdbuf >/dev/null 2>&1; then exec stdbuf -oL journalctl -t pvedaemon -f -n 0; "
+        "elif command -v journalctl >/dev/null 2>&1; then exec journalctl -t pvedaemon -f -n 0; "
+        "else sleep 300; fi; else sleep 300; fi"
+    )
+    build_ssh_tailer_cmd(pve_ssh, ["sh", "-c", pve_sh])
+    # Nested single-quote script (как LXC tailer на PVE-Router)
+    lxc_sh = "if [ -f /var/lib/lxc/102/rootfs/var/log/auth.log ]; then exec tail -n 0 -F /var/lib/lxc/102/rootfs/var/log/auth.log; else exec pct exec 102 -- sh -c 'exec journalctl -f -n 0'; fi"
+    build_ssh_tailer_cmd(pve_ssh, ["sh", "-c", lxc_sh])
+
+    with settings.override(alert_sudo_execute=True, sudo_ignore_users=[]):
+        # 1) VPS sudo < 1.9 логирует `\"/app/config\"` без внешних одинарных кавычек
+        with patch("modules.proxmox.monitor.remote.auth.send_alert_to_admins", AsyncMock()) as mock_vps_alert, \
+             patch("core.sentinel_core_bridge.parse_auth_line") as mock_parse:
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": r'/usr/bin/docker inspect spectre-panel --format {{range .Mounts}}{{if eq .Destination \"/app/config\"}}{{.Source}}{{end}}{{end}}',
+                "reason": "",
+                "raw_line": "sudo: docker inspect",
+            }
+            await handle_remote_ssh_auth_line("Dec 26 00:16:31 vps sudo[202726]: ...", vps_server)
+            mock_vps_alert.assert_not_awaited()
+
+        # 2) PVE sudo >= 1.9 логирует `'...'` вокруг `--format` и `-c '...'`, и старый не-quoted вариант nested quotes
+        with patch("modules.proxmox.monitor.auth.proxmox_manager") as mock_mgr, \
+             patch("modules.proxmox.monitor.auth.send_alert_to_admins", AsyncMock()) as mock_pve_alert, \
+             patch("core.sentinel_core_bridge.parse_auth_line") as mock_parse:
+            mock_mgr.get_client.return_value = pve_client
+
+            for log_cmd in (
+                """/usr/sbin/pct exec 102 -- docker inspect spectre-panel --format '{{range .Mounts}}{{if eq .Destination "/app/config"}}{{.Source}}{{end}}{{end}}'""",
+                f"/usr/bin/sh -c '{pve_sh}'",
+                f"/usr/bin/sh -c {lxc_sh}",
+            ):
+                mock_parse.return_value = {
+                    "type": "SUDO_EXEC",
+                    "user": "bot",
+                    "run_as": "root",
+                    "source_ip": "LOCAL",
+                    "command": log_cmd,
+                    "reason": "",
+                    "raw_line": f"sudo: {log_cmd}",
+                }
+                await handle_auth_log_line("Dec 26 00:16:34 proxmox sudo: ...", vmid=0, host_id="pve-router")
+
+            mock_pve_alert.assert_not_awaited()
+
+            # 3) Но /tmp/pct всё равно не считается системным бинарником и должен слать алерт
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": "/tmp/pct exec 102 -- docker inspect spectre-panel --format '{{range .Mounts}}{{if eq .Destination \"/app/config\"}}{{.Source}}{{end}}{{end}}'",
+                "reason": "",
+                "raw_line": "sudo: /tmp/pct",
+            }
+            await handle_auth_log_line("Dec 26 00:16:35 proxmox sudo: ...", vmid=0, host_id="pve-router")
+            mock_pve_alert.assert_awaited_once()
+
+
+
 
 
 

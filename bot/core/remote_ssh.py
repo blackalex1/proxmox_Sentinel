@@ -20,9 +20,9 @@ _auth_cooldown_until = {}
 _AUTH_FAILURE_COOLDOWN_SEC = 30.0
 
 # Реестр недавних sudo -n команд самого бота для подавления ложных SUDO_EXEC алертов:
-# (normalized_host, ssh_user, canonical_command) -> monotonic_expires_at
-_recent_bot_sudo: "OrderedDict[Tuple[str, str, str], float]" = OrderedDict()
-_MAX_TRACKED_SUDO_CMDS = 2000
+# (match_kind, normalized_host, ssh_user, canonical_command) -> monotonic_expires_at
+_recent_bot_sudo: "OrderedDict[Tuple[str, str, str, str], float]" = OrderedDict()
+_MAX_TRACKED_SUDO_CMDS = 4000
 _sudo_host_context_var: ContextVar[Tuple[str, ...]] = ContextVar("_sudo_host_context_var", default=())
 _STD_BIN_PREFIXES = (
     "/usr/local/sbin/",
@@ -49,8 +49,8 @@ def _normalize_sudo_binary(binary: str) -> str:
     return token
 
 
-def canonicalize_bot_sudo_command(cmd: Union[str, Sequence[str]]) -> str:
-    """Нормализует команду, запускаемую ботом через sudo -n, к каноническому виду для сопоставления с auth-логами."""
+def _canonicalize_sudo_tokens(cmd: Union[str, Sequence[str]], *, strip_sudo_prefix: bool) -> str:
+    """Единая канонизация argv/shell-команды (с учётом кавычек `'...'` и экранирования `\"` в sudo-логах)."""
     if isinstance(cmd, (list, tuple)):
         tokens = [str(part) for part in cmd if str(part) != ""]
     else:
@@ -60,10 +60,10 @@ def canonicalize_bot_sudo_command(cmd: Union[str, Sequence[str]]) -> str:
         try:
             tokens = shlex.split(raw)
         except ValueError:
-            tokens = raw.split()
+            tokens = [t.replace('\\"', '"').replace("\\'", "'") for t in raw.split()]
     if not tokens:
         return ""
-    if os.path.basename(tokens[0].strip("'\"")) == "sudo":
+    if strip_sudo_prefix and os.path.basename(tokens[0].strip("'\"")) == "sudo":
         tokens = tokens[1:]
         while tokens and tokens[0] in ("-n", "--non-interactive"):
             tokens = tokens[1:]
@@ -73,23 +73,32 @@ def canonicalize_bot_sudo_command(cmd: Union[str, Sequence[str]]) -> str:
     return " ".join(" ".join(tokens).split())
 
 
+def _fold_sudo_quotes(canonical: str) -> str:
+    """Сворачивает различия вложенного экранирования кавычек между версиями sudo (<1.9 и >=1.9)."""
+    return " ".join(canonical.replace("'", "").replace('"', "").replace("\\", "").split())
+
+
+def canonicalize_bot_sudo_command(cmd: Union[str, Sequence[str]]) -> str:
+    """Нормализует команду, запускаемую ботом через sudo -n, к каноническому виду для сопоставления с auth-логами."""
+    return _canonicalize_sudo_tokens(cmd, strip_sudo_prefix=True)
+
+
 def canonicalize_log_sudo_command(log_command: str) -> str:
     """Нормализует строку COMMAND= из sudo-лога к каноническому виду."""
-    raw = str(log_command or "").strip()
-    if not raw:
-        return ""
-    parts = raw.split(None, 1)
-    binary = _normalize_sudo_binary(parts[0])
-    if len(parts) == 1:
-        return binary
-    rest = " ".join(parts[1].split())
-    return f"{binary} {rest}" if rest else binary
+    return _canonicalize_sudo_tokens(log_command, strip_sudo_prefix=False)
 
 
 def _prune_bot_sudo_commands(now: float) -> None:
     expired = [k for k, exp in _recent_bot_sudo.items() if exp < now]
     for k in expired:
         _recent_bot_sudo.pop(k, None)
+
+
+def _store_bot_sudo_key(key: Tuple[str, str, str, str], expires_at: float) -> None:
+    existing = _recent_bot_sudo.get(key)
+    if existing is None or expires_at > existing:
+        _recent_bot_sudo[key] = expires_at
+    _recent_bot_sudo.move_to_end(key)
 
 
 def record_bot_sudo_command(
@@ -109,11 +118,10 @@ def record_bot_sudo_command(
     now = time.monotonic()
     _prune_bot_sudo_commands(now)
     expires_at = now + max(1.0, float(ttl_sec))
-    key = (host, user, canonical)
-    existing = _recent_bot_sudo.get(key)
-    if existing is None or expires_at > existing:
-        _recent_bot_sudo[key] = expires_at
-    _recent_bot_sudo.move_to_end(key)
+    _store_bot_sudo_key(("exact", host, user, canonical), expires_at)
+    folded = _fold_sudo_quotes(canonical)
+    if folded and folded != canonical:
+        _store_bot_sudo_key(("folded", host, user, folded), expires_at)
     while len(_recent_bot_sudo) > _MAX_TRACKED_SUDO_CMDS:
         _recent_bot_sudo.popitem(last=False)
 
@@ -212,10 +220,15 @@ def is_bot_sudo_command(
 
     now = time.monotonic()
     _prune_bot_sudo_commands(now)
+    folded = _fold_sudo_quotes(canonical)
     for host in candidates:
-        exp = _recent_bot_sudo.get((host, actor, canonical))
+        exp = _recent_bot_sudo.get(("exact", host, actor, canonical))
         if exp is not None and exp >= now:
             return True
+        if folded:
+            exp_folded = _recent_bot_sudo.get(("folded", host, actor, folded))
+            if exp_folded is not None and exp_folded >= now:
+                return True
     return False
 
 _SHELL_META_RE = re.compile(r"[;&|><$`\n~(){}'\"*?\[\]]")
