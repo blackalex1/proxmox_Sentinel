@@ -87,6 +87,7 @@ class Settings(BaseSettings):
     # Мониторинг удаленного сервера (Target VPS)
     remote_monitor_enable: bool = Field(default=False, validation_alias='REMOTE_MONITOR_ENABLE')
     remote_monitor_suspicious_outbound: bool = Field(default=False, validation_alias='REMOTE_MONITOR_SUSPICIOUS_OUTBOUND')
+    remote_alert_inbound_sensitive: bool = Field(default=False, validation_alias='REMOTE_ALERT_INBOUND_SENSITIVE')
     remote_monitor_ignore_keys: List[str] | str = Field(default=['bot@bot'], validation_alias='REMOTE_MONITOR_IGNORE_KEYS')
     remote_monitor_ignore_ips: List[str] | str = Field(default_factory=list, validation_alias='REMOTE_MONITOR_IGNORE_IPS')
 

@@ -268,15 +268,23 @@ async def test_remote_vps_iptables_setup_and_cleanup(monkeypatch):
 
     monkeypatch.setattr(settings, "monitor_lxc_ports_sensitive", [22, 8006])
     monkeypatch.setattr(settings, "remote_monitor_suspicious_outbound", True)
+    monkeypatch.setattr(settings, "remote_alert_inbound_sensitive", False)
     monkeypatch.setattr(settings, "monitor_lxc_ports_whitelist", [53, 80, 443] + list(range(9000, 9020)))
     monkeypatch.setattr(settings, "monitor_lxc_vpn_ports", [51820])
 
     specs = rfw._build_remote_vps_log_specs()
+    assert not any(pfx == "REMOTE_CONN: " for _, _, pfx in specs)
+    assert any(pfx == "REMOTE_CONN_OUT: " for _, _, pfx in specs)
     susp_specs = [s for s in specs if "--limit" in s[1]]
     assert len(susp_specs) == 1
     dports_idx = susp_specs[0][1].index("--dports") + 1
     excluded = susp_specs[0][1][dports_idx].split(",")
     assert len(excluded) <= 15
+
+    monkeypatch.setattr(settings, "remote_alert_inbound_sensitive", True)
+    specs_with_in = rfw._build_remote_vps_log_specs()
+    assert any(ch == "INPUT" and pfx == "REMOTE_CONN: " for ch, _, pfx in specs_with_in)
+    monkeypatch.setattr(settings, "remote_alert_inbound_sensitive", False)
 
     ssh_cmds = []
 
@@ -316,20 +324,35 @@ async def test_remote_traffic_sensitive_buttons_and_suspicious_outbound(monkeypa
     monkeypatch.setattr(rtraffic, "is_whitelisted", AsyncMock(return_value=False))
     monkeypatch.setattr(settings, "monitor_lxc_ports_sensitive", [22, 8006])
     monkeypatch.setattr(settings, "trusted_admin_ips", [])
+    monkeypatch.setattr(settings, "remote_alert_inbound_sensitive", False)
 
     server = {"ip": "198.51.100.20", "port": 22}
 
-    # 1. Incoming sensitive port triggers ips_sensitive_access_alert WITH keyboard buttons
+    # 0. By default (REMOTE_ALERT_INBOUND_SENSITIVE=False) internet scanners on port 22 do NOT spam Telegram
     sens_line = (
         "Dec 20 15:20:00 vps kernel: [12.3] REMOTE_CONN: IN=eth0 OUT= "
         "SRC=203.0.113.88 DST=198.51.100.20 LEN=60 PROTO=TCP SPT=55555 DPT=22"
     )
+    await rtraffic.handle_remote_traffic_line(sens_line, server=server)
+    assert len(sent) == 0
+
+    # 1. When REMOTE_ALERT_INBOUND_SENSITIVE=True, inbound sensitive alert fires WITH buttons and storm limit (>3)
+    monkeypatch.setattr(settings, "remote_alert_inbound_sensitive", True)
     await rtraffic.handle_remote_traffic_line(sens_line, server=server)
     assert len(sent) == 1
     assert sent[0]["reply_markup"] is not None
     callbacks = [b.callback_data for row in sent[0]["reply_markup"].inline_keyboard for b in row if getattr(b, "callback_data", None)]
     assert any(cb.startswith("qwl:global:ip:") for cb in callbacks)
     assert "ban_center_main" in callbacks
+
+    for idx in range(5):
+        scan_line = (
+            f"Dec 20 15:20:1{idx} vps kernel: [12.{idx}] REMOTE_CONN: IN=eth0 OUT= "
+            f"SRC=203.0.113.{100 + idx} DST=198.51.100.20 LEN=60 PROTO=TCP SPT=5555{idx} DPT=22"
+        )
+        await rtraffic.handle_remote_traffic_line(scan_line, server=server)
+    # Anti-storm limit=3 caps total inbound port 22 alerts to 3 within 60s
+    assert len(sent) == 3
 
     # 2. Outgoing non-sensitive suspicious port (4444) triggers get_ips_vps_suspicious_alert with buttons
     for idx in range(5):
@@ -340,8 +363,8 @@ async def test_remote_traffic_sensitive_buttons_and_suspicious_outbound(monkeypa
         await rtraffic.handle_remote_traffic_line(out_line, server=server)
 
     # First 3 trigger storm_count 1..3; 4th & 5th are suppressed by storm limit (>3)
-    assert len(sent) == 4
-    assert sent[1]["reply_markup"] is not None
+    assert len(sent) == 6
+    assert sent[3]["reply_markup"] is not None
 
     # 3. _prune_remote_throttle safely cleans expired storm counters without RuntimeError
     rtraffic._remote_storm_counters["remote_storm_old"] = (1, 1.0)

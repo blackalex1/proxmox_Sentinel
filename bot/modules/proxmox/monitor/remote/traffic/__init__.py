@@ -507,15 +507,25 @@ async def handle_remote_traffic_line(line, server=None):
         throttle_key = f"remote_traffic_{server['ip']}_{direction}_{src}_{dst}_{dpt}"
         
         if direction == 'IN' and is_sensitive:
+            if not getattr(settings, "remote_alert_inbound_sensitive", False):
+                return
             if not settings.is_trusted_admin_ip(src):
-                if not _evaluate_remote_throttle(throttle_key, cooldown_sec=60, now=now):
+                storm_key = f"remote_in_sens_storm_{server['ip']}_{dpt}"
+                if not _evaluate_remote_throttle(
+                    throttle_key,
+                    cooldown_sec=300,
+                    storm_key=storm_key,
+                    storm_window_sec=60,
+                    storm_limit=3,
+                    now=now,
+                ):
                     return
 
                 node_name = f"vps_{server['ip']}"
                 if await is_whitelisted(node_name, ip=src, port=dpt):
                     logging.info("remote_ips_incoming_connection_from_to_is", server['ip'], src, dpt)
                     return
-                
+
                 timestamp = datetime.datetime.now().strftime("%H:%M:%S")
                 msg = get_ips_sensitive_access_alert(
                     server['ip'], proto, src, spt, dst, dpt, timestamp

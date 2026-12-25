@@ -46,13 +46,15 @@ def _build_remote_vps_log_specs():
     """Строит список LOG-правил iptables/ip6tables для удалённого VPS."""
     specs = []
     sens_ports = settings.get_sensitive_lxc_ports()
+    include_inbound = bool(getattr(settings, "remote_alert_inbound_sensitive", False))
     for chunk in chunk_multiport_ports(sens_ports):
         csv = ",".join(str(p) for p in chunk)
-        specs.append((
-            "INPUT",
-            ["-p", "tcp", "-m", "multiport", "--dports", csv, "-m", "conntrack", "--ctstate", "NEW"],
-            "REMOTE_CONN: ",
-        ))
+        if include_inbound:
+            specs.append((
+                "INPUT",
+                ["-p", "tcp", "-m", "multiport", "--dports", csv, "-m", "conntrack", "--ctstate", "NEW"],
+                "REMOTE_CONN: ",
+            ))
         specs.append((
             "OUTPUT",
             ["-p", "tcp", "-m", "multiport", "--dports", csv, "-m", "conntrack", "--ctstate", "NEW"],
@@ -117,11 +119,15 @@ async def setup_remote_vps_iptables(server) -> bool:
 
     try:
         v4_ensure = [build_ensure_log_rule_shell("iptables", ch, args, pfx) for ch, args, pfx in specs]
-        # Проверяем, все ли текущие правила уже установлены; если нет — чистим старые REMOTE_CONN* и ставим заново
-        v4_checks = " && ".join(
+        # Проверяем, все ли текущие правила уже установлены; если нет (или остались старые INPUT-правила при отключённом REMOTE_ALERT_INBOUND_SENSITIVE) — чистим и ставим заново
+        v4_check_parts = [
             build_check_log_rule_shell("iptables", ch, args, pfx)
             for ch, args, pfx in specs
-        )
+        ]
+        if not getattr(settings, "remote_alert_inbound_sensitive", False):
+            v4_check_parts.append("! (iptables-save 2>/dev/null | grep -Fq 'REMOTE_CONN: ')")
+            v4_check_parts.append("! (ip6tables-save 2>/dev/null | grep -Fq 'REMOTE_CONN: ')")
+        v4_checks = " && ".join(v4_check_parts)
         ok_chk, _, _ = await run_remote_ssh_cmd(server, [v4_checks], timeout=10.0)
         if not ok_chk:
             await cleanup_remote_vps_iptables(server)
