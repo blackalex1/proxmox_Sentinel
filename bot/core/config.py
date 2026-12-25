@@ -146,9 +146,10 @@ class Settings(BaseSettings):
     remote_server_ip: str = Field(default='', validation_alias='REMOTE_SERVER_IP')
     remote_server_user: str = Field(default='root', validation_alias='REMOTE_SERVER_USER')
     remote_server_ssh_key: str = Field(default='config/id_rsa_remote', validation_alias='REMOTE_SERVER_SSH_KEY')
+    remote_server_sudo: Optional[bool] = Field(default=None, validation_alias='REMOTE_SERVER_SUDO')
 
     # Сгенерированные сервера
-    remote_servers: List[Dict[str, str]] = Field(default_factory=list)
+    remote_servers: List[Dict[str, Any]] = Field(default_factory=list)
 
     # Ручные настройки панелей Sentinel Panel
     spectre_panels_json: str = Field(default='[]', validation_alias=AliasChoices('SENTINEL_PANELS', 'SPECTRE_PANELS'))
@@ -568,6 +569,8 @@ class Settings(BaseSettings):
                 "user": ssh_user,
                 "key": ssh_key,
             }
+            if "ssh_sudo" in entry and entry["ssh_sudo"] is not None:
+                ssh_server["sudo"] = bool(entry["ssh_sudo"])
 
         return {
             "id": host_id,
@@ -638,11 +641,14 @@ class Settings(BaseSettings):
         for ip, user, key_path in zip(ips, users, keys):
             key_path = resolve_config_path(key_path)
 
-            servers.append({
+            srv_cfg: Dict[str, Any] = {
                 'ip': ip,
                 'user': user,
                 'key': key_path
-            })
+            }
+            if self.remote_server_sudo is not None:
+                srv_cfg['sudo'] = bool(self.remote_server_sudo)
+            servers.append(srv_cfg)
         self.remote_servers = servers
 
         # 2. Парсинг spectre_panels_json

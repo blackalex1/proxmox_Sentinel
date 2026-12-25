@@ -58,8 +58,8 @@ async def monitor_remote_resources():
                 ip = server['ip']
                 now = time.time()
 
-                # 1. Сбор CPU usage
-                cpu_success, cpu_out, _ = await run_remote_ssh_cmd(server, ["vmstat 1 2 | tail -n1 | awk '{print 100 - $15}'"])
+                # 1. Сбор CPU usage (без sudo, чтобы не спамить в аудит-лог раз в минуту)
+                cpu_success, cpu_out, _ = await run_remote_ssh_cmd(server, ["vmstat 1 2 | tail -n1 | awk '{print 100 - $15}'"], use_sudo=False)
                 cpu = 0.0
                 if cpu_success:
                     try:
@@ -68,7 +68,7 @@ async def monitor_remote_resources():
                         pass
 
                 # 2. Сбор RAM usage
-                ram_success, ram_out, _ = await run_remote_ssh_cmd(server, ["free | awk '/Mem:/{print $3/$2 * 100}'"])
+                ram_success, ram_out, _ = await run_remote_ssh_cmd(server, ["free | awk '/Mem:/{print $3/$2 * 100}'"], use_sudo=False)
                 ram_pct = 0.0
                 if ram_success:
                     try:
@@ -77,7 +77,7 @@ async def monitor_remote_resources():
                         pass
 
                 # 3. Сбор Disk usage
-                disk_success, disk_out, _ = await run_remote_ssh_cmd(server, ["df -h / | awk 'NR==2 {print $5}' | sed 's/%//'"])
+                disk_success, disk_out, _ = await run_remote_ssh_cmd(server, ["df -h / | awk 'NR==2 {print $5}' | sed 's/%//'"], use_sudo=False)
                 disk_pct = 0.0
                 if disk_success:
                     try:

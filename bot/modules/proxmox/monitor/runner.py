@@ -404,19 +404,18 @@ async def monitor_panel_2fa_logs():
                             pve_client = proxmox_manager.get_client(getattr(panel, "pve_host_id", None))
                             base_cmd = ["pct", "exec", str(panel.identifier), "--", "tail", "-F", "-n", "0", log_path]
                             if pve_client and not pve_client.is_local and pve_client.ssh_server:
-                                from core.remote_ssh import get_ssh_base_cmd
-                                cmd = get_ssh_base_cmd(pve_client.ssh_server) + base_cmd
+                                from core.remote_ssh import build_ssh_tailer_cmd
+                                cmd = build_ssh_tailer_cmd(pve_client.ssh_server, base_cmd)
                                 tailer = LogTailer(cmd, handle_2fa_line, panel, server=pve_client.ssh_server)
                             else:
                                 tailer = LogTailer(base_cmd, handle_2fa_line, panel)
                             active_tailers[p_key] = tailer
                             await tailer.start()
                         elif panel.source_type == "vps":
-                            from modules.proxmox.monitor.remote.ssh import get_ssh_base_cmd
+                            from modules.proxmox.monitor.remote.ssh import build_ssh_tailer_cmd
                             server = settings.find_remote_server(panel.identifier)
                             if server:
-                                ssh_base = get_ssh_base_cmd(server)
-                                cmd = ssh_base + ["tail", "-F", "-n", "0", log_path]
+                                cmd = build_ssh_tailer_cmd(server, ["tail", "-F", "-n", "0", log_path])
                                 tailer = LogTailer(cmd, handle_2fa_line, panel)
                                 active_tailers[p_key] = tailer
                                 await tailer.start()

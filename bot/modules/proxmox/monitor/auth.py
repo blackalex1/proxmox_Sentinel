@@ -8,7 +8,7 @@ import time
 from collections import deque
 
 from core.config import settings
-from core.remote_ssh import get_ssh_base_cmd
+from core.remote_ssh import build_ssh_tailer_cmd, get_ssh_base_cmd
 from modules.proxmox.api import proxmox_manager
 from modules.proxmox.monitor.remote.watcher import is_ssh_port_open
 from .state import lxc_auth_history, lxc_name_cache, lxc_state_cache, auth_tailers
@@ -315,7 +315,7 @@ async def monitor_lxc_auth():
                                 "else exec journalctl -f -n 0; fi; "
                                 "else sleep 300; fi"
                             )
-                            cmd = get_ssh_base_cmd(client.ssh_server) + ["sh", "-c", remote_host_sh]
+                            cmd = build_ssh_tailer_cmd(client.ssh_server, ["sh", "-c", remote_host_sh])
                             host_tailer = LogTailer(
                                 cmd,
                                 handle_auth_log_line,
@@ -337,7 +337,7 @@ async def monitor_lxc_auth():
                                 "else sleep 300; fi; "
                                 "else sleep 300; fi"
                             )
-                            pve_cmd = get_ssh_base_cmd(client.ssh_server) + ["sh", "-c", remote_pve_sh]
+                            pve_cmd = build_ssh_tailer_cmd(client.ssh_server, ["sh", "-c", remote_pve_sh])
                             pve_tailer = LogTailer(
                                 pve_cmd,
                                 handle_auth_log_line,
@@ -380,7 +380,7 @@ async def monitor_lxc_auth():
                                     f"exec tail -n 0 -F /var/lib/lxc/{vmid}/rootfs/var/log/secure; "
                                     f"else exec pct exec {vmid} -- sh -c '{_build_lxc_auth_journal_sh()}'; fi"
                                 )
-                                cmd = get_ssh_base_cmd(client.ssh_server) + ["sh", "-c", remote_lxc_sh]
+                                cmd = build_ssh_tailer_cmd(client.ssh_server, ["sh", "-c", remote_lxc_sh])
                                 tailer = LogTailer(
                                     cmd,
                                     handle_auth_log_line,

@@ -145,6 +145,11 @@ class ProxyEngineManager:
         "XTLS/Xray-core": "xray",
         "apernet/hysteria": "hysteria2",
     }
+    _TARGET_TO_REPO = {
+        "sing-box": "SagerNet/sing-box",
+        "xray": "XTLS/Xray-core",
+        "hysteria2": "HyNetworks/hysteria",
+    }
 
     def fetch_latest_release(self, repo: str) -> Optional[str]:
         """Queries sentinel-core C-FFI first, falling back to GitHub API for latest release tag."""
@@ -180,10 +185,96 @@ class ProxyEngineManager:
                 return tag
         return None
 
+    @staticmethod
+    def _normalize_sha256(raw: Optional[str]) -> str:
+        s = str(raw or "").strip()
+        if s.lower().startswith("sha256:"):
+            s = s[7:].strip()
+        return s.lower() if re.fullmatch(r"[0-9a-fA-F]{64}", s) else ""
+
+    def _expected_asset_name(self, target: str, tag: str) -> str:
+        os_name, arch_sb, _ = self._get_platform_info()
+        clean_tag = tag.lstrip("vV")
+        if target == "sing-box" and clean_tag:
+            ext = ".zip" if os_name == "windows" else ".tar.gz"
+            return f"sing-box-{clean_tag}-{os_name}-{arch_sb}{ext}"
+        if target == "hysteria2":
+            hy_arch = "arm" if arch_sb == "armv7" else arch_sb
+            exe_ext = ".exe" if os_name == "windows" else ""
+            return f"hysteria-{os_name}-{hy_arch}{exe_ext}"
+        return ""
+
+    def _resolve_release_download_and_sha(
+        self, target: str, tag: Optional[str] = None
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Resolves (tag, download_url, sha256) using mirrored GitHub API / expanded_assets HTML."""
+        repo = self._TARGET_TO_REPO.get(target)
+        if not repo:
+            return tag, None, None
+
+        norm_tag = tag if (not tag or tag.startswith(("v", "V"))) else f"v{tag}"
+        if target == "hysteria2" and norm_tag and not norm_tag.startswith("app/"):
+            api_tag = f"app/{norm_tag}"
+        else:
+            api_tag = norm_tag
+
+        endpoint = (
+            f"https://api.github.com/repos/{repo}/releases/tags/{api_tag}"
+            if api_tag
+            else f"https://api.github.com/repos/{repo}/releases/latest"
+        )
+        data = self.downloader.fetch_github_api(endpoint, timeout=8.0)
+        resolved_tag = norm_tag
+        dl_url: Optional[str] = None
+        sha_hex = ""
+
+        if isinstance(data, dict):
+            raw_tag = str(data.get("tag_name") or "").strip()
+            if raw_tag:
+                resolved_tag = raw_tag[4:] if raw_tag.startswith("app/") else raw_tag
+            expected_name = self._expected_asset_name(target, resolved_tag or "")
+            for asset in data.get("assets") or []:
+                if not isinstance(asset, dict):
+                    continue
+                name = str(asset.get("name") or "")
+                if expected_name and name.lower() == expected_name.lower():
+                    dl_url = str(asset.get("browser_download_url") or "") or None
+                    sha_hex = self._normalize_sha256(asset.get("digest"))
+                    break
+
+        if not sha_hex and resolved_tag:
+            expected_name = self._expected_asset_name(target, resolved_tag)
+            web_tag = f"app/{resolved_tag}" if target == "hysteria2" else resolved_tag
+            if expected_name:
+                raw_html = self.downloader.download_bytes_with_mirrors(
+                    f"https://github.com/{repo}/releases/expanded_assets/{web_tag}",
+                    label_for_log=f"{target} expanded_assets",
+                )
+                if raw_html:
+                    html = raw_html.decode("utf-8", errors="ignore")
+                    pat_clip = re.compile(
+                        rf'<clipboard-copy\b[^>]*?{re.escape(expected_name)}[^>]*?\bvalue="sha256:([0-9a-fA-F]{{64}})"',
+                        re.IGNORECASE | re.DOTALL,
+                    )
+                    m = pat_clip.search(html)
+                    if not m:
+                        pat_near = re.compile(
+                            rf"{re.escape(expected_name)}.{{0,1200}}?\bsha256:([0-9a-fA-F]{{64}})\b",
+                            re.IGNORECASE | re.DOTALL,
+                        )
+                        m = pat_near.search(html)
+                    if m:
+                        sha_hex = m.group(1).lower()
+                if not dl_url:
+                    dl_url = f"https://github.com/{repo}/releases/download/{web_tag}/{expected_name}"
+
+        return resolved_tag or tag, dl_url, sha_hex or None
+
     def _download_artifact(self, target: str, display_name: str, tag: Optional[str] = None) -> bool:
         """Downloads and verifies an engine binary directly via sentinel-core artifacts-download."""
         log_info(f"Загрузка {BOLD}{display_name}{RESET} напрямую через sentinel-core (SHA-256)...")
         args = ["artifacts-download", "--target", target, "--bin-dir", self.bin_dir, "--force"]
+        norm_tag = ""
         if tag:
             norm_tag = tag if tag.startswith(("v", "V")) else f"v{tag}"
             args.extend(["--version", norm_tag])
@@ -191,6 +282,24 @@ class ProxyEngineManager:
             args.extend(["--proxy", self.proxy_url])
 
         res = self._run_sentinel_cli(args)
+        if (not res or not res.get("success", True)) and target in ("sing-box", "hysteria2"):
+            r_tag, dl_url, sha_hex = self._resolve_release_download_and_sha(target, norm_tag or None)
+            if sha_hex:
+                log_info(f"Повторная загрузка {BOLD}{display_name}{RESET} с SHA-256 из зеркал GitHub...")
+                payload = {
+                    "target": target,
+                    "binDir": self.bin_dir,
+                    "force": True,
+                    "sha256": sha_hex,
+                }
+                if r_tag:
+                    payload["version"] = r_tag
+                if dl_url:
+                    payload["downloadUrl"] = dl_url
+                if self.proxy_url:
+                    payload["proxyUrl"] = self.proxy_url
+                res = self._run_sentinel_cli(["artifacts-download", "--json", json.dumps(payload)])
+
         if not res or not res.get("success", True):
             log_error(f"Не удалось загрузить {display_name} через sentinel-core")
             return False

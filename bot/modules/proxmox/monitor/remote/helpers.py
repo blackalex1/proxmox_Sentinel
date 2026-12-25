@@ -1,5 +1,6 @@
 import os
 import logging
+import shlex
 
 import core.sys_utils as _sys_utils
 from core.sys_utils import (
@@ -19,7 +20,17 @@ async def refresh_remote_key_cache(server):
     """Запрашивает отпечатки и комментарии ключей с удаленного сервера по SSH."""
     try:
         from .ssh import run_remote_ssh_cmd
-        ok, stdout, stderr = await run_remote_ssh_cmd(server, ["ssh-keygen", "-l", "-f", "~/.ssh/authorized_keys"])
+        ssh_user = str(server.get("user") or "root").strip()
+        if ssh_user and ssh_user != "root":
+            key_cmd = (
+                f"u_home=$(getent passwd {shlex.quote(ssh_user)} 2>/dev/null | cut -d: -f6); "
+                "for f in \"${u_home}/.ssh/authorized_keys\" /root/.ssh/authorized_keys; do "
+                "[ -n \"$f\" ] && [ -f \"$f\" ] && ssh-keygen -l -f \"$f\"; "
+                "done 2>/dev/null; true"
+            )
+            ok, stdout, stderr = await run_remote_ssh_cmd(server, [key_cmd])
+        else:
+            ok, stdout, stderr = await run_remote_ssh_cmd(server, ["ssh-keygen -l -f ~/.ssh/authorized_keys"])
         if not ok:
             logging.error("remote_key_cache_error_updating_key_cache", server['ip'], stderr)
             return

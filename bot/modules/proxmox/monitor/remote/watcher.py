@@ -3,7 +3,7 @@ import logging
 from core.config import settings
 from modules.proxmox.monitor.utils import LogTailer
 from core.messages.nodes import get_vps_offline_alert, get_vps_online_alert
-from .ssh import get_ssh_base_cmd
+from .ssh import format_tailer_remote_args, get_ssh_base_cmd
 from .auth import handle_remote_ssh_auth_line
 from .traffic import (
     cleanup_remote_blocks_on_startup,
@@ -119,7 +119,7 @@ async def monitor_remote_task(server, service_name, command_args, callback):
 
             ssh_base = get_ssh_base_cmd(server)
             current_args = _build_remote_stream_shell(service_name, command_args, is_reconnect=is_reconnect)
-            full_cmd = ssh_base + current_args
+            full_cmd = ssh_base + format_tailer_remote_args(server, current_args)
             
             tailer = LogTailer(full_cmd, callback, server=server)
             await tailer.start()

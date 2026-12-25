@@ -433,3 +433,102 @@ async def test_whitelist_callbacks_and_outbox_isolation_multi_pve():
             await remove_trusted_vpn_vmid(100, host_id="pve2")
             await update_trusted_vpn_vmids_cache()
             proxmox_manager.sync_clients()
+
+
+def test_local_bot_traffic_exempts_remote_pve_and_vps(monkeypatch):
+    from modules.proxmox.monitor.traffic import watcher as traffic_watcher
+
+    async def run():
+        traffic_watcher._DNS_CACHE.clear()
+        hosts_json = json.dumps(
+            [
+                {
+                    "id": "pve1",
+                    "name": "PVE-1",
+                    "host": "10.0.0.10:8006",
+                    "user": "root@pam",
+                    "token_id": "root@pam!Bot1",
+                    "token_secret": "sec1",
+                    "verify_ssl": False,
+                    "is_local": True,
+                },
+                {
+                    "id": "pve2",
+                    "name": "PVE-2",
+                    "host": "pve2.proxmox.home:8006",
+                    "user": "root@pam",
+                    "token_id": "root@pam!Bot2",
+                    "token_secret": "sec2",
+                    "verify_ssl": False,
+                    "is_local": False,
+                    "ssh_host": "pve2.proxmox.home",
+                    "ssh_port": 2222,
+                    "ssh_user": "root",
+                    "ssh_key": "/tmp/pve2_id",
+                },
+            ]
+        )
+        with settings.override(
+            proxmox_hosts_json=hosts_json,
+            remote_monitor_enable=True,
+            remote_server_ip="203.0.113.50",
+        ):
+            proxmox_manager.sync_clients()
+            monkeypatch.setattr(
+                traffic_watcher,
+                "_resolve_host_ips_cached",
+                lambda h: {"192.168.1.4"} if "pve2.proxmox.home" in str(h) else {str(h)},
+            )
+            local_client = proxmox_manager.get_client("pve1")
+
+            assert await traffic_watcher._is_local_bot_traffic(
+                local_client, "pve1", 0, "OUT", "10.0.0.10", "192.168.1.4", 45123, 2222
+            ) is True
+            assert await traffic_watcher._is_local_bot_traffic(
+                local_client, "pve1", 0, "OUT", "10.0.0.10", "203.0.113.50", 45124, 22
+            ) is True
+            assert await traffic_watcher._is_local_bot_traffic(
+                local_client, "pve1", 0, "OUT", "10.0.0.10", "198.51.100.99", 45125, 22
+            ) is False
+            assert await traffic_watcher._is_local_bot_traffic(
+                local_client, "pve1", 104, "OUT", "10.0.0.104", "203.0.113.50", 45126, 22
+            ) is False
+
+    try:
+        asyncio.run(run())
+    finally:
+        proxmox_manager.sync_clients()
+
+
+def test_remote_ssh_permission_denied_sets_cooldown_no_immediate_retry(monkeypatch):
+    import asyncssh
+    from core import remote_ssh
+
+    async def run():
+        remote_ssh._ssh_connections.clear()
+        remote_ssh._auth_cooldown_until.clear()
+        connect_calls = []
+
+        async def fake_connect(ip, **kwargs):
+            connect_calls.append(ip)
+            raise asyncssh.PermissionDenied("Permission denied for user root")
+
+        monkeypatch.setattr(remote_ssh.asyncssh, "connect", fake_connect)
+        server = {"ip": "203.0.113.77", "port": 22, "user": "root", "key": "config/id_rsa_remote"}
+
+        ok1, _, err1 = await remote_ssh.run_remote_ssh_cmd(server, "echo test")
+        assert ok1 is False
+        assert "Permission denied" in err1
+        assert len(connect_calls) == 1
+
+        # Second call immediately hits cooldown without spamming TCP port 22
+        ok2, _, err2 = await remote_ssh.run_remote_ssh_cmd(server, "echo test")
+        assert ok2 is False
+        assert "cooldown" in err2.lower()
+        assert len(connect_calls) == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        remote_ssh._ssh_connections.clear()
+        remote_ssh._auth_cooldown_until.clear()

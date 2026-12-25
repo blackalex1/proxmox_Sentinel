@@ -129,3 +129,57 @@ def test_sync_updater_check_and_sync(tmp_path):
     assert "TargetType.AUTO" in (dst / "config.py").read_text(encoding="utf-8")
     assert sync_updater.main(["--check", "--src", str(src), "--dst", str(dst)]) == 0
 
+
+def test_proxy_engine_manager_resolves_sha256_fallback_to_json(tmp_path):
+    mgr = ProxyEngineManager(bin_dir=str(tmp_path))
+    os_name, arch_sb, _ = mgr._get_platform_info()
+    exe_ext = ".exe" if os_name == "windows" else ""
+    sc_bin = tmp_path / f"sentinel-core-{os_name}-{arch_sb}{exe_ext}"
+    sc_bin.write_bytes(b"bin")
+    sb_bin = tmp_path / ("sing-box.exe" if os_name == "windows" else "sing-box")
+
+    ext = ".zip" if os_name == "windows" else ".tar.gz"
+    asset_name = f"sing-box-1.14.11-{os_name}-{arch_sb}{ext}"
+    digest_hex = "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec"
+
+    calls = []
+
+    def fake_cli(cmd, **kwargs):
+        calls.append(cmd)
+        m = MagicMock()
+        if "--json" in cmd:
+            sb_bin.write_bytes(b"sb-new")
+            m.returncode = 0
+            m.stdout = '{"success": true}'
+            m.stderr = ""
+        else:
+            m.returncode = 1
+            m.stdout = '{"success": false, "error": "checksums.txt missing"}'
+            m.stderr = ""
+        return m
+
+    api_resp = {
+        "tag_name": "v1.14.11",
+        "assets": [
+            {
+                "name": asset_name,
+                "browser_download_url": f"https://github.com/SagerNet/sing-box/releases/download/v1.14.11/{asset_name}",
+                "digest": f"sha256:{digest_hex}",
+            }
+        ],
+    }
+
+    with patch("subprocess.run", side_effect=fake_cli), patch.object(
+        mgr.downloader, "fetch_github_api", return_value=api_resp
+    ):
+        assert mgr.download_singbox(tag="v1.14.11") is True
+
+    json_calls = [c for c in calls if "--json" in c]
+    assert len(json_calls) == 1
+    import json
+    payload = json.loads(json_calls[0][json_calls[0].index("--json") + 1])
+    assert payload["sha256"] == digest_hex
+    assert payload["version"] == "v1.14.11"
+    assert asset_name in payload["downloadUrl"]
+
+

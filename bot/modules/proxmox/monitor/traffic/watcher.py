@@ -1,12 +1,14 @@
 import asyncio
 import logging
+import socket
 import time
 import datetime
-from typing import Any
+from typing import Any, Dict, Set, Tuple
+from urllib.parse import urlparse
 
 from core.config import settings
 from core.firewall_common import extract_host_ip
-from core.remote_ssh import get_ssh_base_cmd
+from core.remote_ssh import build_ssh_tailer_cmd, get_ssh_base_cmd
 from core.rich import build_copy_inline_button, build_inline_button
 from modules.proxmox.api import proxmox_manager
 from modules.proxmox.monitor.remote.watcher import is_ssh_port_open
@@ -92,6 +94,86 @@ def _evaluate_pve_throttle(
     return True, False
 
 
+_DNS_CACHE: Dict[str, Tuple[float, Set[str]]] = {}
+_DNS_CACHE_TTL_SEC = 300.0
+
+
+def _resolve_host_ips_cached(host_or_ip: str) -> Set[str]:
+    """Resolves a hostname or IP literal to cached IP strings for outgoing bot endpoint matching."""
+    import ipaddress
+
+    raw = extract_host_ip(host_or_ip or "")
+    if not raw:
+        return set()
+    try:
+        return {str(ipaddress.ip_address(raw))}
+    except ValueError:
+        pass
+
+    now = time.monotonic()
+    cached = _DNS_CACHE.get(raw)
+    if cached and (now - cached[0]) < _DNS_CACHE_TTL_SEC:
+        return cached[1]
+
+    resolved: Set[str] = {raw}
+    try:
+        for info in socket.getaddrinfo(raw, None):
+            addr = info[4][0] if info and len(info) > 4 and info[4] else ""
+            if "%" in addr:
+                addr = addr.split("%", 1)[0]
+            if addr:
+                resolved.add(addr)
+    except OSError:
+        pass
+    _DNS_CACHE[raw] = (now, resolved)
+    return resolved
+
+
+def _is_managed_infra_endpoint(dst: str, dpt: int) -> bool:
+    """Returns True if (dst, dpt) is a configured router, Proxmox node, or remote VPS endpoint."""
+    dst_norm = extract_host_ip(dst or "")
+    if not dst_norm:
+        return False
+
+    def _matches(host_or_ip: str, expected_port: int) -> bool:
+        if int(dpt) != int(expected_port):
+            return False
+        if not host_or_ip:
+            return False
+        if dst_norm == extract_host_ip(host_or_ip):
+            return True
+        return dst_norm in _resolve_host_ips_cached(host_or_ip)
+
+    if settings.router_monitor_enable:
+        if settings.router_ssh_host and _matches(settings.router_ssh_host, int(settings.router_ssh_port or 22)):
+            return True
+        if (getattr(settings, "router_type", "") or "").strip().lower() == "opnsense":
+            api_url = settings.get_opnsense_api_base_url() if hasattr(settings, "get_opnsense_api_base_url") else ""
+            api_host = (urlparse(api_url).hostname or "") if api_url else settings.router_ssh_host
+            api_port = settings.get_opnsense_api_port() if hasattr(settings, "get_opnsense_api_port") else 443
+            if api_host and _matches(api_host, api_port):
+                return True
+
+    for pve_client in proxmox_manager.iter_clients():
+        if getattr(pve_client, "host", ""):
+            parsed = urlparse(pve_client.host if "://" in pve_client.host else f"https://{pve_client.host}")
+            pve_port = int(parsed.port or 8006)
+            if _matches(parsed.hostname or pve_client.host, pve_port):
+                return True
+        ssh_srv = getattr(pve_client, "ssh_server", None) or {}
+        if ssh_srv.get("ip") and _matches(str(ssh_srv["ip"]), int(ssh_srv.get("port", 22) or 22)):
+            return True
+
+    if getattr(settings, "remote_monitor_enable", False):
+        if getattr(settings, "remote_server_ip", "") and _matches(settings.remote_server_ip, 22):
+            return True
+        for srv in settings.get_remote_servers():
+            if srv.get("ip") and _matches(str(srv["ip"]), int(srv.get("port", 22) or 22)):
+                return True
+
+    return False
+
+
 async def _is_local_bot_traffic(client, hid: str, vmid: int, direction: str, src: str, dst: str, spt: int, dpt: int) -> bool:
     """Проверяет, принадлежит ли трафик самому процессу бота или активной проверке прокси."""
     if not proxmox_manager.is_local_host(hid):
@@ -130,19 +212,9 @@ async def _is_local_bot_traffic(client, hid: str, vmid: int, direction: str, src
     except Exception as e:
         logging.error("traffic_monitor_error_checking_active_proxy_checks", e)
 
-    if settings.router_monitor_enable and settings.router_ssh_host and dst == settings.router_ssh_host and dpt == settings.router_ssh_port:
+    if int(vmid) == 0 and direction == 'OUT' and _is_managed_infra_endpoint(dst, dpt):
         logging.debug("traffic_monitor_match_found_for_router_ssh_host", dst, dpt)
         return True
-
-    if settings.router_monitor_enable and (getattr(settings, "router_type", "") or "").strip().lower() == "opnsense":
-        from urllib.parse import urlparse
-
-        api_url = settings.get_opnsense_api_base_url() if hasattr(settings, "get_opnsense_api_base_url") else ""
-        api_host = (urlparse(api_url).hostname or "") if api_url else settings.router_ssh_host
-        api_port = settings.get_opnsense_api_port() if hasattr(settings, "get_opnsense_api_port") else 443
-        if api_host and dst == api_host and dpt == api_port:
-            logging.debug("traffic_monitor_match_found_for_router_ssh_host", dst, dpt)
-            return True
 
     try:
         from core.sys_utils import is_local_bot_process
@@ -654,7 +726,7 @@ async def _monitor_remote_pve_traffic(client):
                 "elif [ -f /var/log/messages ]; then exec tail -n 0 -F /var/log/messages; "
                 "else (command -v stdbuf >/dev/null 2>&1 && exec stdbuf -oL journalctl -k -f -n 0 || exec journalctl -k -f -n 0); fi"
             )
-            cmd = get_ssh_base_cmd(client.ssh_server) + ["sh", "-c", remote_sh]
+            cmd = build_ssh_tailer_cmd(client.ssh_server, ["sh", "-c", remote_sh])
             tailer = LogTailer(cmd, handle_traffic_log_line, host_id=hid)
             await tailer.start()
             err_streak = 0
