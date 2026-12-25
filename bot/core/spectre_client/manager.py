@@ -154,6 +154,21 @@ class SpectreClientManager:
     def get_lxc_panels(self) -> List[SpectrePanelInstance]:
         return [p for p in self._panels.values() if p.source_type == 'lxc']
 
+    def get_upstream_panels(self, exclude_vps_ip: Optional[str] = None) -> List[SpectrePanelInstance]:
+        """Возвращает панели, способные выступать upstream-узлами (LXC + внешние manual, кроме текущего VPS)."""
+        exclude_clean = str(exclude_vps_ip).strip().lower() if exclude_vps_ip else ""
+        upstream: List[SpectrePanelInstance] = []
+        for p in self._panels.values():
+            if p.source_type == 'lxc':
+                upstream.append(p)
+            elif p.source_type == 'manual':
+                norm = normalize_url(p.url)
+                host = norm[0] if norm else ""
+                if exclude_clean and (host == exclude_clean or str(p.identifier).strip().lower() == exclude_clean):
+                    continue
+                upstream.append(p)
+        return upstream
+
     def find_panel_by_prefix(self, raw: str) -> Tuple[Optional[str], str]:
         """Ищет ключ панели по префиксу `<panel_key>:` в callback-данных и возвращает (key, remainder)."""
         for k in self._panels.keys():
@@ -302,8 +317,30 @@ class SpectreClientManager:
                     p_hid = p.pve_host_id
                     if p_hid == host_id or p_hid == canonical_hid or (canonical_is_local and p_hid in (None, "local")):
                         return p
+            # При явно заданном host_id не смешиваем панели других известных Proxmox-хостов,
+            # разрешаем только fallback к панели без привязки (p_hid is None).
+            for p in self._panels.values():
+                if p.source_type == 'lxc' and str(p.identifier) == target_str and p.pve_host_id is None:
+                    return p
+            return None
         for p in self._panels.values():
             if p.source_type == 'lxc' and str(p.identifier) == target_str:
+                return p
+        return None
+
+    def get_panel_by_manual_id(self, source_id: str) -> Optional[SpectrePanelInstance]:
+        """Возвращает вручную заданную панель по identifier, имени или хосту URL."""
+        target = str(source_id).strip().lower()
+        for p in self._panels.values():
+            if p.source_type != 'manual':
+                continue
+            norm = normalize_url(p.url)
+            host = norm[0] if norm else ""
+            if target in (
+                str(p.identifier or "").strip().lower(),
+                str(p.name or "").strip().lower(),
+                host,
+            ):
                 return p
         return None
         
@@ -518,14 +555,21 @@ class SpectreClientManager:
             except Exception as e:
                 logging.error(f"Failed to read LXC log {log_path} for {panel.name}: {e}")
 
-            # Docker exec inside spectre-panel container on LXC
+            # Docker exec inside panel container on LXC (sentinel-panel / spectre-panel / panel)
             if not lines:
-                try:
-                    ok, stdout = await self._run_lxc_provider_cmd(provider, str(panel.identifier), ["docker", "exec", "spectre-panel", "tail", "-n", "5000", log_path], timeout=15.0)
-                    if ok and stdout:
-                        lines = stdout.splitlines()
-                except Exception as e:
-                    logging.debug(f"Docker exec failed for LXC {panel.name}: {e}")
+                for container_name in ("sentinel-panel", "spectre-panel", "panel"):
+                    try:
+                        ok, stdout = await self._run_lxc_provider_cmd(
+                            provider,
+                            str(panel.identifier),
+                            ["docker", "exec", container_name, "tail", "-n", "5000", log_path],
+                            timeout=15.0,
+                        )
+                        if ok and stdout:
+                            lines = stdout.splitlines()
+                            break
+                    except Exception as e:
+                        logging.debug(f"Docker exec ({container_name}) failed for LXC {panel.name}: {e}")
 
             # journalctl for systemd services
             if not lines:
@@ -606,25 +650,53 @@ class SpectreClientManager:
                     email, ip, inbound_tag = res
                     return email, "xray", ip, inbound_tag
                     
-        # 3. Clash API query (for active / recent sing-box connections)
+        # 3. Clash API query (for active / recent sing-box connections, local and remote PVE via SSH)
         if panel.source_type == 'lxc':
             try:
-                cmd = ["pct", "exec", str(panel.identifier), "--", "curl", "-s", "--max-time", "1", "http://127.0.0.1:9090/connections"]
-                rc, stdout = await self._run_exec_with_timeout(cmd, timeout=5.0)
-                if rc == 0 and stdout:
-                    clash_data = json.loads(stdout.decode('utf-8', errors='ignore'))
+                provider = self._resolve_lxc_provider(panel.pve_host_id)
+                ok_clash, stdout_clash = await self._run_lxc_provider_cmd(
+                    provider,
+                    str(panel.identifier),
+                    ["curl", "-s", "--max-time", "1", "http://127.0.0.1:9090/connections"],
+                    timeout=5.0,
+                )
+                if ok_clash and stdout_clash:
+                    clash_data = json.loads(stdout_clash)
                     if isinstance(clash_data, dict):
-                        for conn in clash_data.get("connections", []):
-                            meta = conn.get("metadata", {}) if isinstance(conn, dict) else {}
-                            c_dst = meta.get("destinationIP") or meta.get("host")
+                        conns = clash_data.get("connections") or []
+                        domain_candidates = []
+                        for conn in conns:
+                            if not isinstance(conn, dict):
+                                continue
+                            meta = conn.get("metadata", {}) or {}
                             c_dpt = meta.get("destinationPort")
-                            if (not dst_ip or c_dst == dst_ip) and str(c_dpt) == str(port):
-                                user = meta.get("inboundUser") or meta.get("user") or conn.get("user")
-                                if user:
-                                    return user, "singbox", meta.get("sourceIP", client_ip), meta.get("inboundTag", "sing-box")
+                            if str(c_dpt) != str(port):
+                                continue
+                            meta_ip = str(meta.get("destinationIP") or "").strip()
+                            meta_host = str(meta.get("host") or "").strip()
+                            user = meta.get("inboundUser") or meta.get("user") or conn.get("user")
+                            if not user:
+                                continue
+                            if not dst_ip or meta_ip == dst_ip or meta_host == dst_ip:
+                                return user, "singbox", meta.get("sourceIP", client_ip), meta.get("inboundTag", "sing-box")
+                            if meta_host and "." in meta_host:
+                                domain_candidates.append((meta_host, user, meta.get("sourceIP", client_ip), meta.get("inboundTag", "sing-box")))
+                        if dst_ip and domain_candidates:
+                            import socket
+                            checked: dict[str, set[str]] = {}
+                            for d_host, d_user, d_src, d_tag in domain_candidates[:16]:
+                                key = d_host.lower()
+                                if key not in checked:
+                                    try:
+                                        infos = await asyncio.to_thread(socket.getaddrinfo, d_host, None)
+                                        checked[key] = {info[4][0] for info in infos if info and len(info) > 4}
+                                    except Exception:
+                                        checked[key] = set()
+                                if dst_ip in checked[key]:
+                                    return d_user, "singbox", d_src, d_tag
             except Exception as e:
                 logging.debug(f"Clash API query error for LXC {panel.name}: {e}")
-                
+
         return None
 
     async def get_client_by_connection(self, client_ip: Optional[str], dst_ip: Optional[str], port: int, source_type: str, source_id: str, strict_target_only: bool = False) -> Optional[Tuple[str, SpectrePanelInstance, str, Optional[str], Optional[str]]]:
@@ -638,31 +710,41 @@ class SpectreClientManager:
             src_str = str(source_id)
             if ":" in src_str:
                 hid, vid_str = src_str.rsplit(":", 1)
-                panel = self.get_panel_by_vmid(int(vid_str), host_id=hid)
-            else:
+                if vid_str.isdigit():
+                    panel = self.get_panel_by_vmid(int(vid_str), host_id=hid)
+            elif src_str.isdigit():
                 panel = self.get_panel_by_vmid(int(src_str))
         elif source_type == 'vps':
             panel = self.get_panel_by_vps_ip(source_id)
-            
+        elif source_type == 'manual':
+            panel = self.get_panel_by_manual_id(source_id)
+
         # 1. Сначала опрашиваем целевую панель, на которой зафиксировано событие
         if panel:
             res = await self._get_client_from_panel_logs(panel, client_ip, dst_ip, port)
             if res:
                 email, source, real_client_ip, inbound_tag = res
                 return email, panel, source, real_client_ip, inbound_tag
-                
+
         if strict_target_only:
             return None
 
         # 2. Резервный поиск (Fallback): опрашиваем все остальные панели.
         for p in self._panels.values():
-            if panel and p.name == panel.name:
+            if panel and (
+                p is panel
+                or (
+                    p.name == panel.name
+                    and p.pve_host_id == panel.pve_host_id
+                    and str(p.identifier) == str(panel.identifier)
+                )
+            ):
                 continue
             res = await self._get_client_from_panel_logs(p, client_ip, dst_ip, port)
             if res:
                 email, source, real_client_ip, inbound_tag = res
                 return email, p, source, real_client_ip, inbound_tag
-                
+
         return None
 
 

@@ -258,25 +258,43 @@ async def _safe_get_client_by_connection(manager, client_ip, dst_ip, port, sourc
         return None
 
 
-async def _find_upstream_lxc_culprit(spectre_manager, dst_ip, dpt, exclude_email=None):
-    """Searches upstream LXC panels for the originating client matching dst_ip:dpt."""
-    for p in spectre_manager.get_lxc_panels():
+async def _find_upstream_lxc_culprit(spectre_manager, dst_ip, dpt, exclude_email=None, exclude_vps_ip=None):
+    """Searches upstream panels (LXC across all PVE hosts + external manual panels) for matching dst_ip:dpt."""
+    if hasattr(spectre_manager, "get_upstream_panels"):
+        candidates = spectre_manager.get_upstream_panels(exclude_vps_ip=exclude_vps_ip)
+    else:
+        candidates = spectre_manager.get_lxc_panels()
+
+    for p in candidates:
         try:
+            p_hid = getattr(p, "pve_host_id", None)
+            if p.source_type == "lxc":
+                req_source_id = f"{p_hid}:{p.identifier}" if p_hid else str(p.identifier)
+            else:
+                req_source_id = str(p.identifier or p.url or p.name)
+
             res_conn = await _safe_get_client_by_connection(
                 spectre_manager,
                 client_ip=None,
                 dst_ip=dst_ip,
                 port=dpt,
                 source_type=p.source_type,
-                source_id=str(p.identifier),
+                source_id=req_source_id,
                 strict_target_only=True,
             )
             if res_conn:
                 email, panel, _source, _real_ip, tag = res_conn
-                if email and email != exclude_email and panel and str(panel.identifier) == str(p.identifier):
+                if (
+                    email
+                    and email != exclude_email
+                    and panel
+                    and str(panel.identifier) == str(p.identifier)
+                    and getattr(panel, "pve_host_id", None) == p_hid
+                    and getattr(panel, "source_type", None) == p.source_type
+                ):
                     return email, panel, tag
         except Exception as e:
-            logging.debug(f"Investigation error on LXC panel {p.name}: {e}")
+            logging.debug(f"Investigation error on upstream panel {p.name}: {e}")
     return None, None, None
 
 
@@ -327,9 +345,9 @@ async def investigate_and_resolve_remote_attack(server, dst_ip, dpt, tunnel_emai
         # 1. Ждем запись логов
         await asyncio.sleep(1.5)
         
-        # 2. Ищем виновника на upstream LXC панелях напрямую в их логах
+        # 2. Ищем виновника на upstream LXC и ручных панелях напрямую в их логах
         culprit_client, target_panel, inbound_tag = await _find_upstream_lxc_culprit(
-            spectre_manager, dst_ip, dpt, exclude_email=tunnel_email
+            spectre_manager, dst_ip, dpt, exclude_email=tunnel_email, exclude_vps_ip=server['ip']
         )
                 
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
@@ -390,7 +408,7 @@ async def investigate_and_resolve_remote_attack(server, dst_ip, dpt, tunnel_emai
                 # Сбор логов с LXC контейнеров
                 for p in spectre_manager.get_lxc_panels():
                     try:
-                        xray_paths = ["/var/log/xray/access.log", "/var/log/xray/error.log", "/app/bin/singbox.log"]
+                        xray_paths = ["/var/log/xray/access.log", "/var/log/xray/error.log", "/app/bin/xray.log", "/app/bin/singbox.log"]
                         if p.env_path:
                             base_dir = p.env_path.replace("/config/.env", "")
                             xray_paths.append(f"{base_dir}/bin/xray.log")
@@ -543,10 +561,14 @@ async def handle_remote_traffic_line(line, server=None):
             timestamp = datetime.datetime.now().strftime("%H:%M:%S")
             from core.spectre_client import spectre_manager
 
-            # 1. Сначала проверяем, не пришел ли этот трафик через каскад с домашней LXC-панели
-            lxc_panels = spectre_manager.get_lxc_panels()
+            # 1. Сначала проверяем, не пришел ли этот трафик через каскад с домашней LXC/VM-панели
+            upstream_panels = (
+                spectre_manager.get_upstream_panels(exclude_vps_ip=server['ip'])
+                if hasattr(spectre_manager, "get_upstream_panels")
+                else spectre_manager.get_lxc_panels()
+            )
             culprit_client, target_panel, upstream_inbound_tag = await _find_upstream_lxc_culprit(
-                spectre_manager, dst, dpt
+                spectre_manager, dst, dpt, exclude_vps_ip=server['ip']
             )
 
             # 2. Ищем учетную запись на самом удаленном VPS (строго на этом VPS)
@@ -615,8 +637,8 @@ async def handle_remote_traffic_line(line, server=None):
                     logging.debug("Tunnel %s is in cooldown, skipping redundant alert", email)
                     return
 
-                # Если у нас есть подключенные LXC панели, запускаем расследование с задержкой 1.5с
-                if lxc_panels:
+                # Если у нас есть подключенные upstream-панели (LXC или внешние VM), запускаем расследование с задержкой 1.5с
+                if upstream_panels:
                     if source == "hysteria":
                         if panel:
                             await panel.request("POST", "/api/security/disable-client", data={"email": email})

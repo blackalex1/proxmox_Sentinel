@@ -18,8 +18,9 @@ lxc_traffic_history = defaultdict(lambda: deque(maxlen=100))
 from core.messages.proxmox import get_proxmox_btn_text
 
 # Кэши для быстрого поиска метаданных без спама в Proxmox API
-lxc_name_cache = {0: get_proxmox_btn_text("host_label_default")}        # vmid -> name
-lxc_state_cache = {0: "running"}       # vmid -> state (running/stopped)
+lxc_name_cache = {0: get_proxmox_btn_text("host_label_default")}        # vmid/(hid, vmid) -> name
+lxc_state_cache = {0: "running"}       # vmid/(hid, vmid) -> state (running/stopped)
+vm_type_cache = {}                     # vmid/(hid, vmid) -> "lxc" | "qemu"
 
 # Список активных наблюдателей за авторизациями (vmid -> LogTailer)
 auth_tailers = {}

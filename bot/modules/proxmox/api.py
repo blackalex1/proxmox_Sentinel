@@ -143,16 +143,24 @@ class ProxmoxClient:
             logging.error("error_obtaining_machines_list", e)
             return []
 
-    def get_all_lxcs(self) -> List[Dict[str, Any]]:
-        """Возвращает все LXC-контейнеры данного Proxmox-хоста."""
+    def get_all_vms(self) -> List[Dict[str, Any]]:
+        """Возвращает все LXC-контейнеры и QEMU ВМ данного Proxmox-хоста."""
         if not self.proxmox:
             return []
         try:
             resources = self.proxmox.cluster.resources.get(type="vm")
-            return [res for res in (resources or []) if res.get("type") == "lxc"]
+            return [res for res in (resources or []) if res.get("type") in ("lxc", "qemu")]
         except Exception as e:
             logging.error("error_obtaining_machines_list", e)
             return []
+
+    def get_all_lxcs(self) -> List[Dict[str, Any]]:
+        """Возвращает все LXC-контейнеры данного Proxmox-хоста."""
+        return [res for res in self.get_all_vms() if res.get("type") == "lxc"]
+
+    def get_all_qemu_vms(self) -> List[Dict[str, Any]]:
+        """Возвращает все QEMU/KVM виртуальные машины данного Proxmox-хоста."""
+        return [res for res in self.get_all_vms() if res.get("type") == "qemu"]
 
     def get_lxc_ip(self, node_name, vm_id):
         if not self.proxmox:
@@ -343,14 +351,36 @@ class ProxmoxManager:
         hid = c.host_id if c else str(host_id)
         return f"pve@{hid}"
 
-    def lxc_node_key(self, host_id: Optional[str], vmid: int) -> str:
-        """Возвращает ключ LXC-контейнера для whitelist/SSH ('lxc_<vmid>' или 'lxc@<host_id>@<vmid>')."""
+    def _unit_node_key(self, prefix: str, host_id: Optional[str], vmid: int) -> str:
         v = int(vmid)
         if self.is_local_host(host_id):
-            return f"lxc_{v}"
+            return f"{prefix}_{v}"
         c = self.get_client(host_id)
         hid = c.host_id if c else str(host_id)
-        return f"lxc@{hid}@{v}"
+        return f"{prefix}@{hid}@{v}"
+
+    def _parse_unit_node_key(self, prefix: str, node_key: str) -> Optional[Tuple[str, int]]:
+        at_prefix = f"{prefix}@"
+        underscore_prefix = f"{prefix}_"
+        if node_key.startswith(at_prefix):
+            parts = node_key.split("@")
+            if len(parts) == 3 and parts[2].isdigit():
+                return parts[1], int(parts[2])
+            return None
+        if node_key.startswith(underscore_prefix):
+            rest = node_key.removeprefix(underscore_prefix)
+            if rest.isdigit():
+                c = self.get_client("local")
+                return (c.host_id if (c and c.is_local) else "local"), int(rest)
+        return None
+
+    def lxc_node_key(self, host_id: Optional[str], vmid: int) -> str:
+        """Возвращает ключ LXC-контейнера для whitelist/SSH ('lxc_<vmid>' или 'lxc@<host_id>@<vmid>')."""
+        return self._unit_node_key("lxc", host_id, vmid)
+
+    def vm_node_key(self, host_id: Optional[str], vmid: int) -> str:
+        """Возвращает ключ QEMU ВМ для whitelist ('vm_<vmid>' или 'vm@<host_id>@<vmid>')."""
+        return self._unit_node_key("vm", host_id, vmid)
 
     def state_key(self, host_id: Optional[str], vmid: int) -> Any:
         """Ключ кэша в monitor/state.py (int для local, (host_id, vmid) для удалённых PVE)."""
@@ -396,16 +426,20 @@ class ProxmoxManager:
 
     def parse_lxc_node_key(self, node_key: str) -> Optional[Tuple[str, int]]:
         """Разбирает 'lxc_100' или 'lxc@pve2@100' в (host_id, vmid)."""
-        if node_key.startswith("lxc@"):
-            parts = node_key.split("@")
-            if len(parts) == 3 and parts[2].isdigit():
-                return parts[1], int(parts[2])
-            return None
-        if node_key.startswith("lxc_"):
-            rest = node_key.removeprefix("lxc_")
-            if rest.isdigit():
-                c = self.get_client("local")
-                return (c.host_id if (c and c.is_local) else "local"), int(rest)
+        return self._parse_unit_node_key("lxc", node_key)
+
+    def parse_vm_node_key(self, node_key: str) -> Optional[Tuple[str, int]]:
+        """Разбирает 'vm_100' или 'vm@pve2@100' в (host_id, vmid)."""
+        return self._parse_unit_node_key("vm", node_key)
+
+    def parse_proxmox_unit_key(self, node_key: str) -> Optional[Tuple[str, str, int]]:
+        """Разбирает LXC/VM-ключ в ('lxc'|'qemu', host_id, vmid)."""
+        parsed_lxc = self.parse_lxc_node_key(node_key)
+        if parsed_lxc:
+            return "lxc", parsed_lxc[0], parsed_lxc[1]
+        parsed_vm = self.parse_vm_node_key(node_key)
+        if parsed_vm:
+            return "qemu", parsed_vm[0], parsed_vm[1]
         return None
 
     def parse_host_node_key(self, node_key: str) -> Optional[str]:

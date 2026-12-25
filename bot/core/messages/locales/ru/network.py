@@ -214,6 +214,7 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Осн
                'router_node': '🔌 Роутер',
                'pve_node': '🖥️ Proxmox Host',
                'lxc_node': '📦 LXC {vmid} ({name})',
+               'vm_node': '🖥️ VM {vmid} ({name})',
                'vps_node': '🌐 VPS {ip}',
                'offline_label': '{label} (офлайн)',
                'btn_show_all': '📋 Показать все правила',

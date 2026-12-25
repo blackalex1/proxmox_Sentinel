@@ -25,6 +25,12 @@ def get_target_label(server_ip: str) -> str:
             return f"[{parts[1]}] LXC {parts[2]}"
     elif isinstance(server_ip, str) and server_ip.startswith('lxc_'):
         return f"LXC {server_ip[4:]}"
+    elif isinstance(server_ip, str) and server_ip.startswith('vm@'):
+        parts = server_ip.split('@', 2)
+        if len(parts) == 3:
+            return f"[{parts[1]}] VM {parts[2]}"
+    elif isinstance(server_ip, str) and server_ip.startswith('vm_'):
+        return f"VM {server_ip[3:]}"
     return _("whitelist", "vps_node", ip=server_ip)
 
 

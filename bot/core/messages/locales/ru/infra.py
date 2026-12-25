@@ -301,6 +301,46 @@ translations = {'ansible': {'missing_dir': '🛠 <b>Управление Ansible
                                  '{threshold}%) |\n'
                                  '\n'
                                  '*Sentinel Resource Monitor*',
+               'vm_state_alert': '# {emoji} Изменение статуса VM {vmid} ({name})\n'
+                                 '\n'
+                                 '| Параметр | Значение |\n'
+                                 '| :--- | :--- |\n'
+                                 '| **🖥️ VM ID** | `{vmid}` |\n'
+                                 '| **🏷 Имя** | `{name}` |\n'
+                                 '| **⚡️ Сервер** | `{node_name}` |\n'
+                                 '| **ℹ️ Статус** | **{status_text}** |\n',
+               'vm_cpu_alert': '# ⚠️ [VM Monitor] Высокая нагрузка CPU (>5 мин)!\n'
+                               '\n'
+                               '<blockquote>Нагрузка CPU в виртуальной машине превышает порог {threshold}%.</blockquote>\n'
+                               '\n'
+                               '| Параметр | Значение |\n'
+                               '| :--- | :--- |\n'
+                               '| **🖥️ QEMU VM** | {vmid} (`{name}`) |\n'
+                               '| **🔴 CPU load** | **{cpu:.1f}%** (Порог: {threshold}%) |\n'
+                               '\n'
+                               '*Sentinel Resource Monitor*',
+               'vm_ram_alert': '# ⚠️ [VM Monitor] Высокое потребление RAM (>5 мин)!\n'
+                               '\n'
+                               '<blockquote>Потребление памяти в виртуальной машине превышает порог {threshold}%.</blockquote>\n'
+                               '\n'
+                               '| Параметр | Значение |\n'
+                               '| :--- | :--- |\n'
+                               '| **🖥️ QEMU VM** | {vmid} (`{name}`) |\n'
+                               '| **🔴 ОЗУ usage** | **{mem_pct:.1f}%** ({mem:.1f} / {maxmem:.1f} GB) (Порог: '
+                               '{threshold}%) |\n'
+                               '\n'
+                               '*Sentinel Resource Monitor*',
+               'vm_disk_alert': '# ⚠️ [VM Monitor] Переполнение Диска VM!\n'
+                                '\n'
+                                '<blockquote>Диск виртуальной машины заполнен выше порога {threshold}%.</blockquote>\n'
+                                '\n'
+                                '| Параметр | Значение |\n'
+                                '| :--- | :--- |\n'
+                                '| **🖥️ QEMU VM** | {vmid} (`{name}`) |\n'
+                                '| **🔴 Диск usage** | **{disk_pct:.1f}%** ({disk:.1f} / {maxdisk:.1f} GB) (Порог: '
+                                '{threshold}%) |\n'
+                                '\n'
+                                '*Sentinel Resource Monitor*',
                'lxc_status_running': 'ЗАПУЩЕН',
                'lxc_status_stopped': 'ОСТАНОВЛЕН',
                'host_display_prefix': 'Хост {name}',

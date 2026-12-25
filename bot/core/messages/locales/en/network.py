@@ -211,6 +211,7 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Primar
                'router_node': '🔌 Router',
                'pve_node': '🖥️ Proxmox Host',
                'lxc_node': '📦 LXC {vmid} ({name})',
+               'vm_node': '🖥️ VM {vmid} ({name})',
                'vps_node': '🌐 VPS {ip}',
                'offline_label': '{label} (offline)',
                'btn_show_all': '📋 Show All Rules',

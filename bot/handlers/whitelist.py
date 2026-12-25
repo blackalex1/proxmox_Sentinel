@@ -71,9 +71,32 @@ class WhitelistState(StatesGroup):
     waiting_for_ip_port = State()
     waiting_for_process = State()
 
-def get_node_label(node: str) -> str:
+def _format_proxmox_unit_label(hid: str, vmid: int, unit_type: str) -> str:
     from modules.proxmox.api import proxmox_manager
     from modules.proxmox.monitor.state import lxc_name_cache
+
+    client = proxmox_manager.get_client(hid)
+    is_qemu = unit_type == "qemu"
+    default_name = f"VM {vmid}" if is_qemu else f"LXC {vmid}"
+    locale_key = "vm_node" if is_qemu else "lxc_node"
+    try:
+        c_name = proxmox_manager.resolve_lxc_display_name(
+            hid,
+            vmid,
+            default=default_name,
+            prefer_spectre=(not is_qemu),
+            name_cache=lxc_name_cache,
+        )
+        base = get_whitelist_text(locale_key, vmid=vmid, name=c_name)
+        if proxmox_manager.has_multiple_hosts() and client and not str(c_name).startswith("["):
+            return f"[{client.display_name}] {base}"
+        return base
+    except Exception:
+        return get_whitelist_text(locale_key, vmid=vmid, name=default_name)
+
+
+def get_node_label(node: str) -> str:
+    from modules.proxmox.api import proxmox_manager
 
     if node == 'global':
         return get_whitelist_text("global_node")
@@ -86,24 +109,10 @@ def get_node_label(node: str) -> str:
         client = proxmox_manager.get_client(parsed_host)
         h_label = client.display_name if client else parsed_host
         return f"{get_whitelist_text('pve_node')} ({h_label})"
-    parsed_lxc = proxmox_manager.parse_lxc_node_key(node)
-    if parsed_lxc:
-        hid, vmid = parsed_lxc
-        client = proxmox_manager.get_client(hid)
-        try:
-            c_name = proxmox_manager.resolve_lxc_display_name(
-                hid,
-                vmid,
-                default=f"LXC {vmid}",
-                prefer_spectre=True,
-                name_cache=lxc_name_cache,
-            )
-            base = get_whitelist_text("lxc_node", vmid=vmid, name=c_name)
-            if proxmox_manager.has_multiple_hosts() and client and not str(c_name).startswith("["):
-                return f"[{client.display_name}] {base}"
-            return base
-        except Exception:
-            return get_whitelist_text("lxc_node", vmid=vmid, name=f"LXC {vmid}")
+    parsed_unit = proxmox_manager.parse_proxmox_unit_key(node)
+    if parsed_unit:
+        unit_type, hid, vmid = parsed_unit
+        return _format_proxmox_unit_label(hid, vmid, unit_type)
     elif node.startswith("vps_"):
         ip = node.split("_", 1)[1]
         return get_whitelist_text("vps_node", ip=ip)
@@ -111,7 +120,7 @@ def get_node_label(node: str) -> str:
 
 async def get_node_selection_keyboard() -> InlineKeyboardMarkup:
     from modules.proxmox.api import proxmox_manager
-    from modules.proxmox.monitor.state import lxc_name_cache
+    from modules.proxmox.monitor.state import lxc_name_cache, vm_type_cache
 
     clients = proxmox_manager.iter_clients()
     multi = len(clients) > 1
@@ -156,33 +165,47 @@ async def get_node_selection_keyboard() -> InlineKeyboardMarkup:
             active_nodes.add(node_key)
             buttons.append([build_inline_button(get_whitelist_text("vps_node", ip=p.identifier), callback_data=f"wl_view:{node_key}", emoji_key="globe")])
 
-    # Добавляем все остальные доступные LXC-контейнеры со всех настроенных хостов Proxmox
+    # Добавляем все LXC-контейнеры и QEMU ВМ со всех настроенных хостов Proxmox
     for client in clients:
         if not client.proxmox:
             continue
         try:
-            lxcs = await asyncio.to_thread(client.get_all_lxcs)
-            for res in sorted((lxcs or []), key=lambda x: int(x.get('vmid', 0))):
+            all_vms = await asyncio.to_thread(client.get_all_vms)
+            if not all_vms:
+                all_vms = list(await asyncio.to_thread(client.get_all_lxcs) or [])
+                all_vms.extend(await asyncio.to_thread(client.get_all_qemu_vms) or [])
+
+            for res in sorted((all_vms or []), key=lambda x: int(x.get('vmid', 0))):
                 vmid = int(res.get('vmid'))
-                node_key = proxmox_manager.lxc_node_key(client.host_id, vmid)
+                vm_type = 'qemu' if res.get('type') == 'qemu' else 'lxc'
+                if vm_type == 'qemu':
+                    node_key = proxmox_manager.vm_node_key(client.host_id, vmid)
+                    default_lbl = f"VM {vmid}"
+                    type_tag = "VM"
+                else:
+                    node_key = proxmox_manager.lxc_node_key(client.host_id, vmid)
+                    default_lbl = f"LXC {vmid}"
+                    type_tag = "LXC"
+
                 if node_key not in active_nodes:
                     active_nodes.add(node_key)
                     c_name = res.get('name') or proxmox_manager.resolve_lxc_display_name(
                         client.host_id,
                         vmid,
-                        default=f"LXC {vmid}",
+                        default=default_lbl,
                         name_cache=lxc_name_cache,
                     )
                     status_emoji = "🟢" if res.get('status') == 'running' else "⚪️"
+                    type_icon = "🖥" if vm_type == 'qemu' else "📦"
                     prefix = f"[{client.display_name}] " if multi and not str(c_name).startswith("[") else ""
                     buttons.append([
                         build_inline_button(
-                            f"{status_emoji} {prefix}LXC {vmid} ({c_name})",
+                            f"{status_emoji} {prefix}{type_icon} {type_tag} {vmid} ({c_name})",
                             callback_data=f"wl_view:{node_key}",
                         )
                     ])
         except Exception as e:
-            logging.debug("Error fetching all LXCs for whitelist keyboard (%s): %s", client.host_id, e)
+            logging.debug("Error fetching all LXCs/VMs for whitelist keyboard (%s): %s", client.host_id, e)
 
     for cache_key, c_name in list(lxc_name_cache.items()):
         if isinstance(cache_key, tuple) and len(cache_key) == 2:
@@ -190,14 +213,20 @@ async def get_node_selection_keyboard() -> InlineKeyboardMarkup:
         else:
             hid, vmid = "local", int(cache_key)
         if vmid != 0:
-            node_key = proxmox_manager.lxc_node_key(hid, vmid)
+            unit_type = vm_type_cache.get(cache_key, "lxc")
+            if unit_type == "qemu":
+                node_key = proxmox_manager.vm_node_key(hid, vmid)
+                type_icon, type_tag = "🖥️", "VM"
+            else:
+                node_key = proxmox_manager.lxc_node_key(hid, vmid)
+                type_icon, type_tag = "📦", "LXC"
             if node_key not in active_nodes:
                 active_nodes.add(node_key)
                 client = proxmox_manager.get_client(hid)
                 prefix = f"[{client.display_name}] " if (multi and client and not str(c_name).startswith("[")) else ""
                 buttons.append([
                     build_inline_button(
-                        f"📦 {prefix}LXC {vmid} ({c_name})",
+                        f"{type_icon} {prefix}{type_tag} {vmid} ({c_name})",
                         callback_data=f"wl_view:{node_key}",
                     )
                 ])

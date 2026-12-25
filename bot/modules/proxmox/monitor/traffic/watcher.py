@@ -388,13 +388,14 @@ async def _handle_classified_traffic_event(client, hid: str, event: dict, risk_l
         is_vpn_vmid(vmid, host_id=hid)
         or spectre_manager.get_panel_by_vmid(vmid, host_id=hid) is not None
     )
-    if is_panel_container and not is_local and direction == 'OUT':
-        if is_local_host:
-            real_client_ip = find_real_vpn_client_ip(proto, src, dst, spt, dpt)
-        else:
-            real_client_ip = await find_real_vpn_client_ip_for_host(
-                proto, src, dst, spt, dpt, host_id=hid
-            )
+    if is_panel_container and direction == 'OUT':
+        if not is_local:
+            if is_local_host:
+                real_client_ip = find_real_vpn_client_ip(proto, src, dst, spt, dpt)
+            else:
+                real_client_ip = await find_real_vpn_client_ip_for_host(
+                    proto, src, dst, spt, dpt, host_id=hid
+                )
         xray_client_email, inbound_tag = await find_xray_client_email(
             vmid, dst, dpt, real_client_ip, host_id=hid
         )

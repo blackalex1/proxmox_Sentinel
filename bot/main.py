@@ -139,10 +139,10 @@ async def main():
 
     # Настройка зависимостей SpectreClientManager (Proxmox LXC и постобработка IP)
     from core.spectre_client import spectre_manager
-    from modules.proxmox.api import proxmox
+    from modules.proxmox.api import proxmox_manager
     from services.panel_sync import sync_approved_ips_to_panels
     spectre_manager.configure(
-        lxc_provider=proxmox,
+        lxc_provider=proxmox_manager,
         on_panels_discovered=sync_approved_ips_to_panels,
     )
 

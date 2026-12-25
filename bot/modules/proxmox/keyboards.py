@@ -65,9 +65,10 @@ def _build_vms_keyboard(node_ref: str, vms) -> InlineKeyboardMarkup:
         vmid = vm.get('vmid')
         name = vm.get('name', 'Unknown')
         vm_type = 'lxc' if vm.get('type') == 'lxc' else 'qemu'
+        type_icon = "📦" if vm_type == 'lxc' else "🖥"
 
         buttons.append([build_inline_button(
-            f"{status} {vmid}: {name}",
+            f"{status} {type_icon} {vmid}: {name}",
             callback_data=f"vm_{node_ref}_{vmid}_{vm_type}",
         )])
 
@@ -124,10 +125,13 @@ def get_vm_control_keyboard(node_ref: str, vmid: str, vm_type: str, is_running: 
             build_inline_button(get_proxmox_btn_text("ports_traffic_btn"), callback_data=f"lxc_ports_{node_ref}_{vmid}", emoji_key="globe"),
         ])
 
-    if vm_type == 'lxc':
-        wl_lxc_key = proxmox_manager.lxc_node_key(host_id, int(vmid)) if str(vmid).isdigit() else f"lxc_{vmid}"
+    if vm_type in ('lxc', 'qemu'):
+        if vm_type == 'lxc':
+            wl_key = proxmox_manager.lxc_node_key(host_id, int(vmid)) if str(vmid).isdigit() else f"lxc_{vmid}"
+        else:
+            wl_key = proxmox_manager.vm_node_key(host_id, int(vmid)) if str(vmid).isdigit() else f"vm_{vmid}"
         buttons.append([
-            build_inline_button(get_proxmox_btn_text("wl_ips_btn"), callback_data=f"wl_view:{wl_lxc_key}", emoji_key="gear")
+            build_inline_button(get_proxmox_btn_text("wl_ips_btn"), callback_data=f"wl_view:{wl_key}", emoji_key="gear")
         ])
 
     buttons.append([build_inline_button(get_proxmox_btn_text("refresh_status_btn"), callback_data=f"vm_{node_ref}_{vmid}_{vm_type}", emoji_key="refresh", style="primary")])
