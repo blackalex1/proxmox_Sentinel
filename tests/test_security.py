@@ -718,6 +718,105 @@ async def test_real_world_sudo_quoting_and_escaping_formats_suppressed():
             mock_pve_alert.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_long_sudo_iptables_command_truncated_at_960_bytes_suppressed():
+    import shlex
+    from types import SimpleNamespace
+    from core.config import settings
+    from core.firewall_common import build_ensure_log_rule_shell
+    from core.remote_ssh import clear_bot_sudo_commands, run_remote_ssh_cmd
+    from modules.proxmox.monitor.auth import handle_auth_log_line
+    from modules.proxmox.monitor.firewall import _build_pve_log_specs
+
+    clear_bot_sudo_commands()
+    pve_ssh = {"ip": "router.proxmox.home", "port": 22, "user": "bot", "key": "/tmp/id_rsa_pve_router"}
+    pve_client = SimpleNamespace(
+        host_id="pve-router",
+        display_name="PVE-Router",
+        host="router.proxmox.home:8006",
+        ssh_server=pve_ssh,
+    )
+
+    specs = _build_pve_log_specs()
+    v4_cmds = [build_ensure_log_rule_shell("iptables", ch, args, pfx) for ch, args, pfx in specs]
+    v6_cmds = [build_ensure_log_rule_shell("ip6tables", ch, args, pfx) for ch, args, pfx in specs]
+    full_script = (
+        "modprobe br_netfilter 2>/dev/null || true; "
+        "sysctl -w net.bridge.bridge-nf-call-iptables=1 >/dev/null 2>&1 || true; "
+        "sysctl -w net.bridge.bridge-nf-call-ip6tables=1 >/dev/null 2>&1 || true; "
+        + " && ".join(v4_cmds)
+        + "; if command -v ip6tables >/dev/null 2>&1; then "
+        + "; ".join(f"({c} || true)" for c in v6_cmds)
+        + "; fi"
+    )
+    assert len(full_script) > 1000
+
+    mock_conn = MagicMock()
+    mock_conn.run = AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout="", stderr=""))
+    with patch("core.remote_ssh.get_ssh_connection", AsyncMock(return_value=mock_conn)):
+        await run_remote_ssh_cmd(pve_ssh, [full_script])
+
+    # Реальная обрезанная до ~908 байт строка из syslog `sudo` (`syslog_maxlen = 960`)
+    truncated_log_cmd = (
+        r"/usr/bin/sh -c 'modprobe br_netfilter 2>/dev/null || true; "
+        r"sysctl -w net.bridge.bridge-nf-call-iptables=1 >/dev/null 2>&1 || true; "
+        r"sysctl -w net.bridge.bridge-nf-call-ip6tables=1 >/dev/null 2>&1 || true; "
+        r"(iptables -C FORWARD -m physdev --physdev-out veth+ -m conntrack --ctstate NEW -m comment --comment AEGIS-IPS-LOG -j LOG --log-prefix \'LXC_CONN: \' 2>/dev/null || "
+        r"iptables -C FORWARD -m physdev --physdev-out veth+ -m conntrack --ctstate NEW -j LOG --log-prefix \'LXC_CONN: \' 2>/dev/null || "
+        r"iptables -I FORWARD -m physdev --physdev-out veth+ -m conntrack --ctstate NEW -m comment --comment AEGIS-IPS-LOG -j LOG --log-prefix \'LXC_CONN: \' 2>/dev/null || "
+        r"iptables -I FORWARD -m physdev --physdev-out veth+ -m conntrack --ctstate NEW -j LOG --log-prefix \'LXC_CONN: \') && "
+        r"(iptables -C FORWARD -m physdev --physdev-in veth+ -m conntrack --ctstate NEW -m comment --comment AEGIS-IPS-LOG -j LOG --log-prefix"
+    )
+
+    with settings.override(alert_sudo_execute=True, sudo_ignore_users=[]):
+        with patch("modules.proxmox.monitor.auth.proxmox_manager") as mock_mgr, \
+             patch("modules.proxmox.monitor.auth.send_alert_to_admins", AsyncMock()) as mock_alert, \
+             patch("core.sentinel_core_bridge.parse_auth_line") as mock_parse:
+            mock_mgr.get_client.return_value = pve_client
+
+            # 1) Обрезанный на ~960 байт лог собственной команды iptables должен подавляться
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": truncated_log_cmd,
+                "reason": "",
+                "raw_line": f"sudo: {truncated_log_cmd}",
+            }
+            await handle_auth_log_line("Dec 26 00:29:13 proxmox sudo: ...", vmid=0, host_id="pve-router")
+            mock_alert.assert_not_awaited()
+
+            # 2) Короткий префикс (< 350 символов) НИКОГДА не подавляется
+            short_prefix = f"/usr/bin/sh -c {shlex.quote(full_script[:120])}"
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": short_prefix,
+                "reason": "",
+                "raw_line": f"sudo: {short_prefix}",
+            }
+            await handle_auth_log_line("Dec 26 00:29:14 proxmox sudo: ...", vmid=0, host_id="pve-router")
+            assert mock_alert.await_count == 1
+
+            # 3) Длинный префикс с дописанной чужой командой (`&& id`) НЕ должен подавляться
+            hijacked = truncated_log_cmd + " && id"
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": hijacked,
+                "reason": "",
+                "raw_line": f"sudo: {hijacked}",
+            }
+            await handle_auth_log_line("Dec 26 00:29:15 proxmox sudo: ...", vmid=0, host_id="pve-router")
+            assert mock_alert.await_count == 2
+
+
+
 
 
 

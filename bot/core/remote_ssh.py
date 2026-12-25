@@ -23,6 +23,7 @@ _AUTH_FAILURE_COOLDOWN_SEC = 30.0
 # (match_kind, normalized_host, ssh_user, canonical_command) -> monotonic_expires_at
 _recent_bot_sudo: "OrderedDict[Tuple[str, str, str, str], float]" = OrderedDict()
 _MAX_TRACKED_SUDO_CMDS = 4000
+_MIN_SUDO_TRUNCATED_PREFIX_LEN = 350
 _sudo_host_context_var: ContextVar[Tuple[str, ...]] = ContextVar("_sudo_host_context_var", default=())
 _STD_BIN_PREFIXES = (
     "/usr/local/sbin/",
@@ -229,6 +230,17 @@ def is_bot_sudo_command(
             exp_folded = _recent_bot_sudo.get(("folded", host, actor, folded))
             if exp_folded is not None and exp_folded >= now:
                 return True
+
+    # sudo по умолчанию режет syslog COMMAND= на ~960 байт (syslog_maxlen);
+    # для длинных команд допускаем точное префиксное совпадение не короче 350 символов.
+    if folded and len(folded) >= _MIN_SUDO_TRUNCATED_PREFIX_LEN:
+        candidate_set = set(candidates)
+        for (kind, rec_host, rec_actor, rec_cmd), exp in _recent_bot_sudo.items():
+            if exp < now or kind not in ("exact", "folded"):
+                continue
+            if rec_actor == actor and rec_host in candidate_set:
+                if len(rec_cmd) > len(folded) and rec_cmd.startswith(folded):
+                    return True
     return False
 
 _SHELL_META_RE = re.compile(r"[;&|><$`\n~(){}'\"*?\[\]]")
