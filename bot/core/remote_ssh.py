@@ -11,7 +11,12 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import asyncssh
 
 from core.config import resolve_config_path, settings
-from core.runtime_state import recent_bot_ports, record_bot_port
+from core.runtime_state import (
+    recent_bot_ports,
+    record_bot_port,
+    record_bot_ssh_connect,
+    revoke_bot_ssh_connect,
+)
 
 # Хранилище постоянных соединений: server_ip -> asyncssh.SSHClientConnection
 _ssh_connections = {}
@@ -105,6 +110,7 @@ def get_active_ssh_client_ports() -> set[int]:
 _recent_bot_sudo: "OrderedDict[Tuple[str, str, str, str], float]" = OrderedDict()
 _MAX_TRACKED_SUDO_CMDS = 4000
 _MIN_SUDO_TRUNCATED_PREFIX_LEN = 350
+_SUDO_TRUNC_SUFFIX_RE = re.compile(r"(?:\s*\[\.\.\.\]|\s+\.\.\.|\.\.\.)$")
 _sudo_host_context_var: ContextVar[Tuple[str, ...]] = ContextVar("_sudo_host_context_var", default=())
 _STD_BIN_PREFIXES = (
     "/usr/local/sbin/",
@@ -282,6 +288,22 @@ def _collect_sudo_host_candidates(
     return candidates
 
 
+def _build_sudo_truncated_prefix_candidates(log_command: str, folded: str) -> List[str]:
+    """Строит префиксные кандидаты для длинных обрезанных syslog sudo-команд (в т.ч. с маркером `[...]` / `...`)."""
+    candidates: List[str] = []
+    if folded and len(folded) >= _MIN_SUDO_TRUNCATED_PREFIX_LEN:
+        candidates.append(folded)
+    raw = str(log_command or "").rstrip()
+    if _SUDO_TRUNC_SUFFIX_RE.search(raw):
+        stripped_raw = _SUDO_TRUNC_SUFFIX_RE.sub("", raw).rstrip()
+        if stripped_raw.endswith("\\"):
+            stripped_raw = stripped_raw[:-1].rstrip()
+        stripped_folded = _fold_sudo_quotes(canonicalize_log_sudo_command(stripped_raw))
+        if stripped_folded and len(stripped_folded) >= _MIN_SUDO_TRUNCATED_PREFIX_LEN and stripped_folded not in candidates:
+            candidates.append(stripped_folded)
+    return candidates
+
+
 def is_bot_sudo_command(
     hosts: Union[str, Iterable[str], None],
     user: str,
@@ -312,16 +334,18 @@ def is_bot_sudo_command(
             if exp_folded is not None and exp_folded >= now:
                 return True
 
-    # sudo по умолчанию режет syslog COMMAND= на ~960 байт (syslog_maxlen);
+    # sudo по умолчанию режет syslog COMMAND= на ~960 байт (syslog_maxlen, иногда добавляя `[...]` / `...`);
     # для длинных команд допускаем точное префиксное совпадение не короче 350 символов.
-    if folded and len(folded) >= _MIN_SUDO_TRUNCATED_PREFIX_LEN:
+    prefix_candidates = _build_sudo_truncated_prefix_candidates(log_command, folded)
+    if prefix_candidates:
         candidate_set = set(candidates)
         for (kind, rec_host, rec_actor, rec_cmd), exp in _recent_bot_sudo.items():
             if exp < now or kind not in ("exact", "folded"):
                 continue
             if rec_actor == actor and rec_host in candidate_set:
-                if len(rec_cmd) > len(folded) and rec_cmd.startswith(folded):
-                    return True
+                for pfx in prefix_candidates:
+                    if len(rec_cmd) > len(pfx) and rec_cmd.startswith(pfx):
+                        return True
     return False
 
 _SHELL_META_RE = re.compile(r"[;&|><$`\n~(){}'\"*?\[\]]")
@@ -447,7 +471,12 @@ async def get_ssh_connection(server) -> asyncssh.SSHClientConnection:
                 )
                 if port != 22:
                     connect_kwargs['port'] = port
-                conn = await asyncssh.connect(ip, **connect_kwargs)
+                nat_token_id = record_bot_ssh_connect(ip, port, str(server.get('user') or ''), ttl_sec=60.0)
+                try:
+                    conn = await asyncssh.connect(ip, **connect_kwargs)
+                except Exception:
+                    revoke_bot_ssh_connect(nat_token_id)
+                    raise
 
                 try:
                     sock = conn.get_extra_info('socket')
@@ -491,7 +520,7 @@ async def run_remote_ssh_cmd(server, command_args, timeout: float = 30.0, use_su
     try:
         conn = await get_ssh_connection(server)
         if effective_sudo:
-            record_bot_sudo_command(server, cmd_str, ttl_sec=60.0)
+            record_bot_sudo_command(server, cmd_str, ttl_sec=120.0)
         result = await asyncio.wait_for(conn.run(cmd_str, check=False), timeout=timeout)
         return result.exit_status == 0, result.stdout.strip(), result.stderr.strip()
     except asyncssh.PermissionDenied as e:
@@ -509,7 +538,7 @@ async def run_remote_ssh_cmd(server, command_args, timeout: float = 30.0, use_su
         try:
             conn = await get_ssh_connection(server)
             if effective_sudo:
-                record_bot_sudo_command(server, cmd_str, ttl_sec=60.0)
+                record_bot_sudo_command(server, cmd_str, ttl_sec=120.0)
             result = await asyncio.wait_for(conn.run(cmd_str, check=False), timeout=timeout)
             return result.exit_status == 0, result.stdout.strip(), result.stderr.strip()
         except Exception as e_retry:

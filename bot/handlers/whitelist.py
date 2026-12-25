@@ -208,10 +208,10 @@ async def get_node_selection_keyboard() -> InlineKeyboardMarkup:
             logging.debug("Error fetching all LXCs/VMs for whitelist keyboard (%s): %s", client.host_id, e)
 
     for cache_key, c_name in list(lxc_name_cache.items()):
-        if isinstance(cache_key, tuple) and len(cache_key) == 2:
-            hid, vmid = cache_key[0], int(cache_key[1])
-        else:
-            hid, vmid = "local", int(cache_key)
+        try:
+            hid, vmid = proxmox_manager.parse_trusted_ref(cache_key)
+        except (TypeError, ValueError):
+            continue
         if vmid != 0:
             unit_type = vm_type_cache.get(cache_key, "lxc")
             if unit_type == "qemu":

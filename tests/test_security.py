@@ -816,6 +816,227 @@ async def test_long_sudo_iptables_command_truncated_at_960_bytes_suppressed():
             assert mock_alert.await_count == 2
 
 
+@pytest.mark.asyncio
+async def test_vps_truncated_sudo_iptables_with_bracket_ellipsis_suppressed():
+    from types import SimpleNamespace
+    from core.config import settings
+    from core.firewall_common import build_ensure_log_rule_shell
+    from core.remote_ssh import clear_bot_sudo_commands, run_remote_ssh_cmd
+    from modules.proxmox.monitor.remote.auth import _recent_sudo_events, handle_remote_ssh_auth_line
+
+    clear_bot_sudo_commands()
+    _recent_sudo_events.clear()
+    vps_server = {"ip": "213.176.77.170", "port": 22, "user": "bot", "key": "/tmp/id_rsa_remote"}
+
+    match_args = ["-p", "tcp", "-m", "multiport", "--dports", "22,3306,3389,5432,8006,27017", "-m", "conntrack", "--ctstate", "NEW"]
+    v4_cmd = build_ensure_log_rule_shell("iptables", "OUTPUT", match_args, "REMOTE_CONN_OUT: ")
+    v6_cmd = build_ensure_log_rule_shell("ip6tables", "OUTPUT", match_args, "REMOTE_CONN_OUT: ")
+    script = f"{v4_cmd}; if command -v ip6tables >/dev/null 2>&1; then ({v6_cmd} || true); fi"
+
+    mock_conn = MagicMock()
+    mock_conn.run = AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout="", stderr=""))
+    with patch("core.remote_ssh.get_ssh_connection", AsyncMock(return_value=mock_conn)):
+        await run_remote_ssh_cmd(vps_server, [script])
+
+    truncated_with_brackets = (
+        r"/usr/bin/sh -c (iptables -C OUTPUT -p tcp -m multiport --dports 22,3306,3389,5432,8006,27017 "
+        r"-m conntrack --ctstate NEW -m comment --comment AEGIS-IPS-LOG -j LOG --log-prefix \'REMOTE_CONN_OUT: \' 2>/dev/null || "
+        r"iptables -C OUTPUT -p tcp -m multiport --dports 22,3306,3389,5432,8006,27017 -m conntrack --ctstate NEW -j LOG --log-prefix \'REMOTE_CONN_OUT: \' 2>/dev/null || "
+        r"iptables -I OUTPUT -p tcp -m multiport --dports 22,3306,3389,5432,8006,27017 -m conntrack --ctstate NEW -m comment --comment AEGIS-IPS-LOG -j LOG --log-prefix \'REMOTE_CONN_OUT: \' 2>/dev/null || "
+        r"iptables -I OUTPUT -p tcp -m multiport --dports 22,3306,3389,5432,8006,27017 -m conntrack --ctstate NEW -j LOG --log-prefix \'REMOTE_CONN_OUT: \'); "
+        r"if command -v ip6tables >/dev/null 2>&1; then ((ip6tables -C OUTPUT -p tcp -m multiport --dports 22,3306,3389,5432,8006,27017 -m conntrack --ctstate NEW -m comment --comment AEGIS-IPS-LOG -j LOG [...]"
+    )
+
+    with settings.override(alert_sudo_execute=True, sudo_ignore_users=[]):
+        with patch("modules.proxmox.monitor.remote.auth.send_alert_to_admins", AsyncMock()) as mock_alert, \
+             patch("core.sentinel_core_bridge.parse_auth_line") as mock_parse:
+            # 1) Обрезанная sudo 1.9 с `[...]` на 960 байтах должна подавляться
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": truncated_with_brackets,
+                "reason": "",
+                "raw_line": f"sudo[240509]: bot : USER=root ; COMMAND={truncated_with_brackets}",
+            }
+            await handle_remote_ssh_auth_line("Dec 26 02:01:36 vps sudo[240509]: 1", vps_server)
+            mock_alert.assert_not_awaited()
+
+            # 2) Маркер `...` тоже подавляется
+            mock_parse.return_value["command"] = truncated_with_brackets.replace(" [...]", "...")
+            await handle_remote_ssh_auth_line("Dec 26 02:01:36 vps sudo[240510]: 2", vps_server)
+            mock_alert.assert_not_awaited()
+
+            # 3) Дописанная команда после префикса и отказ sudo по-прежнему шлют алерт
+            mock_parse.return_value["command"] = truncated_with_brackets + " && id"
+            await handle_remote_ssh_auth_line("Dec 26 02:01:36 vps sudo[240511]: 3", vps_server)
+            assert mock_alert.await_count == 1
+
+            mock_parse.return_value["command"] = truncated_with_brackets
+            mock_parse.return_value["reason"] = "command not allowed"
+            await handle_remote_ssh_auth_line("Dec 26 02:01:36 vps sudo[240512]: 4", vps_server)
+            assert mock_alert.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_remote_vps_nat_ssh_token_and_fingerprint_verification(tmp_path):
+    from types import SimpleNamespace
+    import asyncssh
+    from core.config import settings
+    from core.remote_ssh import _ssh_connections, get_ssh_connection
+    from core.runtime_state import clear_bot_ssh_nat_state, parse_ssh_cmd_target
+    from modules.proxmox.monitor.remote.auth import (
+        _recent_ssh_login_lines,
+        handle_remote_ssh_auth_line,
+        remote_key_caches,
+    )
+    from modules.proxmox.monitor.remote.helpers import get_active_ssh_ports_for_vps
+    from modules.proxmox.monitor.utils import LogTailer
+
+    assert parse_ssh_cmd_target(["ssh", "-i", "/k", "-o", "ConnectTimeout=5", "-p", "2222", "bot@213.176.77.170", "tail -F"]) == (
+        "213.176.77.170",
+        2222,
+        "bot",
+    )
+
+    priv = asyncssh.generate_private_key("ecdsa-sha2-nistp256")
+    key_file = tmp_path / "id_rsa_remote"
+    key_file.write_bytes(priv.export_private_key())
+    fp_raw = priv.get_fingerprint("sha256")
+
+    clear_bot_ssh_nat_state()
+    _recent_ssh_login_lines.clear()
+    _ssh_connections.clear()
+
+    server = {"ip": "213.176.77.170", "port": 22, "user": "bot", "key": str(key_file)}
+    nat_public_ip = "89.110.53.137"
+
+    # Эмулируем успешный asyncssh connect + неуспешный connect (который обязан отозвать свой NAT-токен)
+    fake_sock = MagicMock()
+    fake_sock.getsockname.return_value = ("192.168.1.5", 49100)
+    fake_conn = MagicMock()
+    fake_conn.is_closed.return_value = False
+    fake_conn.get_extra_info.return_value = fake_sock
+
+    async def fake_asyncssh_connect(ip, **kwargs):
+        if kwargs.get("port") == 2222:
+            raise asyncssh.PermissionDenied("bad key")
+        return fake_conn
+
+    with patch("core.remote_ssh.asyncssh.connect", side_effect=fake_asyncssh_connect):
+        conn = await get_ssh_connection(server)
+        assert conn is fake_conn
+        with pytest.raises(asyncssh.PermissionDenied):
+            await get_ssh_connection({"ip": "213.176.77.170", "port": 2222, "user": "bot", "key": str(key_file)})
+
+    # Кастомный порт host:port также должен находиться get_active_ssh_ports_for_vps
+    _ssh_connections["213.176.77.170:2222"] = fake_conn
+    try:
+        with patch("core.sentinel_core_bridge.find_local_bot_socket_ports", return_value=[]):
+            assert 49100 in get_active_ssh_ports_for_vps("213.176.77.170")
+    finally:
+        _ssh_connections.pop("213.176.77.170:2222", None)
+        _ssh_connections.clear()
+
+    # Эмулируем LogTailer (один успешный SSH и один упавший с Permission denied / returncode=255)
+    ok_proc = MagicMock()
+    ok_proc.pid = 41001
+    ok_proc.returncode = 0
+    ok_proc.stdout = MagicMock()
+    ok_proc.stdout.readline = AsyncMock(side_effect=[b"log-line\n", b""])
+    ok_proc.stderr = MagicMock()
+    ok_proc.stderr.read = AsyncMock(return_value=b"")
+    ok_proc.wait = AsyncMock(return_value=0)
+
+    fail_proc = MagicMock()
+    fail_proc.pid = 41002
+    fail_proc.returncode = 255
+    fail_proc.stdout = MagicMock()
+    fail_proc.stdout.readline = AsyncMock(side_effect=[b""])
+    fail_proc.stderr = MagicMock()
+    fail_proc.stderr.read = AsyncMock(return_value=b"Permission denied (publickey).")
+    fail_proc.wait = AsyncMock(return_value=255)
+
+    with patch("modules.proxmox.monitor.utils.asyncio.create_subprocess_exec", side_effect=[ok_proc, fail_proc]), \
+         patch.object(LogTailer, "_track_ssh_proc_ports", AsyncMock()):
+        t1 = LogTailer(["ssh", "-i", str(key_file), "bot@213.176.77.170", "tail -F"], AsyncMock())
+        await t1.start()
+        await t1.task
+        t2 = LogTailer(["ssh", "-i", str(key_file), "bot@213.176.77.170", "tail -F"], AsyncMock())
+        await t2.start()
+        await t2.task
+
+    # Итого должно остаться ровно 2 валидных 1-to-1 токена (от fake_conn и от t1)
+    def _mk_parse_event(user, src_ip, port, pid, fp):
+        return {
+            "type": "SSH_LOGIN",
+            "user": user,
+            "source_ip": src_ip,
+            "port": port,
+            "pid": pid,
+            "auth_method": "publickey",
+            "key_fingerprint": fp,
+        }
+
+    with settings.override(remote_monitor_ignore_keys=["bot@bot"], remote_monitor_ignore_ips=[]):
+        remote_key_caches.pop("213.176.77.170", None)
+        with patch("modules.proxmox.monitor.remote.auth.get_bot_public_ip", AsyncMock(return_value=nat_public_ip)), \
+             patch("core.sys_utils.get_local_machine_ips", return_value={"127.0.0.1", "192.168.1.5"}), \
+             patch("modules.proxmox.monitor.remote.auth.get_active_ssh_ports_for_vps", return_value=[49100]), \
+             patch("modules.proxmox.monitor.remote.auth.refresh_remote_key_cache", AsyncMock()) as mock_refresh, \
+             patch("modules.proxmox.monitor.remote.auth.send_alert_to_admins", AsyncMock()) as mock_send, \
+             patch("modules.proxmox.monitor.utils.get_geoip_info", AsyncMock(return_value="RU")), \
+             patch("core.sentinel_core_bridge.parse_auth_line") as mock_parse:
+
+            # 1) Первые 2 входа с NAT-портами < 32768 (10572 и 17769) должны пройти по токенам и НЕ слать алерт
+            mock_parse.return_value = _mk_parse_event("bot", nat_public_ip, 10572, 240100, fp_raw)
+            await handle_remote_ssh_auth_line("Dec 26 02:01:23 vps sshd-session[240100]: conn1", server=server)
+            mock_parse.return_value = _mk_parse_event("bot", nat_public_ip, 17769, 240166, fp_raw)
+            await handle_remote_ssh_auth_line("Dec 26 02:01:25 vps sshd-session[240166]: conn2", server=server)
+            mock_send.assert_not_awaited()
+            mock_refresh.assert_not_awaited()
+
+            # 2) Повтор той же подтверждённой NAT-сессии (--since после реконнекта) тоже не должен слать алерт
+            mock_parse.return_value = _mk_parse_event("bot", nat_public_ip, 10572, 240100, fp_raw)
+            await handle_remote_ssh_auth_line("Dec 26 02:01:23 vps sshd-session[240100]: conn1-replay", server=server)
+            mock_send.assert_not_awaited()
+
+            # 3) Лишний 3-й вход с тем же ключом и тем же NAT IP (токенов больше нет) -> КРИТИЧЕСКАЯ УГРОЗА!
+            mock_parse.return_value = _mk_parse_event("bot", nat_public_ip, 35504, 240273, fp_raw)
+            await handle_remote_ssh_auth_line("Dec 26 02:01:31 vps sshd-session[240273]: rogue", server=server)
+            assert mock_send.await_count == 1
+            assert "сторонним процессом" in mock_send.call_args[0][0]
+
+            # 4) Даже при активном токене: чужой пользователь (root) с ключом бота -> НЕ подавляется (КРИТИЧЕСКАЯ УГРОЗА)
+            from core.runtime_state import record_bot_ssh_connect
+            record_bot_ssh_connect("213.176.77.170", 22, "bot", ttl_sec=60.0)
+            mock_parse.return_value = _mk_parse_event("root", nat_public_ip, 30201, 240396, fp_raw)
+            await handle_remote_ssh_auth_line("Dec 26 02:01:36 vps sshd-session[240396]: root-hijack", server=server)
+            assert mock_send.await_count == 2
+            assert "сторонним процессом" in mock_send.call_args[0][0]
+
+            # 5) Чужой ключ админа при активном токене -> обычный алерт без расхода токена бота, и последующий вход бота проходит!
+            mock_parse.return_value = _mk_parse_event("bot", nat_public_ip, 28046, 240500, "SHA256:AnotherAdminKey123")
+            await handle_remote_ssh_auth_line("Dec 26 02:01:37 vps sshd-session[240500]: admin", server=server)
+            assert mock_send.await_count == 3
+            assert "КРИТИЧЕСКАЯ УГРОЗА" not in mock_send.call_args[0][0]
+
+            # Ранее выданный токен остался нетронутым — легитимный вход бота по своему ключу подавляется
+            mock_parse.return_value = _mk_parse_event("bot", nat_public_ip, 28047, 240501, fp_raw)
+            await handle_remote_ssh_auth_line("Dec 26 02:01:38 vps sshd-session[240501]: bot-ok", server=server)
+            assert mock_send.await_count == 3
+
+            # 6) Вход с неавторизованного IP по ключу бота -> утечка ключа
+            mock_parse.return_value = _mk_parse_event("bot", "198.51.100.99", 54321, 240502, fp_raw)
+            await handle_remote_ssh_auth_line("Dec 26 02:01:39 vps sshd-session[240502]: leak", server=server)
+            assert mock_send.await_count == 4
+            assert "утечка приватного ключа" in mock_send.call_args[0][0]
+
+    clear_bot_ssh_nat_state()
+    _recent_ssh_login_lines.clear()
+
+
 
 
 

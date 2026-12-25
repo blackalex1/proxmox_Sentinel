@@ -12,6 +12,8 @@ from core.config import settings
 from core.runtime_state import is_recent_bot_port, recent_bot_ports
 
 bot_public_ip = None
+_bot_public_ip_ts = 0.0
+_BOT_PUBLIC_IP_TTL_SEC = 300.0
 _host_local_ips_cache = set()
 _host_local_ips_last_check = 0.0
 
@@ -124,20 +126,23 @@ def parse_tcp_file(file_path):
 
 async def get_bot_public_ip():
     """Автоопределение внешнего IP-адреса бота напрямую через Go-ядро sentinel_core."""
-    global bot_public_ip
+    global bot_public_ip, _bot_public_ip_ts
+    now = time.monotonic()
     if bot_public_ip:
-        return bot_public_ip
+        if _bot_public_ip_ts <= 0.0 or (now - _bot_public_ip_ts) < _BOT_PUBLIC_IP_TTL_SEC:
+            return bot_public_ip
 
     try:
         from core import sentinel_core_bridge
         core_ip = await asyncio.to_thread(sentinel_core_bridge.get_public_ip)
         if core_ip:
             bot_public_ip = core_ip
+            _bot_public_ip_ts = time.monotonic()
             logging.info("remote_ssh_auth_auto-detected_bot_public_ip", bot_public_ip)
             return bot_public_ip
     except Exception as e:
         logging.error("remote_ssh_auth_failed_to_determine_bot", e)
-    return None
+    return bot_public_ip
 
 
 def get_local_machine_ips() -> set:

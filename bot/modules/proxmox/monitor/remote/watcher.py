@@ -109,6 +109,12 @@ async def monitor_remote_task(server, service_name, command_args, callback):
                 async with _status_lock:
                     if not _servers_online_status.get(server['ip'], True):
                         _servers_online_status[server['ip']] = True
+                        try:
+                            import core.sys_utils as _sys_utils
+                            _sys_utils.bot_public_ip = None
+                            _sys_utils._bot_public_ip_ts = 0.0
+                        except Exception:
+                            pass
                         from modules.proxmox.monitor.utils import send_alert_to_admins
                         await send_alert_to_admins(get_vps_online_alert(server['ip']), parse_mode="markdown")
                 

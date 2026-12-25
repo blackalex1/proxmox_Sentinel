@@ -27,6 +27,7 @@ class _GoSyncedSudoDeque(deque):
 
 
 _recent_sudo_events = _GoSyncedSudoDeque(maxlen=200)
+_recent_ssh_login_lines = deque(maxlen=200)
 _SYSLOG_HOST_RE = re.compile(
     r"^(?:[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+sudo(?:edit)?(?:\[\d+\])?:"
 )
@@ -62,27 +63,67 @@ async def handle_remote_ssh_auth_line(line, server=None):
             event = sentinel_core_bridge.parse_auth_line(line)
         
         if event and event.get("type") == "SSH_LOGIN":
+            clean_login_line = line.strip()
+            now_login = time.monotonic()
+            for prev_ip, prev_line, prev_ts in list(_recent_ssh_login_lines):
+                if prev_ip == server_ip and prev_line == clean_login_line and (now_login - prev_ts) < 35.0:
+                    return
+            _recent_ssh_login_lines.append((server_ip, clean_login_line, now_login))
+
             sshd_pid = event.get("pid")
             auth_method = event.get("auth_method", "publickey")
             username = event.get("user", "unknown")
             client_ip = event.get("source_ip", "")
             client_port = event.get("port")
             fingerprint = event.get("key_fingerprint")
-            
+
+            from core.remote_ssh import get_ssh_key_fingerprints, normalize_ssh_fingerprint
+            from core.runtime_state import (
+                active_ansible_targets,
+                consume_bot_ssh_nat_token,
+                is_recent_bot_port,
+                is_verified_nat_ssh_session,
+                record_verified_nat_ssh_session,
+            )
+            from core.sys_utils import get_local_machine_ips
+
+            try:
+                expected_user = str(server.get("user") or "").strip()
+                expected_port = int(server.get("port") or 22)
+            except (TypeError, ValueError):
+                expected_user = str(server.get("user") or "").strip()
+                expected_port = 22
+            known_bot_fps = get_ssh_key_fingerprints(server.get("key"))
+            fp_norm = normalize_ssh_fingerprint(fingerprint)
+            fp_matches_local_key = bool(fp_norm and known_bot_fps and fp_norm in known_bot_fps)
+            user_matches = (not expected_user or username == expected_user)
+            key_crypto_ok = (not known_bot_fps) or fp_matches_local_key
+
+            def _lookup_key_name(cache: dict) -> str | None:
+                if not cache or not fingerprint:
+                    return None
+                if fingerprint in cache:
+                    return cache[fingerprint]
+                if fp_norm:
+                    for k_fp, k_name in cache.items():
+                        if normalize_ssh_fingerprint(k_fp) == fp_norm:
+                            return k_name
+                return None
+
             key_name = None
             if fingerprint:
                 server_cache = remote_key_caches.get(server['ip'], {})
-                key_name = server_cache.get(fingerprint)
-                if not key_name:
+                key_name = _lookup_key_name(server_cache)
+                if not key_name and not fp_matches_local_key:
                     await refresh_remote_key_cache(server)
                     server_cache = remote_key_caches.get(server['ip'], {})
-                    key_name = server_cache.get(fingerprint)
-            
+                    key_name = _lookup_key_name(server_cache)
+
             # Проверка игнорируемых ключей и IP-адресов с защитой от компрометации
             from core.config import settings
-            
+
             ignore_ips = settings.get_remote_ignore_ips()
-                
+
             # Получаем публичный IP бота для привязки ключа к IP
             auto_ip = await get_bot_public_ip()
             trusted_ips = list(ignore_ips)
@@ -91,17 +132,28 @@ async def handle_remote_ssh_auth_line(line, server=None):
 
             ip_is_trusted = client_ip in trusted_ips
 
-            # Идентификация процесса: действительно ли это наш собственный бот
+            # Идентификация процесса: действительно ли это наш собственный бот (direct port или 1-to-1 NAT токен)
             is_verified_bot = False
             if ip_is_trusted:
                 if client_port is not None:
-                    # Получаем список портов, которые реально открыл наш бот для соединений к VPS
                     bot_active_ports = get_active_ssh_ports_for_vps(server['ip'])
-                    from modules.proxmox.monitor.state import recent_bot_ports
-                    if client_port in bot_active_ports or client_port in recent_bot_ports:
-                        is_verified_bot = True
+                    if client_port in bot_active_ports or is_recent_bot_port(client_port):
+                        is_verified_bot = bool(user_matches and key_crypto_ok) if fp_norm and known_bot_fps else True
                     else:
-                        is_verified_bot = False
+                        is_behind_nat = bool(
+                            auto_ip
+                            and client_ip == auto_ip
+                            and auto_ip not in get_local_machine_ips()
+                        )
+                        if is_behind_nat and user_matches and key_crypto_ok:
+                            if is_verified_nat_ssh_session(server_ip, sshd_pid, client_port, username, fp_norm):
+                                is_verified_bot = True
+                            elif consume_bot_ssh_nat_token(server_ip, port=expected_port, user=username):
+                                record_verified_nat_ssh_session(server_ip, sshd_pid, client_port, username, fp_norm)
+                                is_verified_bot = True
+                            elif server_ip in active_ansible_targets:
+                                record_verified_nat_ssh_session(server_ip, sshd_pid, client_port, username, fp_norm)
+                                is_verified_bot = True
                 else:
                     # Если порт не удалось распарсить (старая версия логов), доверяем IP-адресу
                     is_verified_bot = True
@@ -110,30 +162,33 @@ async def handle_remote_ssh_auth_line(line, server=None):
 
             ignore_by_key = False
             ignore_keys = settings.get_remote_ignore_keys()
-            
+
             security_warning_str = ""
+            service_key_matched = False
             for ignored in ignore_keys:
-                key_matched = False
                 if key_name and ignored.lower() in key_name.lower():
-                    key_matched = True
-                elif fingerprint and ignored.lower() in fingerprint.lower():
-                    key_matched = True
-                
-                if key_matched:
-                    # Безопасность: Игнорируем только если процесс на 100% подтвержден как наш бот!
-                    if is_verified_bot:
-                        ignore_by_key = True
-                        break
+                    service_key_matched = True
+                    break
+                if fingerprint and ignored.lower() in fingerprint.lower():
+                    service_key_matched = True
+                    break
+            if not service_key_matched and fp_matches_local_key:
+                service_key_matched = True
+
+            if service_key_matched:
+                # Безопасность: Игнорируем только если процесс/ключ подтверждён как наш бот!
+                if is_verified_bot:
+                    ignore_by_key = True
+                else:
+                    # Ключ совпал, но проверка подлинности процесса провалилась!
+                    if not ip_is_trusted:
+                        # Кейс 1: Утечка ключа, вход с неавторизованного IP
+                        logging.warning("remote_ssh_auth_suspicious_activity", server['ip'], key_name or fingerprint, client_ip)
+                        security_warning_str = get_auth_text("service_key_leak_warning")
                     else:
-                        # Ключ совпал, но проверка подлинности процесса провалилась!
-                        if not ip_is_trusted:
-                            # Кейс 1: Утечка ключа, вход с неавторизованного IP
-                            logging.warning("remote_ssh_auth_suspicious_activity", server['ip'], key_name or fingerprint, client_ip)
-                            security_warning_str = get_auth_text("service_key_leak_warning")
-                        else:
-                            # Кейс 2: Вход с IP бота, но процесс сторонний (компрометация контейнера!)
-                            logging.warning("remote_ssh_auth_suspicious_activity_1", server['ip'], key_name or fingerprint, client_port)
-                            security_warning_str = get_auth_text("service_key_compromise_warning")
+                        # Кейс 2: Вход с IP бота, но процесс сторонний (компрометация хоста/контейнера!)
+                        logging.warning("remote_ssh_auth_suspicious_activity_1", server['ip'], key_name or fingerprint, client_port)
+                        security_warning_str = get_auth_text("service_key_compromise_warning")
 
             ignore_by_ip = False
             # Если IP в белом списке и ключ не используется (или используется другой не служебный ключ),
@@ -144,6 +199,11 @@ async def handle_remote_ssh_auth_line(line, server=None):
             if (ignore_by_key or ignore_by_ip) and not security_warning_str:
                 logging.info("remote_ssh_auth_ignoring_successful_login_ip_key_ip", server['ip'], username, client_ip, key_name or fingerprint, client_ip in ignore_ips or ip_is_trusted)
                 return
+
+            if fingerprint and not key_name:
+                await refresh_remote_key_cache(server)
+                server_cache = remote_key_caches.get(server['ip'], {})
+                key_name = _lookup_key_name(server_cache)
 
             from modules.proxmox.monitor.utils import get_geoip_info
             geoip_info = await get_geoip_info(client_ip)

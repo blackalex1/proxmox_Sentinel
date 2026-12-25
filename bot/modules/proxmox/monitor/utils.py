@@ -93,17 +93,52 @@ class LogTailer:
                 pass
             await asyncio.sleep(delay)
 
+    _SSH_PREAUTH_FAILURE_MARKERS = (
+        "permission denied",
+        "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "could not resolve hostname",
+        "no route to host",
+        "network is unreachable",
+        "kex_exchange_identification",
+        "banner exchange",
+        "host key verification failed",
+    )
+
+    def _resolve_ssh_nat_target(self) -> tuple[str, int, str]:
+        from core.runtime_state import parse_ssh_cmd_target
+
+        cmd_host, cmd_port, cmd_user = parse_ssh_cmd_target(self.source)
+        srv = self.kwargs.get("server")
+        if isinstance(srv, dict):
+            s_host = str(srv.get("ip") or cmd_host or "").strip().lower()
+            try:
+                s_port = int(srv.get("port") or cmd_port or 22)
+            except (TypeError, ValueError):
+                s_port = cmd_port or 22
+            s_user = str(srv.get("user") or cmd_user or "").strip()
+            return s_host, s_port, s_user
+        return cmd_host, cmd_port, cmd_user
+
     async def _run_command(self):
         proc = None
         port_tracker_task = None
+        nat_token_id = None
+        received_stdout = False
+        is_ssh = self._is_ssh_command_source(self.source)
         try:
+            if is_ssh:
+                from core.runtime_state import record_bot_ssh_connect
+                t_host, t_port, t_user = self._resolve_ssh_nat_target()
+                nat_token_id = record_bot_ssh_connect(t_host, t_port, t_user, ttl_sec=60.0)
             proc = await asyncio.create_subprocess_exec(
                 *self.source,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=1024 * 1024,
             )
-            if self._is_ssh_command_source(self.source):
+            if is_ssh:
                 port_tracker_task = asyncio.create_task(self._track_ssh_proc_ports(proc))
             while self.running:
                 try:
@@ -122,12 +157,28 @@ class LogTailer:
                         stderr_bytes = await proc.stderr.read() if proc.stderr else b""
                         stderr_text = stderr_bytes.decode('utf-8', errors='ignore').strip()
                         logging.warning("logtailer_process_terminated_code_error", self.source, proc.returncode, stderr_text)
+                        if (
+                            nat_token_id is not None
+                            and not received_stdout
+                            and (
+                                proc.returncode == 255
+                                or any(m in stderr_text.lower() for m in self._SSH_PREAUTH_FAILURE_MARKERS)
+                            )
+                        ):
+                            from core.runtime_state import revoke_bot_ssh_connect
+                            revoke_bot_ssh_connect(nat_token_id)
+                            nat_token_id = None
                     break
+                received_stdout = True
                 line = line_bytes.decode('utf-8', errors='ignore')
                 await self._trigger_callback(line)
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            if nat_token_id is not None and not received_stdout:
+                from core.runtime_state import revoke_bot_ssh_connect
+                revoke_bot_ssh_connect(nat_token_id)
+                nat_token_id = None
             logging.error("error_in_cmd-tailer", self.source, e)
         finally:
             if port_tracker_task:
