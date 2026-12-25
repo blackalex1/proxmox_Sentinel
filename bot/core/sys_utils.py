@@ -9,7 +9,7 @@ import time
 from typing import Any, Optional, Sequence, Tuple
 
 from core.config import settings
-from core.runtime_state import recent_bot_ports
+from core.runtime_state import is_recent_bot_port, recent_bot_ports
 
 bot_public_ip = None
 _host_local_ips_cache = set()
@@ -140,8 +140,8 @@ async def get_bot_public_ip():
     return None
 
 
-def get_host_local_ips() -> set:
-    """Возвращает набор локальных IP-адресов текущего хоста."""
+def get_local_machine_ips() -> set:
+    """Возвращает только фактические локальные IP-адреса текущей машины (без удалённых PVE-нод)."""
     global _host_local_ips_cache, _host_local_ips_last_check
     if not _host_local_ips_cache or (time.time() - _host_local_ips_last_check >= 300):
         ips = {"127.0.0.1", "::1", "localhost"}
@@ -163,7 +163,12 @@ def get_host_local_ips() -> set:
         _host_local_ips_cache = ips
         _host_local_ips_last_check = time.time()
 
-    res = set(_host_local_ips_cache)
+    return set(_host_local_ips_cache)
+
+
+def get_host_local_ips() -> set:
+    """Возвращает набор локальных IP-адресов текущего хоста и настроенных PVE-нод."""
+    res = get_local_machine_ips()
     for ip in settings.get_proxmox_host_ips():
         if ip:
             res.add(ip)
@@ -174,7 +179,7 @@ async def is_local_bot_process(sport, dst_ip=None):
     """Проверяет, принадлежит ли порт sport самому процессу бота или его потомкам/белому списку."""
     logging.debug("is_local_bot_process_input_sport_dst_ip", sport, dst_ip)
     try:
-        if sport in recent_bot_ports:
+        if is_recent_bot_port(sport):
             logging.debug("is_local_bot_process_sport_found_recent_bot_ports_exiting_true", sport)
             return True
     except Exception as e:

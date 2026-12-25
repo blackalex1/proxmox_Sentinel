@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import asyncssh
 
 from core.config import settings
-from core.runtime_state import recent_bot_ports
+from core.runtime_state import recent_bot_ports, record_bot_port
 
 # Хранилище постоянных соединений: server_ip -> asyncssh.SSHClientConnection
 _ssh_connections = {}
@@ -347,7 +347,7 @@ async def get_ssh_connection(server) -> asyncssh.SSHClientConnection:
                     sock = conn.get_extra_info('socket')
                     if sock:
                         sockname = sock.getsockname()
-                        recent_bot_ports.append(sockname[1])
+                        record_bot_port(sockname[1])
                 except Exception:
                     pass
 

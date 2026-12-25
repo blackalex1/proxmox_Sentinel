@@ -532,3 +532,150 @@ def test_remote_ssh_permission_denied_sets_cooldown_no_immediate_retry(monkeypat
     finally:
         remote_ssh._ssh_connections.clear()
         remote_ssh._auth_cooldown_until.clear()
+
+
+def test_proxmox_client_records_outgoing_api_port():
+    import http.server
+    import threading
+    from core.runtime_state import is_recent_bot_port, recent_bot_ports
+    from modules.proxmox.api import ProxmoxClient
+
+    recent_bot_ports.clear()
+    seen_ports = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_ports.append(int(self.client_address[1]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        client = ProxmoxClient(
+            {
+                "id": "pve-test",
+                "name": "PVE-Test",
+                "host": f"127.0.0.1:{port}",
+                "user": "root@pam",
+                "token_id": "root@pam!bot",
+                "token_secret": "sec",
+                "verify_ssl": False,
+                "is_local": False,
+            }
+        )
+        assert client.proxmox is not None
+        session = client.proxmox._store["session"]
+        resp = session.get(f"http://127.0.0.1:{port}/api2/json/nodes", timeout=3)
+        assert resp.status_code == 200
+        assert len(seen_ports) == 1
+        assert is_recent_bot_port(seen_ports[0]) is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        recent_bot_ports.clear()
+
+
+def test_remote_pve_inbound_bot_traffic_suppressed_and_unauthorized_alerts(monkeypatch):
+    from unittest.mock import AsyncMock, patch
+    from core.config import settings
+    from core.runtime_state import recent_bot_ports, record_bot_port
+    from modules.proxmox.api import proxmox_manager
+    from modules.proxmox.monitor.state import lxc_traffic_history
+    from modules.proxmox.monitor.traffic import watcher as traffic_watcher
+
+    async def run():
+        hosts_json = json.dumps(
+            [
+                {
+                    "id": "pve-main",
+                    "name": "PVE-Main",
+                    "host": "10.0.0.10:8006",
+                    "user": "root@pam",
+                    "token_id": "root@pam!Bot1",
+                    "token_secret": "sec1",
+                    "verify_ssl": False,
+                    "is_local": True,
+                },
+                {
+                    "id": "pve-router",
+                    "name": "PVE-Router",
+                    "host": "router.proxmox.home:8006",
+                    "user": "root@pam",
+                    "token_id": "root@pam!Bot2",
+                    "token_secret": "sec2",
+                    "verify_ssl": False,
+                    "is_local": False,
+                    "ssh_host": "router.proxmox.home",
+                    "ssh_port": 22,
+                    "ssh_user": "bot",
+                    "ssh_key": "/tmp/pve_router_id",
+                },
+            ]
+        )
+        with settings.override(proxmox_hosts_json=hosts_json, proxmox_host="10.0.0.10:8006", trusted_admin_ips=[]):
+            proxmox_manager.sync_clients()
+            monkeypatch.setattr(
+                traffic_watcher,
+                "_resolve_host_ips_cached",
+                lambda h: {"192.168.1.4"} if "router.proxmox.home" in str(h) else {str(h).split(":")[0]},
+            )
+            monkeypatch.setattr("core.sys_utils.get_local_machine_ips", lambda: {"127.0.0.1", "10.0.0.10"})
+
+            remote_client = proxmox_manager.get_client("pve-router")
+            recent_bot_ports.clear()
+            record_bot_port(44204)
+            lxc_traffic_history.clear()
+
+            # 1) Собственное обращение бота с PVE-Main (10.0.0.10:44204) на PVE-Router (192.168.1.4:8006)
+            assert await traffic_watcher._is_local_bot_traffic(
+                remote_client, "pve-router", 0, "IN", "10.0.0.10", "192.168.1.4", 44204, 8006
+            ) is True
+
+            # 2) Незарегистрированный порт с того же хоста (посторонний процесс) НЕ подавляется
+            with patch("core.sys_utils.is_local_bot_process", AsyncMock(return_value=False)):
+                assert await traffic_watcher._is_local_bot_traffic(
+                    remote_client, "pve-router", 0, "IN", "10.0.0.10", "192.168.1.4", 55555, 8006
+                ) is False
+
+            # 3) Сторонний IP (например Grafana LXC 192.168.1.63) никогда не засчитывается за бота
+            assert await traffic_watcher._is_local_bot_traffic(
+                remote_client, "pve-router", 0, "IN", "192.168.1.63", "192.168.1.4", 44204, 8006
+            ) is False
+
+            # 4) End-to-end обработка лога HOST_CONN с PVE-Router
+            bot_log = (
+                "Dec 26 00:02:12 pve-router kernel: HOST_CONN: "
+                "IN=vmbr0 OUT= SRC=10.0.0.10 DST=192.168.1.4 LEN=60 PROTO=TCP SPT=44204 DPT=8006"
+            )
+            alien_log = (
+                "Dec 26 00:02:13 pve-router kernel: HOST_CONN: "
+                "IN=vmbr0 OUT= SRC=10.0.0.10 DST=192.168.1.4 LEN=60 PROTO=TCP SPT=55555 DPT=8006"
+            )
+            s_key = proxmox_manager.state_key("pve-router", 0)
+            lxc_traffic_history[s_key].clear()
+            with patch("core.sys_utils.is_local_bot_process", AsyncMock(return_value=False)), \
+                 patch("modules.proxmox.monitor.traffic.watcher.send_alert_to_admins", AsyncMock()) as mock_alert, \
+                 patch("core.db.is_whitelisted", AsyncMock(return_value=False)):
+                await traffic_watcher.handle_traffic_log_line(bot_log, host_id="pve-router")
+                mock_alert.assert_not_awaited()
+                assert len(lxc_traffic_history[s_key]) == 1
+                assert lxc_traffic_history[s_key][0]["risk_level"] == "INFO"
+
+                await traffic_watcher.handle_traffic_log_line(alien_log, host_id="pve-router")
+                mock_alert.assert_awaited_once()
+                assert len(lxc_traffic_history[s_key]) == 2
+                assert lxc_traffic_history[s_key][1]["risk_level"] == "WARNING"
+
+    try:
+        asyncio.run(run())
+    finally:
+        recent_bot_ports.clear()
+        proxmox_manager.sync_clients()
+

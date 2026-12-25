@@ -174,47 +174,74 @@ def _is_managed_infra_endpoint(dst: str, dpt: int) -> bool:
     return False
 
 
+def _get_controller_host_ips() -> Set[str]:
+    """Возвращает реальные IP-адреса управляющего хоста, на котором работает процесс бота."""
+    from core.sys_utils import get_local_machine_ips
+
+    ips: Set[str] = set(get_local_machine_ips())
+    remote_ips: Set[str] = set()
+    for pve_client in proxmox_manager.iter_clients():
+        is_local_node = proxmox_manager.is_local_host(pve_client.host_id)
+        candidates: Set[str] = set()
+        if getattr(pve_client, "host", ""):
+            raw_h = extract_host_ip(pve_client.host)
+            if raw_h:
+                candidates.add(raw_h)
+            candidates.update(_resolve_host_ips_cached(pve_client.host))
+        ssh_srv = getattr(pve_client, "ssh_server", None) or {}
+        if ssh_srv.get("ip"):
+            raw_s = extract_host_ip(str(ssh_srv["ip"]))
+            if raw_s:
+                candidates.add(raw_s)
+            candidates.update(_resolve_host_ips_cached(str(ssh_srv["ip"])))
+        if is_local_node:
+            ips.update(candidates)
+        else:
+            remote_ips.update(candidates)
+
+    # Не добавляем IP удалённых нод, но сохраняем primary settings.proxmox_host (важно для одиночного хоста и тестов)
+    if getattr(settings, "proxmox_host", ""):
+        primary_ip = extract_host_ip(settings.proxmox_host)
+        if primary_ip and primary_ip not in remote_ips:
+            ips.add(primary_ip)
+            ips.update(c for c in _resolve_host_ips_cached(settings.proxmox_host) if c not in remote_ips)
+    return ips
+
+
 async def _is_local_bot_traffic(client, hid: str, vmid: int, direction: str, src: str, dst: str, spt: int, dpt: int) -> bool:
     """Проверяет, принадлежит ли трафик самому процессу бота или активной проверке прокси."""
-    if not proxmox_manager.is_local_host(hid):
-        return False
+    is_local_target_host = proxmox_manager.is_local_host(hid)
 
     is_source_local = False
-    if int(vmid) == 0 and direction == 'OUT':
+    if is_local_target_host and int(vmid) == 0 and direction == 'OUT':
         is_source_local = True
-    elif int(vmid) != 0 and direction == 'IN':
-        primary_pve_ip = extract_host_ip(settings.proxmox_host)
-        client_pve_ip = extract_host_ip(client.host) if (client and client.host) else ""
-        local_pve_ips = {ip for ip in (primary_pve_ip, client_pve_ip, "127.0.0.1", "::1", "localhost") if ip}
-        if src in local_pve_ips:
-            is_source_local = True
-        else:
-            try:
-                import socket
-                local_ips = socket.gethostbyname_ex(socket.gethostname())[2]
-                if src in local_ips:
-                    is_source_local = True
-            except Exception:
-                pass
+    elif direction == 'IN':
+        # На локальном хосте (vmid != 0 -> LXC) и на удалённых PVE-нодах (в т.ч. vmid == 0 -> Хост)
+        # трафик от самого бота приходит с IP управляющего хоста.
+        if not (is_local_target_host and int(vmid) == 0):
+            if src in _get_controller_host_ips():
+                is_source_local = True
 
     if not is_source_local:
         return False
 
-    if spt in recent_bot_ports:
+    from core.runtime_state import is_recent_bot_port
+    if is_recent_bot_port(spt):
         logging.debug("traffic_monitor_port_found_in_recent_bot_ports", spt)
         return True
 
-    try:
-        from modules.proxmox.monitor.state import active_proxy_checks, is_proxy_selection_in_progress
-        if active_proxy_checks.get((dst, dpt), 0) > 0 or is_proxy_selection_in_progress():
-            logging.debug("traffic_monitor_match_found_in_active_proxy_checks_for", dst, dpt)
-            return True
-    except Exception as e:
-        logging.error("traffic_monitor_error_checking_active_proxy_checks", e)
+    if is_local_target_host and int(vmid) == 0 and direction == 'OUT':
+        try:
+            from modules.proxmox.monitor.state import active_proxy_checks, is_proxy_selection_in_progress
+            if active_proxy_checks.get((dst, dpt), 0) > 0 or is_proxy_selection_in_progress():
+                logging.debug("traffic_monitor_match_found_in_active_proxy_checks_for", dst, dpt)
+                return True
+        except Exception as e:
+            logging.error("traffic_monitor_error_checking_active_proxy_checks", e)
 
-    if int(vmid) == 0 and direction == 'OUT' and _is_managed_infra_endpoint(dst, dpt):
-        logging.debug("traffic_monitor_match_found_for_router_ssh_host", dst, dpt)
-        return True
+        if _is_managed_infra_endpoint(dst, dpt):
+            logging.debug("traffic_monitor_match_found_for_router_ssh_host", dst, dpt)
+            return True
 
     try:
         from core.sys_utils import is_local_bot_process

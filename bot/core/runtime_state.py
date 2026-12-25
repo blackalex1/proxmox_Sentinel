@@ -1,5 +1,6 @@
 from collections import deque, defaultdict, OrderedDict
 from contextlib import asynccontextmanager
+import threading
 import time
 
 
@@ -24,7 +25,32 @@ class GoSyncedThrottleDict(dict):
 lxc_alert_throttle = GoSyncedThrottleDict(("pve", "router"))    # (vmid, metric) -> timestamp or (vmid, 'threat', label, dst, dpt) -> timestamp
 
 # Rolling буфер для регистрации недавних исходящих портов самого бота (для мгновенного вайтлиста)
-recent_bot_ports = deque(maxlen=200)
+recent_bot_ports = deque(maxlen=1000)
+_recent_bot_ports_lock = threading.Lock()
+
+
+def record_bot_port(port: int) -> None:
+    """Потокобезопасно регистрирует локальный исходящий порт бота в recent_bot_ports."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return
+    if p <= 0:
+        return
+    with _recent_bot_ports_lock:
+        recent_bot_ports.append(p)
+
+
+def is_recent_bot_port(port: int) -> bool:
+    """Потокобезопасно проверяет наличие локального порта в recent_bot_ports."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0:
+        return False
+    with _recent_bot_ports_lock:
+        return p in recent_bot_ports
 
 # Реестр активных проверок прокси: (host, port) -> count
 active_proxy_checks = defaultdict(int)

@@ -1,8 +1,76 @@
 import asyncio
 import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
+import requests
+import urllib3
 from proxmoxer import ProxmoxAPI
 from core.config import settings
+from core.runtime_state import record_bot_port
+
+
+def _record_socket_local_port(sock: Any) -> None:
+    """Фиксирует эфемерный локальный порт нового TCP-сокета ProxmoxAPI в recent_bot_ports."""
+    if sock is None:
+        return
+    try:
+        sockname = sock.getsockname()
+        if sockname and len(sockname) >= 2:
+            record_bot_port(sockname[1])
+    except Exception:
+        pass
+
+
+class _BotTrackingHTTPConnection(urllib3.connection.HTTPConnection):
+    def _new_conn(self):
+        sock = super()._new_conn()
+        _record_socket_local_port(sock)
+        return sock
+
+
+class _BotTrackingHTTPSConnection(urllib3.connection.HTTPSConnection):
+    def _new_conn(self):
+        sock = super()._new_conn()
+        _record_socket_local_port(sock)
+        return sock
+
+
+class _BotTrackingHTTPConnectionPool(urllib3.connectionpool.HTTPConnectionPool):
+    ConnectionCls = _BotTrackingHTTPConnection
+
+
+class _BotTrackingHTTPSConnectionPool(urllib3.connectionpool.HTTPSConnectionPool):
+    ConnectionCls = _BotTrackingHTTPSConnection
+
+
+class _BotTrackingHTTPAdapter(requests.adapters.HTTPAdapter):
+    """HTTPAdapter, регистрирующий локальные порты новых соединений ProxmoxAPI."""
+
+    def init_poolmanager(
+        self,
+        connections,
+        maxsize,
+        block=requests.adapters.DEFAULT_POOLBLOCK,
+        **pool_kwargs,
+    ):
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            **self.poolmanager.pool_classes_by_scheme,
+            "http": _BotTrackingHTTPConnectionPool,
+            "https": _BotTrackingHTTPSConnectionPool,
+        }
+
+
+def _attach_bot_port_tracker(proxmox_api: Any) -> None:
+    """Подключает трекинг исходящих TCP-портов к requests.Session внутри ProxmoxAPI."""
+    try:
+        store = getattr(proxmox_api, "_store", None)
+        session = store.get("session") if isinstance(store, dict) else None
+        if isinstance(session, requests.Session):
+            adapter = _BotTrackingHTTPAdapter()
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+    except Exception:
+        pass
 
 
 class ProxmoxClient:
@@ -49,6 +117,7 @@ class ProxmoxClient:
                     token_value=token_secret,
                     verify_ssl=verify_ssl,
                 )
+                _attach_bot_port_tracker(self.proxmox)
             except Exception as e:
                 logging.error(f"error_initializing_proxmox_api: {e}")
                 self.proxmox = None
