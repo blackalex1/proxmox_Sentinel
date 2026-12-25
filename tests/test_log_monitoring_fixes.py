@@ -358,12 +358,15 @@ async def test_remote_watcher_stream_shell_and_kernel_setup(monkeypatch):
     assert "sshd-session" in ssh_cmd[2]
     assert "/var/log/auth.log" in ssh_cmd[2]
     assert "--since '30 seconds ago'" in ssh_cmd[2]
+    assert "while sleep 300; do :; done; fi" in ssh_cmd[2]
 
     kern_cmd = rwatcher._build_remote_stream_shell("Kernel Traffic", ["journalctl", "-k", "-f", "-n", "0"], is_reconnect=False)
     assert "/var/log/kern.log" in kern_cmd[2]
+    assert "while sleep 300; do :; done; fi" in kern_cmd[2]
 
     sudo_cmd = rwatcher._build_remote_stream_shell("Sudo Audit", ["journalctl", "-t", "sudo", "-t", "sudoedit", "-f", "-n", "0"], is_reconnect=False)
     assert "-t doas -t su" in sudo_cmd[2]
+    assert "while sleep 300; do :; done; fi" in sudo_cmd[2]
 
     setup_mock = AsyncMock(return_value=True)
     monkeypatch.setattr(rwatcher, "setup_remote_vps_iptables", setup_mock)

@@ -37,7 +37,7 @@ def _build_remote_stream_shell(service_name: str, command_args, *, is_reconnect:
             f"|| exec journalctl -u ssh -u sshd -t sshd -t sshd-session -f {since_flag}); "
             f"elif [ -f /var/log/auth.log ]; then exec tail {tail_flag} -F /var/log/auth.log; "
             f"elif [ -f /var/log/secure ]; then exec tail {tail_flag} -F /var/log/secure; "
-            f"else while sleep 300; do :; fi; fi"
+            f"else while sleep 300; do :; done; fi"
         )
         return ["sh", "-c", script]
 
@@ -48,7 +48,7 @@ def _build_remote_stream_shell(service_name: str, command_args, *, is_reconnect:
             f"|| exec journalctl -k -f {since_flag}); "
             f"elif [ -f /var/log/kern.log ]; then exec tail {tail_flag} -F /var/log/kern.log; "
             f"elif [ -f /var/log/messages ]; then exec tail {tail_flag} -F /var/log/messages; "
-            f"else while sleep 300; do :; fi; fi"
+            f"else while sleep 300; do :; done; fi"
         )
         return ["sh", "-c", script]
 
@@ -58,7 +58,7 @@ def _build_remote_stream_shell(service_name: str, command_args, *, is_reconnect:
             f"if command -v journalctl >/dev/null 2>&1; then "
             f"(command -v stdbuf >/dev/null 2>&1 && exec stdbuf -oL journalctl -t sudo -t sudoedit -t doas -t su -f {since_flag} "
             f"|| exec journalctl -t sudo -t sudoedit -t doas -t su -f {since_flag}); "
-            f"else while sleep 300; do :; fi; fi"
+            f"else while sleep 300; do :; done; fi"
         )
         return ["sh", "-c", script]
 
