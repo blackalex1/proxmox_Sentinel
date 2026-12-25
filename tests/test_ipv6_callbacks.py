@@ -213,3 +213,54 @@ async def test_whitelist_ipv6_callbacks():
     cb_mock.data = "copy:ip:2001:db8::cafe"
     await cb_copy_ip(cb_mock)
     cb_mock.answer.assert_called_with("2001:db8::cafe", show_alert=True)
+
+
+@pytest.mark.asyncio
+async def test_whitelist_delete_item_refreshes_keyboard():
+    from bot.handlers.whitelist import cb_whitelist_del_item
+
+    import copy
+
+    state_store = {
+        "global": {"ip_ports": ["192.168.1.187", "192.168.1.5"], "processes": []},
+    }
+
+    async def fake_get():
+        return copy.deepcopy(state_store)
+
+    async def fake_save(new_wl):
+        state_store.clear()
+        state_store.update(copy.deepcopy(new_wl))
+        return True
+
+    cb_mock = AsyncMock()
+    cb_mock.message = AsyncMock()
+    cb_mock.message.chat = MagicMock(id=123)
+    cb_mock.message.message_id = 456
+
+    with patch("bot.handlers.whitelist.get_node_whitelists", side_effect=fake_get), \
+         patch("bot.handlers.whitelist.save_node_whitelists", side_effect=fake_save), \
+         patch("bot.handlers.whitelist.sync_whitelists_to_panels", AsyncMock()), \
+         patch("bot.handlers.whitelist.edit_rich_message", AsyncMock()) as mock_rich_edit:
+        # 1) Удаляем одно из двух правил — клавиатура должна обновиться и оставить только второе
+        cb_mock.data = "wl_del_item:global:ip_ports:192.168.1.187"
+        await cb_whitelist_del_item(cb_mock)
+        assert state_store["global"]["ip_ports"] == ["192.168.1.5"]
+        cb_mock.message.edit_text.assert_awaited_once()
+        markup = cb_mock.message.edit_text.call_args.kwargs["reply_markup"]
+        callbacks = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+        assert "wl_del_item:global:ip_ports:192.168.1.187" not in callbacks
+        assert "wl_del_item:global:ip_ports:192.168.1.5" in callbacks
+        mock_rich_edit.assert_not_awaited()
+
+        # 2) Удаляем последнее правило — возвращается карточка узла с пустым списком
+        cb_mock.message.edit_text.reset_mock()
+        cb_mock.data = "wl_del_item:global:ip_ports:192.168.1.5"
+        await cb_whitelist_del_item(cb_mock)
+        assert state_store["global"]["ip_ports"] == []
+        mock_rich_edit.assert_awaited_once()
+        rich_kb = mock_rich_edit.call_args.kwargs["reply_markup"]
+        rich_callbacks = [btn.callback_data for row in rich_kb.inline_keyboard for btn in row]
+        assert "wl_add_ip_port:global" in rich_callbacks
+        assert "wl_del_item:global:ip_ports:192.168.1.5" not in rich_callbacks
+

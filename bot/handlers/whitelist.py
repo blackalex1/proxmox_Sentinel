@@ -252,30 +252,31 @@ async def cb_whitelist_view_all(callback: CallbackQuery):
     )
     await safe_callback_answer(callback)
 
+async def _render_whitelist_node_view(message: Optional[types.Message], node: str) -> None:
+    """Обновляет сообщение до карточки просмотра правил выбранного узла."""
+    if not message:
+        return
+    whitelists = await get_node_whitelists()
+    wl = whitelists.get(node, {"ip_ports": [], "processes": []})
+    text = get_whitelist_view_table(get_node_label(node), wl.get("ip_ports", []), wl.get("processes", []))
+    kb = _build_whitelist_node_keyboard(node)
+    try:
+        await edit_rich_message(
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+    except Exception:
+        pass
+
+
 @router.callback_query(F.data.startswith("wl_view:"))
 async def cb_whitelist_view(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     node = callback.data.split(":", 1)[1]
-    
-    whitelists = await get_node_whitelists()
-    wl = whitelists.get(node, {"ip_ports": [], "processes": []})
-    
-    ip_ports = wl.get("ip_ports", [])
-    processes = wl.get("processes", [])
-    
-    text = get_whitelist_view_table(get_node_label(node), ip_ports, processes)
-    kb = _build_whitelist_node_keyboard(node)
-    
-    try:
-        await edit_rich_message(
-            chat_id=callback.message.chat.id,
-            message_id=callback.message.message_id,
-            text=text,
-            parse_mode="HTML",
-            reply_markup=kb
-        )
-    except Exception:
-        pass
+    await _render_whitelist_node_view(callback.message, node)
     await safe_callback_answer(callback)
 
 
@@ -379,27 +380,35 @@ async def process_process_input(message: types.Message, state: FSMContext):
     await message.answer(text, parse_mode="HTML", reply_markup=kb)
 
 @router.callback_query(F.data.startswith("wl_del_select:"))
-async def cb_whitelist_del_select(callback: CallbackQuery, answer_callback: bool = True):
-    node = callback.data.split(":", 1)[1]
-    
+async def cb_whitelist_del_select(
+    callback: CallbackQuery,
+    answer_callback: bool = True,
+    node: Optional[str] = None,
+    after_delete: bool = False,
+):
+    if node is None:
+        node = callback.data.split(":", 1)[1]
+
     whitelists = await get_node_whitelists()
     wl = whitelists.get(node, {"ip_ports": [], "processes": []})
-    
+
     ip_ports = wl.get("ip_ports", [])
     processes = wl.get("processes", [])
-    
+
     if not ip_ports and not processes:
+        if after_delete:
+            await _render_whitelist_node_view(callback.message, node)
         if answer_callback:
             await safe_callback_answer(callback, get_whitelist_text("empty_whitelist_err"), show_alert=True)
         return
-        
+
     buttons = []
-    
+
     for item in ip_ports:
         buttons.append([build_inline_button(get_whitelist_text("btn_del_ip", item=item), callback_data=f"wl_del_item:{node}:ip_ports:{item}", emoji_key="trash", style="danger")])
     for item in processes:
         buttons.append([build_inline_button(get_whitelist_text("btn_del_proc", item=item), callback_data=f"wl_del_item:{node}:processes:{item}", emoji_key="trash", style="danger")])
-        
+
     buttons.extend(
         build_inline_nav_rows(
             back_cb=f"wl_view:{node}",
@@ -407,12 +416,13 @@ async def cb_whitelist_del_select(callback: CallbackQuery, answer_callback: bool
         )
     )
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-    
+
     try:
         await safe_edit_text(
             callback.message,
             get_whitelist_text("del_rule_title", node_label=html.escape(get_node_label(node))),
             reply_markup=kb,
+            recreate_on_no_text=True,
         )
     except Exception:
         pass
@@ -434,7 +444,7 @@ async def cb_whitelist_del_item(callback: CallbackQuery):
             node, item_type, item = parts[0], parts[1], parts[2]
         else:
             return
-    
+
     answered = False
     async with get_state_lock():
         whitelists = await get_node_whitelists()
@@ -445,9 +455,9 @@ async def cb_whitelist_del_item(callback: CallbackQuery):
                 await sync_whitelists_to_panels()
                 await safe_callback_answer(callback, get_whitelist_text("del_success_alert", item=item), show_alert=True)
                 answered = True
-            
-    # Обновляем меню выбора удаления без повторного callback.answer()
-    await cb_whitelist_del_select(callback, answer_callback=not answered)
+
+    # Обновляем меню выбора удаления с явным node (т.к. callback.data содержит wl_del_item:...)
+    await cb_whitelist_del_select(callback, answer_callback=not answered, node=node, after_delete=True)
 
 
 # --- SLASH COMMANDS HANDLERS ---
