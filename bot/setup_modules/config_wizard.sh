@@ -560,7 +560,17 @@ except Exception as e:
                         prompt_var "ROUTER_SSH_PASSWORD" "$(echo_lang "Пароль SSH роутера (ROUTER_SSH_PASSWORD)" "Router SSH password (ROUTER_SSH_PASSWORD)")" ""
                     fi
 
-                    prompt_var "ROUTER_TYPE" "$(echo_lang "Тип операционной системы роутера (openwrt/keenetic/generic)" "Router operating system type (openwrt/keenetic/generic)")" "openwrt"
+                    prompt_var "ROUTER_TYPE" "$(echo_lang "Тип операционной системы роутера (openwrt/keenetic/generic/opnsense)" "Router operating system type (openwrt/keenetic/generic/opnsense)")" "openwrt"
+                    local selected_router_type
+                    selected_router_type=$(grep -E "^ROUTER_TYPE=" "${ENV_FILE}" | cut -d'=' -f2- | tr '[:upper:]' '[:lower:]' | tr -d '\r\n ')
+                    if [ "${selected_router_type}" = "opnsense" ]; then
+                        prompt_var "OPNSENSE_API_URL" "$(echo_lang "URL OPNsense REST API (оставьте пустым для https://<ROUTER_SSH_HOST>)" "OPNsense REST API URL (leave empty for https://<ROUTER_SSH_HOST>)")" ""
+                        prompt_var "OPNSENSE_API_KEY" "$(echo_lang "Ключ OPNsense REST API (OPNSENSE_API_KEY)" "OPNsense REST API Key (OPNSENSE_API_KEY)")" ""
+                        prompt_var "OPNSENSE_API_SECRET" "$(echo_lang "Секрет OPNsense REST API (OPNSENSE_API_SECRET)" "OPNsense REST API Secret (OPNSENSE_API_SECRET)")" ""
+                        prompt_var "OPNSENSE_BAN_ALIAS" "$(echo_lang "Имя Alias для блокировок на OPNsense (OPNSENSE_BAN_ALIAS)" "OPNsense ban alias name (OPNSENSE_BAN_ALIAS)")" "sentinel_blocked_ips"
+                        prompt_var "OPNSENSE_LAN_INTERFACE" "$(echo_lang "Имя LAN-интерфейса OPNsense (OPNSENSE_LAN_INTERFACE)" "OPNsense LAN interface name (OPNSENSE_LAN_INTERFACE)")" "lan"
+                        prompt_var "ROUTER_GATEWAY_IP" "$(echo_lang "LAN IP шлюза OPNsense (если отличается от ROUTER_SSH_HOST)" "OPNsense LAN gateway IP (if different from ROUTER_SSH_HOST)")" ""
+                    fi
                     
                     # Временно записываем ROUTER_MONITOR_ENABLE=True для корректного считывания тестовым скриптом
                     set_env_var "ROUTER_MONITOR_ENABLE" "True" "${ENV_FILE}"

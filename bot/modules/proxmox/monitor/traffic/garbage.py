@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import datetime
-import re
 from core.config import settings
 from core.db import execute_read_all, execute_write
 from modules.proxmox.monitor.remote.ssh import run_remote_ssh_cmd
@@ -21,52 +20,13 @@ async def reconcile_router_bans():
     known_bans = await execute_read_all("SELECT dst_ip FROM temp_bans WHERE server_ip = 'router'")
     known_ips = {ban['dst_ip'] for ban in known_bans}
 
-    # 2. Выполняем на роутере команду получения всех активных правил
-    # Запрашиваем как iptables, так и nftables (на случай OpenWrt)
-    # Обязательно завершаем команду на "; true", чтобы она всегда завершалась с кодом 0, даже если nft или iptables не установлены на конкретном роутере
-    cmd = "iptables -S INPUT 2>/dev/null; iptables -S FORWARD 2>/dev/null; nft list table inet fw4 2>/dev/null; true"
-    ok, stdout, stderr = await run_router_ssh_cmd(cmd)
+    # 2. Получаем активные блокировки через backend выбранного роутера
+    from modules.router.backends import get_router_backend
+
+    ok, raw_detected, err_msg = await get_router_backend().list_blocked_ips(ssh_cmd=run_router_ssh_cmd)
     if not ok:
-        logging.warning("router_reconciliation_failed_to_read_rules_from", stderr or stdout)
+        logging.warning("router_reconciliation_failed_to_read_rules_from", err_msg)
         return
-
-    # 3. Парсим вывод (через Go-ядро sentinel_core с fallback на Python regex)
-    from core import sentinel_core_bridge
-
-    raw_detected = sentinel_core_bridge.extract_router_blocked_ips(stdout)
-    if raw_detected is None:
-        raw_detected = {}
-        for line in stdout.splitlines():
-            line_strip = line.strip()
-            if not line_strip:
-                continue
-
-            ip = None
-            if 'ROUTER-IPS-BLOCK' in line_strip:
-                if '-j DROP' in line_strip:
-                    ip_match = re.search(r'-s\s+([0-9a-fA-F\.\:]+)(?:/\d+)?(?:\s+|$)', line_strip)
-                    if ip_match:
-                        ip = ip_match.group(1)
-                elif 'drop' in line_strip and ('saddr' in line_strip or 'ip saddr' in line_strip):
-                    ip_match = re.search(r'saddr\s+([0-9a-fA-F\.\:]+)(?:/\d+)?(?:\s+|$)', line_strip)
-                    if ip_match:
-                        ip = ip_match.group(1)
-            elif 'comment' not in line_strip:
-                bare_ipt = re.match(
-                    r'^-A\s+(?:INPUT|FORWARD)\s+-s\s+([0-9a-fA-F\.\:]+)(?:/(?:32|128))?\s+-j\s+DROP$',
-                    line_strip,
-                )
-                bare_nft = re.match(
-                    r'^(?:ip6?\s+)?saddr\s+([0-9a-fA-F\.\:]+)(?:/(?:32|128))?(?:\s+counter\s+packets\s+\d+\s+bytes\s+\d+)?\s+drop$',
-                    line_strip,
-                )
-                if bare_ipt:
-                    ip = bare_ipt.group(1)
-                elif bare_nft:
-                    ip = bare_nft.group(1)
-
-            if ip:
-                raw_detected.setdefault(ip, []).append(line_strip)
 
     technical_ips = {"127.0.0.1", "::1", "0.0.0.0"}
     if settings.router_ssh_host:

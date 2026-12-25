@@ -30,6 +30,10 @@ async def test_router():
         print_lang(f"\033[0;31m❌ Не удалось импортировать модули проекта: {e}\033[0m", f"\033[0;31m❌ Failed to import project modules: {e}\033[0m")
         return False
 
+    if (getattr(settings, "router_type", "") or "").strip().lower() == "opnsense":
+        from setup_modules.router_opnsense_check import verify_opnsense_router
+        return await verify_opnsense_router(update_mode_env=True)
+
     print("\n\033[0;34m==================================================\033[0m")
     print_lang("\033[1;35m       ДИАГНОСТИКА И ПРОВЕРКА УТИЛИТ НА РОУТЕРЕ\033[0m", "\033[1;35m       ROUTER UTILITIES DIAGNOSTICS & VERIFICATION\033[0m")
     print("\033[0;34m==================================================\033[0m")

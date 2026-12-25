@@ -340,6 +340,10 @@ async def test_router_monitoring(settings):
     
     # Проверяем SSH соединение к роутеру и утилиты логирования
     if settings.router_monitor_enable:
+        if (getattr(settings, "router_type", "") or "").strip().lower() == "opnsense":
+            from setup_modules.router_opnsense_check import verify_opnsense_router
+            return await verify_opnsense_router(update_mode_env=False)
+
         print_info(f"Проверка SSH-подключения к роутеру: {settings.router_ssh_user}@{settings.router_ssh_host}:{settings.router_ssh_port}")
         
         from modules.router.router import run_router_ssh_cmd

@@ -103,6 +103,7 @@ def _init_sentinel_lib(lib: Any) -> Any:
         ("SentinelParseAuthLogLine", [ctypes.c_char_p]),
         ("SentinelParseRouterConntrackLine", [ctypes.c_char_p]),
         ("SentinelParseRouterIptablesLine", [ctypes.c_char_p]),
+        ("SentinelParseRouterFilterlogLine", [ctypes.c_char_p]),
         ("SentinelPing", [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]),
         ("SentinelParseURI", [ctypes.c_char_p]),
         ("SentinelGenerateURI", [ctypes.c_char_p]),
@@ -652,6 +653,23 @@ def parse_router_iptables_line(line: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def has_ffi_symbol(func_name: str) -> bool:
+    """Returns True if the loaded sentinel-core shared library exports func_name."""
+    lib = get_sentinel_lib()
+    return bool(lib and hasattr(lib, func_name))
+
+
+def parse_router_filterlog_line(line: str) -> Optional[Dict[str, Any]]:
+    """Parses OPNsense/FreeBSD filterlog CSV line via sentinel-core C-FFI."""
+    try:
+        res = _ffi_call_json("SentinelParseRouterFilterlogLine", line)
+        if isinstance(res, dict) and "src_ip" in res:
+            return res
+    except Exception as e:
+        logger.debug("FFI parse_router_filterlog_line error: %s", e)
+    return None
+
+
 def process_traffic_line(source: str, line: str) -> Optional[Dict[str, Any]]:
     """Processes a traffic/conntrack/auth line through sentinel-core C-FFI."""
     try:
@@ -875,9 +893,10 @@ def configure_router_threat_detector(
     burst_limit_3m: int = 15,
     target_brute_limit: int = 5,
     window_minutes: int = 10,
-    sensitive_ports: Optional[List[int]] = None
+    sensitive_ports: Optional[List[int]] = None,
+    gateway_ips: Optional[List[str]] = None,
 ) -> bool:
-    """Configures Go RouterThreatDetector thresholds and sensitive ports dynamically."""
+    """Configures Go RouterThreatDetector thresholds, sensitive ports, and gateway IPs dynamically."""
     payload = {
         "scan_limit": int(scan_limit),
         "burst_limit_1m": int(burst_limit_1m),
@@ -886,6 +905,8 @@ def configure_router_threat_detector(
         "window_minutes": int(window_minutes),
         "sensitive_ports": sensitive_ports or [22, 8006, 2222, 3389],
     }
+    if gateway_ips:
+        payload["gateway_ips"] = list(gateway_ips)
     res = _ffi_call_payload_dict(
         "SentinelConfigureRouterThreatDetector",
         payload,
@@ -1123,6 +1144,8 @@ def apply_runtime_core_config(settings_obj) -> None:
     else:
         ports_raw = getattr(settings_obj, "router_sensitive_ports", "22,8006,2222,3389") or ""
         ports = [int(p.strip()) for p in str(ports_raw).split(",") if p.strip().isdigit()]
+    gw_getter = getattr(settings_obj, "get_router_gateway_ips", None)
+    gateway_ips = list(gw_getter()) if callable(gw_getter) else None
     configure_router_threat_detector(
         scan_limit=getattr(settings_obj, "router_scan_limit", 3),
         burst_limit_1m=getattr(settings_obj, "router_burst_limit_1m", 10),
@@ -1130,6 +1153,7 @@ def apply_runtime_core_config(settings_obj) -> None:
         target_brute_limit=getattr(settings_obj, "router_max_attempts_per_target", 5),
         window_minutes=getattr(settings_obj, "router_window_minutes", 10),
         sensitive_ports=ports or [22, 8006, 2222, 3389],
+        gateway_ips=gateway_ips,
     )
     policy_getter = getattr(settings_obj, "get_classifier_policy_defaults", None)
     if callable(policy_getter):

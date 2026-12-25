@@ -52,6 +52,14 @@ async def check_is_bot_or_admin(src_ip, src_port, dst_host=None, dst_port=None):
     if dst_host and dst_port and is_local_source:
         if dst_host == settings.router_ssh_host and int(dst_port) == int(settings.router_ssh_port):
             return True
+        if (getattr(settings, "router_type", "") or "").strip().lower() == "opnsense":
+            from urllib.parse import urlparse
+
+            api_url = settings.get_opnsense_api_base_url() if hasattr(settings, "get_opnsense_api_base_url") else ""
+            api_host = (urlparse(api_url).hostname or "") if api_url else settings.router_ssh_host
+            api_port = settings.get_opnsense_api_port() if hasattr(settings, "get_opnsense_api_port") else 443
+            if api_host and dst_host == api_host and int(dst_port) == int(api_port):
+                return True
         dst_port_int = int(dst_port)
         for srv in settings.get_remote_servers():
             srv_ip = srv.get("ip") if isinstance(srv, dict) else getattr(srv, "ip", None)

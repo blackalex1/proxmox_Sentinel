@@ -134,6 +134,16 @@ async def _is_local_bot_traffic(client, hid: str, vmid: int, direction: str, src
         logging.debug("traffic_monitor_match_found_for_router_ssh_host", dst, dpt)
         return True
 
+    if settings.router_monitor_enable and (getattr(settings, "router_type", "") or "").strip().lower() == "opnsense":
+        from urllib.parse import urlparse
+
+        api_url = settings.get_opnsense_api_base_url() if hasattr(settings, "get_opnsense_api_base_url") else ""
+        api_host = (urlparse(api_url).hostname or "") if api_url else settings.router_ssh_host
+        api_port = settings.get_opnsense_api_port() if hasattr(settings, "get_opnsense_api_port") else 443
+        if api_host and dst == api_host and dpt == api_port:
+            logging.debug("traffic_monitor_match_found_for_router_ssh_host", dst, dpt)
+            return True
+
     try:
         from core.sys_utils import is_local_bot_process
         if await is_local_bot_process(spt, dst):

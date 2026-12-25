@@ -70,10 +70,16 @@ def verify_env_configuration():
             
         # 5. Блокировки на роутере
         is_router_missing_details = False
+        is_opnsense_missing_api = False
         if settings.router_monitor_enable:
             if not all([settings.router_ssh_host, settings.router_ssh_user]):
                 is_router_missing_details = True
                 missing.append(_("logs", "env_verifier_router_ssh"))
+            if (settings.router_type or "").strip().lower() == "opnsense" and not (
+                settings.opnsense_api_key and settings.opnsense_api_secret
+            ):
+                is_opnsense_missing_api = True
+                missing.append(_("logs", "env_verifier_opnsense_api"))
         else:
             missing.append(_("logs", "env_verifier_router_enable"))
             
@@ -153,6 +159,11 @@ def verify_env_configuration():
                     prompt_variable("ROUTER_SSH_USER", 
                                     echo_lang("Имя пользователя SSH роутера (ROUTER_SSH_USER)", "Router SSH username (ROUTER_SSH_USER)"), 
                                     "root")
+                if is_opnsense_missing_api:
+                    prompt_variable("OPNSENSE_API_KEY",
+                                    echo_lang("Ключ OPNsense REST API (OPNSENSE_API_KEY)", "OPNsense REST API Key (OPNSENSE_API_KEY)"))
+                    prompt_variable("OPNSENSE_API_SECRET",
+                                    echo_lang("Секрет OPNsense REST API (OPNSENSE_API_SECRET)", "OPNsense REST API Secret (OPNSENSE_API_SECRET)"))
                 # 6. VPS SSH Details
                 if is_vps_missing_details:
                     prompt_variable("REMOTE_SERVER_IP", 

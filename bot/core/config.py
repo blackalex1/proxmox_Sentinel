@@ -120,14 +120,23 @@ class Settings(BaseSettings):
     router_sensitive_ports: str = Field(default='22,8006,2222,3389', validation_alias='ROUTER_SENSITIVE_PORTS')
 
 
-    # Настройки SSH для роутера
+    # Настройки SSH и API для роутера
     router_ssh_host: str = Field(default='192.168.1.1', validation_alias='ROUTER_SSH_HOST')
     router_ssh_port: int = Field(default=22, validation_alias='ROUTER_SSH_PORT')
     router_ssh_user: str = Field(default='root', validation_alias='ROUTER_SSH_USER')
     router_ssh_password: str = Field(default='', validation_alias='ROUTER_SSH_PASSWORD')
     router_ssh_key: str = Field(default='config/id_rsa_router', validation_alias='ROUTER_SSH_KEY')
     router_type: str = Field(default='openwrt', validation_alias='ROUTER_TYPE')
+    router_gateway_ip: str = Field(default='', validation_alias='ROUTER_GATEWAY_IP')
     ssh_known_hosts: str = Field(default='', validation_alias='SSH_KNOWN_HOSTS')
+
+    # Настройки OPNsense REST API (для ROUTER_TYPE=opnsense)
+    opnsense_api_url: str = Field(default='', validation_alias='OPNSENSE_API_URL')
+    opnsense_api_key: str = Field(default='', validation_alias='OPNSENSE_API_KEY')
+    opnsense_api_secret: str = Field(default='', validation_alias='OPNSENSE_API_SECRET')
+    opnsense_verify_ssl: bool = Field(default=False, validation_alias='OPNSENSE_VERIFY_SSL')
+    opnsense_ban_alias: str = Field(default='sentinel_blocked_ips', validation_alias='OPNSENSE_BAN_ALIAS')
+    opnsense_lan_interface: str = Field(default='lan', validation_alias='OPNSENSE_LAN_INTERFACE')
 
     # Параметры удаленных серверов
     # Параметры удаленных серверов
@@ -265,6 +274,47 @@ class Settings(BaseSettings):
                 seen.add(p)
                 ports.append(p)
         return ports or [22, 8006, 2222, 3389]
+
+    def get_router_gateway_ips(self) -> List[str]:
+        """Возвращает список IP-адресов шлюза/роутера для корректной работы gateway_attack детектора."""
+        ips: List[str] = ["127.0.0.1", "::1"]
+        raw = getattr(self, "router_gateway_ip", "") or ""
+        for item in str(raw).split(","):
+            ip = self._extract_ip_from_host(item)
+            if ip and ip not in ips:
+                ips.append(ip)
+        ssh_ip = self._extract_ip_from_host(getattr(self, "router_ssh_host", "") or "")
+        if ssh_ip and ssh_ip not in ips:
+            ips.append(ssh_ip)
+        if not raw and not ssh_ip:
+            ips.append("192.168.1.1")
+        return ips
+
+    def get_opnsense_api_base_url(self) -> str:
+        """Возвращает базовый URL OPNsense REST API."""
+        raw = (getattr(self, "opnsense_api_url", "") or "").strip().rstrip("/")
+        if raw:
+            if "://" not in raw:
+                return f"https://{raw}"
+            return raw
+        host = self._extract_ip_from_host(getattr(self, "router_ssh_host", "") or "")
+        if not host:
+            return ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"https://{host}"
+
+    def get_opnsense_api_port(self) -> int:
+        """Возвращает TCP-порт OPNsense REST API (для исключения запросов бота в локальном IPS)."""
+        from urllib.parse import urlparse
+
+        base_url = self.get_opnsense_api_base_url()
+        if not base_url:
+            return 443
+        parsed = urlparse(base_url)
+        if parsed.port:
+            return int(parsed.port)
+        return 80 if parsed.scheme == "http" else 443
 
     def get_classifier_policy_defaults(self, proxmox_host: Optional[str] = None) -> Dict[str, Any]:
         return {
@@ -596,5 +646,15 @@ def ensure_runtime_environment(settings_obj: Optional[Settings] = None) -> None:
         logging.warning(
             "[Security] SPECTRE_VERIFY_SSL is disabled for configured panels. "
             "Set SPECTRE_VERIFY_SSL=True if panels use trusted certificates."
+        )
+    if (
+        cfg.router_monitor_enable
+        and (cfg.router_type or "").strip().lower() == "opnsense"
+        and cfg.opnsense_api_key
+        and not cfg.opnsense_verify_ssl
+    ):
+        logging.warning(
+            "[Security] OPNSENSE_VERIFY_SSL is disabled for OPNsense API. "
+            "Set OPNSENSE_VERIFY_SSL=True if OPNsense uses a trusted certificate."
         )
 

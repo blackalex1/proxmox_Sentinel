@@ -1,0 +1,394 @@
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+
+@pytest.mark.asyncio
+async def test_opnsense_filterlog_parser_and_noise_filters():
+    from core.config import settings
+    from modules.router.monitor.opnsense_parser import parse_router_filterlog_line
+    from modules.router.monitor.opnsense_worker import handle_router_filterlog_line
+
+    # 1. IPv4 TCP SYN parsed via Go or Python fallback
+    syn_line = (
+        "<134>1 2026-12-25T21:00:00+03:00 gw.local filterlog 12345 - - "
+        "82,,,1000000103,igb1,match,pass,in,4,0x0,,64,12345,0,DF,6,tcp,60,"
+        "192.168.1.50,192.168.1.120,54321,22,0,S,123456,,64240,,mss;nop;wscale"
+    )
+    ev = parse_router_filterlog_line(syn_line)
+    assert ev is not None
+    assert ev["src_ip"] == "192.168.1.50"
+    assert ev["dst_host"] == "192.168.1.120"
+    assert ev["proto"] == "TCP"
+    assert ev["src_port"] == 54321
+    assert ev["dst_port"] == 22
+    assert ev["action"] == "pass"
+    assert ev["direction"] == "in"
+    assert ev["is_threat"] is True
+
+    # 2. Established TCP PSH-ACK is ignored (no false burst flood)
+    ack_line = (
+        "<134>1 2026-12-25T21:00:01+03:00 gw.local filterlog 12345 - - "
+        "82,,,1000000103,igb1,match,pass,in,4,0x0,,64,12346,0,DF,6,tcp,100,"
+        "192.168.1.50,192.168.1.120,54321,22,40,PA,123457,999,64240,,"
+    )
+    assert parse_router_filterlog_line(ack_line) is None
+
+    # 3. IPv6 TCP SYN
+    v6_line = "95,,,abc,igb1,match,block,in,6,0x00,0x00000,64,tcp,6,80,2001:db8::50,2001:db8::120,44444,445,0,S,98765,,65535,,mss"
+    ev6 = parse_router_filterlog_line(v6_line)
+    assert ev6 is not None
+    assert ev6["src_ip"] == "2001:db8::50"
+    assert ev6["dst_port"] == 445
+    assert ev6["action"] == "block"
+
+    # 4. Worker filtering: skip pass/out and external WAN block noise; forward LAN pass/in and LAN block/in
+    with settings.override(router_monitor_enable=True, router_type="opnsense"):
+        with patch("modules.router.monitor.opnsense_worker._process_router_event", AsyncMock()) as mock_proc:
+            # LAN pass,in -> forwarded
+            await handle_router_filterlog_line(syn_line)
+            assert mock_proc.call_count == 1
+            assert mock_proc.call_args[0][0] == "Filterlog"
+
+            # WAN pass,out -> skipped
+            out_line = syn_line.replace(",pass,in,4,", ",pass,out,4,")
+            await handle_router_filterlog_line(out_line)
+            assert mock_proc.call_count == 1
+
+            # WAN block,in from public IP -> skipped
+            wan_block = syn_line.replace(",pass,in,4,", ",block,in,4,").replace("192.168.1.50", "198.51.100.77")
+            await handle_router_filterlog_line(wan_block)
+            assert mock_proc.call_count == 1
+
+            # LAN block,in from private IP -> forwarded
+            lan_block = syn_line.replace(",pass,in,4,", ",block,in,4,")
+            await handle_router_filterlog_line(lan_block)
+            assert mock_proc.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_opnsense_ban_unban_ip_api_and_kill_states():
+    from core.config import settings
+    from core.db import execute_read_one, execute_write
+    from modules.router.backends.opnsense_api import OPNsenseAPIClient
+    from modules.router.router import ban_router_ip, unban_router_ip
+
+    test_ip = "192.168.50.88"
+    await execute_write("DELETE FROM temp_bans WHERE server_ip = 'router' AND dst_ip = ?", (test_ip,))
+
+    with settings.override(
+        router_monitor_enable=True,
+        router_type="opnsense",
+        router_ssh_host="192.168.50.1",
+        opnsense_api_key="key123",
+        opnsense_api_secret="sec456",
+        opnsense_ban_alias="sentinel_blocked_ips",
+    ):
+        with patch.object(OPNsenseAPIClient, "add_to_alias", AsyncMock(side_effect=[(False, "unknown alias"), (True, "ok")])) as mock_add, \
+             patch.object(OPNsenseAPIClient, "ensure_ban_alias_and_rule", AsyncMock(return_value=(True, "ok"))) as mock_ensure, \
+             patch.object(OPNsenseAPIClient, "kill_states", AsyncMock(return_value=(True, ""))) as mock_kill, \
+             patch.object(OPNsenseAPIClient, "delete_from_alias", AsyncMock(side_effect=[(False, "api down"), (True, "ok")])) as mock_del:
+
+            # 1. Ban IP auto-ensures alias on first miss, retries add, kills states, saves DB row
+            ok, desc = await ban_router_ip(test_ip, delay=600, reason="Test OPNsense")
+            assert ok is True
+            assert "OPNsense" in desc
+            assert mock_add.call_count == 2
+            mock_ensure.assert_called_once()
+            mock_kill.assert_called_once_with(test_ip)
+            assert await execute_read_one("SELECT 1 FROM temp_bans WHERE server_ip='router' AND dst_ip=?", (test_ip,)) is not None
+
+            # 2. Failed unban retains DB row
+            ok_fail, err_fail = await unban_router_ip(test_ip)
+            assert ok_fail is False
+            assert "api down" in err_fail
+            assert await execute_read_one("SELECT 1 FROM temp_bans WHERE server_ip='router' AND dst_ip=?", (test_ip,)) is not None
+
+            # 3. Successful unban deletes DB row
+            ok_unban, _ = await unban_router_ip(test_ip)
+            assert ok_unban is True
+            assert mock_del.call_count == 2
+            assert await execute_read_one("SELECT 1 FROM temp_bans WHERE server_ip='router' AND dst_ip=?", (test_ip,)) is None
+
+        # 4. IPv6 ban falls back to SSH pfctl -k for state killing
+        v6_ip = "2001:db8::99"
+        try:
+            with patch.object(OPNsenseAPIClient, "add_to_alias", AsyncMock(return_value=(True, "ok"))), \
+                 patch.object(OPNsenseAPIClient, "kill_states", AsyncMock()) as mock_kill_v6, \
+                 patch("modules.router.router.run_router_ssh_cmd", AsyncMock(return_value=(True, "", ""))) as mock_ssh:
+                ok_v6, _ = await ban_router_ip(v6_ip, delay=120)
+                assert ok_v6 is True
+                mock_kill_v6.assert_not_called()
+                mock_ssh.assert_called_once()
+                assert f"pfctl -k {v6_ip}" in mock_ssh.call_args[0][0]
+        finally:
+            await execute_write("DELETE FROM temp_bans WHERE server_ip = 'router' AND dst_ip = ?", (v6_ip,))
+
+
+@pytest.mark.asyncio
+async def test_opnsense_ban_ip_ssh_fallback_without_api():
+    from core.config import settings
+    from core.db import execute_write
+    from modules.router.router import ban_router_ip, unban_router_ip
+
+    test_ip = "192.168.50.91"
+    try:
+        with settings.override(
+            router_monitor_enable=True,
+            router_type="opnsense",
+            opnsense_api_key="",
+            opnsense_api_secret="",
+            opnsense_ban_alias="sentinel_blocked_ips",
+        ):
+            with patch("modules.router.router.run_router_ssh_cmd", AsyncMock(return_value=(True, "", ""))) as mock_ssh:
+                ok_ban, _ = await ban_router_ip(test_ip, delay=60)
+                assert ok_ban is True
+                assert "pfctl -t sentinel_blocked_ips -T add 192.168.50.91" in mock_ssh.call_args[0][0]
+
+                ok_unban, _ = await unban_router_ip(test_ip)
+                assert ok_unban is True
+                assert "pfctl -t sentinel_blocked_ips -T delete 192.168.50.91" in mock_ssh.call_args[0][0]
+    finally:
+        await execute_write("DELETE FROM temp_bans WHERE server_ip = 'router' AND dst_ip = ?", (test_ip,))
+
+
+@pytest.mark.asyncio
+async def test_opnsense_port_ban_and_allow_rules():
+    from core.config import settings
+    from core.db import execute_read_one, execute_write, is_router_port_allowed
+    from modules.router.backends.opnsense_api import OPNsenseAPIClient
+    from modules.router.router import allow_router_port, ban_router_port, disallow_router_port, unban_router_port
+
+    client_ip = "192.168.50.42"
+    await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+
+    with settings.override(
+        router_monitor_enable=True,
+        router_type="opnsense",
+        opnsense_api_key="k",
+        opnsense_api_secret="s",
+        opnsense_lan_interface="lan",
+    ):
+        with patch.object(OPNsenseAPIClient, "search_rules", AsyncMock(return_value=(True, [{"uuid": "u-1", "description": "SENTINEL-PORT-BLOCK:192.168.50.42:22:tcp"}], ""))) as mock_search, \
+             patch.object(OPNsenseAPIClient, "add_rule", AsyncMock(return_value=(True, "u-new", ""))) as mock_add, \
+             patch.object(OPNsenseAPIClient, "delete_rule", AsyncMock(return_value=(True, ""))) as mock_del, \
+             patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock(return_value=(True, ""))) as mock_apply, \
+             patch.object(OPNsenseAPIClient, "kill_states", AsyncMock(return_value=(True, ""))):
+
+            ok_ban, _ = await ban_router_port(client_ip, 22, proto="tcp", delay=300, reason="Test")
+            assert ok_ban is True
+            added_rule = mock_add.call_args[0][0]
+            assert added_rule["action"] == "block"
+            assert added_rule["quick"] == "1"
+            assert added_rule["destination_port"] == "22"
+            assert mock_apply.call_count >= 1
+            assert await execute_read_one("SELECT 1 FROM temp_port_bans WHERE client_ip=? AND port=22", (client_ip,)) is not None
+
+            ok_unban, _ = await unban_router_port(client_ip, 22, proto="tcp")
+            assert ok_unban is True
+            mock_del.assert_called_with("u-1")
+            assert await execute_read_one("SELECT 1 FROM temp_port_bans WHERE client_ip=? AND port=22", (client_ip,)) is None
+
+        with patch.object(OPNsenseAPIClient, "search_rules", AsyncMock(return_value=(True, [{"uuid": "u-allow", "description": "SENTINEL-PORT-ALLOW:192.168.50.42:8006:tcp"}], ""))), \
+             patch.object(OPNsenseAPIClient, "add_rule", AsyncMock(return_value=(True, "u-a", ""))) as mock_add_allow, \
+             patch.object(OPNsenseAPIClient, "delete_rule", AsyncMock(return_value=(True, ""))) as mock_del_allow, \
+             patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock(return_value=(True, ""))):
+
+            ok_allow, _ = await allow_router_port(client_ip, 8006, proto="tcp", reason="Admin")
+            assert ok_allow is True
+            allow_rule = mock_add_allow.call_args[0][0]
+            assert allow_rule["action"] == "pass"
+            assert allow_rule["quick"] == "1"
+            assert allow_rule["sequence"] == "1"
+            assert allow_rule["log"] == "0"
+            assert await is_router_port_allowed(client_ip, 8006, "tcp") is True
+
+            ok_dis, _ = await disallow_router_port(client_ip, 8006, proto="tcp")
+            assert ok_dis is True
+            mock_del_allow.assert_called_with("u-allow")
+            assert await is_router_port_allowed(client_ip, 8006, "tcp") is False
+
+
+@pytest.mark.asyncio
+async def test_opnsense_get_clients_api_and_ssh_fallback():
+    from core.config import settings
+    from modules.router.backends.opnsense_api import OPNsenseAPIClient
+    from modules.router.router import get_router_clients
+
+    # 1. API path
+    with settings.override(
+        router_monitor_enable=True,
+        router_type="opnsense",
+        router_ssh_host="192.168.10.1",
+        router_gateway_ip="192.168.10.1",
+        opnsense_api_key="k",
+        opnsense_api_secret="s",
+    ):
+        arp_rows = [
+            {"ip": "192.168.10.1", "mac": "00:00:00:00:00:01", "expired": False},
+            {"ip": "192.168.10.25", "mac": "aa:bb:cc:dd:ee:01", "expired": False},
+            {"ip": "192.168.10.30", "mac": "aa:bb:cc:dd:ee:02", "expired": True},
+        ]
+        dhcp_rows = [
+            {"address": "192.168.10.25", "hwaddr": "aa:bb:cc:dd:ee:01", "hostname": "Workstation"},
+            {"address": "192.168.10.31", "hwaddr": "aa:bb:cc:dd:ee:03", "hostname": "Tablet"},
+        ]
+        with patch.object(OPNsenseAPIClient, "get_arp_table", AsyncMock(return_value=(True, arp_rows, ""))), \
+             patch.object(OPNsenseAPIClient, "get_dhcp_leases", AsyncMock(return_value=dhcp_rows)):
+            clients = await get_router_clients()
+            ips = {c["ip"]: c for c in clients}
+            assert "192.168.10.1" not in ips
+            assert ips["192.168.10.25"]["hostname"] == "Workstation"
+            assert ips["192.168.10.25"]["active"] is True
+            assert ips["192.168.10.30"]["active"] is False
+            assert ips["192.168.10.31"]["hostname"] == "Tablet"
+
+    # 2. SSH fallback path (ISC + Kea + Dnsmasq + FreeBSD arp -an)
+    ssh_stdout = (
+        'lease 192.168.10.40 {\n  hardware ethernet aa:bb:cc:dd:ee:40;\n  client-hostname "NAS";\n}\n'
+        "===KEA===\n"
+        "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state\n"
+        "192.168.10.41,aa:bb:cc:dd:ee:41,01,4000,1900000000,1,0,0,ServerKea,0\n"
+        "===DNSMASQ===\n"
+        "1700000000 aa:bb:cc:dd:ee:42 192.168.10.42 PhoneDnsmasq *\n"
+        "===ARP===\n"
+        "? (192.168.10.40) at aa:bb:cc:dd:ee:40 on igb1 expires in 1100 seconds [ethernet]\n"
+        "? (192.168.10.43) at (incomplete) on igb1 expired [ethernet]\n"
+    )
+    with settings.override(
+        router_monitor_enable=True,
+        router_type="opnsense",
+        router_ssh_host="192.168.10.1",
+        opnsense_api_key="",
+        opnsense_api_secret="",
+    ):
+        with patch("modules.router.router.run_router_ssh_cmd", AsyncMock(return_value=(True, ssh_stdout, ""))):
+            clients = await get_router_clients()
+            ips = {c["ip"]: c for c in clients}
+            assert ips["192.168.10.40"]["hostname"] == "NAS"
+            assert ips["192.168.10.40"]["active"] is True
+            assert ips["192.168.10.41"]["hostname"] == "ServerKea"
+            assert ips["192.168.10.42"]["hostname"] == "PhoneDnsmasq"
+            assert ips["192.168.10.43"]["active"] is False
+
+
+@pytest.mark.asyncio
+async def test_opnsense_reconcile_router_bans():
+    from core.config import settings
+    from core.db import execute_write
+    from modules.proxmox.monitor.traffic.garbage import reconcile_router_bans
+    from modules.router.backends.opnsense_api import OPNsenseAPIClient
+
+    await execute_write("DELETE FROM temp_bans WHERE server_ip = 'router'")
+    await execute_write(
+        "INSERT INTO temp_bans (server_ip, dst_ip, expire_time) VALUES (?, ?, ?)",
+        ("router", "192.168.1.55", "2026-12-31T12:00:00"),
+    )
+
+    try:
+        with settings.override(
+            router_monitor_enable=True,
+            router_type="opnsense",
+            router_ssh_host="192.168.1.1",
+            trusted_admin_ips=["192.168.1.50"],
+            opnsense_api_key="k",
+            opnsense_api_secret="s",
+        ):
+            with patch.object(
+                OPNsenseAPIClient,
+                "list_alias_ips",
+                AsyncMock(return_value=(True, ["192.168.1.55", "192.168.1.99", "192.168.1.50"], "")),
+            ), patch("modules.proxmox.monitor.traffic.garbage.unban_router_ip", AsyncMock(return_value=(True, "OK"))) as mock_unban, \
+               patch("modules.proxmox.monitor.traffic.garbage.send_alert_to_admins", AsyncMock()) as mock_alert:
+                await reconcile_router_bans()
+                assert mock_unban.call_count == 2
+                assert {c.args[0] for c in mock_unban.call_args_list} == {"192.168.1.99", "192.168.1.50"}
+                assert mock_alert.call_count == 2
+    finally:
+        await execute_write("DELETE FROM temp_bans WHERE server_ip = 'router'")
+
+
+@pytest.mark.asyncio
+async def test_opnsense_monitor_dispatch_and_helpers_api_port_bypass():
+    from core.config import settings
+    from modules.router.monitor.core import monitor_router_connections
+    from modules.router.monitor.helpers import check_is_bot_or_admin
+
+    with settings.override(
+        router_monitor_enable=True,
+        router_type="opnsense",
+        router_monitor_mode="conntrack",
+        router_ssh_host="10.0.0.1",
+        opnsense_api_url="https://10.0.0.1:8443",
+        proxmox_host="10.0.0.10:8006",
+    ):
+        # 1. Monitor dispatch runs monitor_router_opnsense even when mode is still default 'conntrack'
+        with patch("modules.router.monitor.core.apply_runtime_core_config"), \
+             patch("modules.router.monitor.core.monitor_router_opnsense", AsyncMock()) as mock_opn:
+            await monitor_router_connections()
+            mock_opn.assert_called_once()
+
+        # 2. Local host accessing OPNsense Web API port (8443) is whitelisted in helpers
+        with patch("modules.router.monitor.helpers.get_host_local_ips", return_value=["10.0.0.10"]), \
+             patch("modules.router.monitor.helpers._sys_utils.get_bot_public_ip", new=AsyncMock(return_value="198.51.100.2")), \
+             patch("modules.router.monitor.helpers.is_local_bot_process", new=AsyncMock(return_value=False)):
+            assert await check_is_bot_or_admin("10.0.0.10", 51000, dst_host="10.0.0.1", dst_port=8443) is True
+            assert await check_is_bot_or_admin("198.51.100.99", 51000, dst_host="10.0.0.1", dst_port=8443) is False
+
+
+@pytest.mark.asyncio
+async def test_monitor_router_opnsense_ssh_stream():
+    from core.config import settings
+    from modules.router.monitor.opnsense_worker import monitor_router_opnsense
+
+    mock_conn = MagicMock()
+    mock_process = AsyncMock()
+
+    async def mock_stdout_iter(*args, **kwargs):
+        yield (
+            "<134>1 2026-12-25T21:00:00+03:00 gw filterlog 1 - - "
+            "82,,,1,igb1,match,pass,in,4,0x0,,64,1,0,DF,6,tcp,60,192.168.1.50,192.168.1.120,54321,22,0,S,1,,64240,,"
+        )
+        await asyncio.sleep(3600)
+
+    mock_process.stdout.__aiter__ = mock_stdout_iter
+    created_cmds = []
+
+    class MockCreateProcess:
+        def __init__(self, cmd):
+            created_cmds.append(cmd)
+
+        async def __aenter__(self):
+            return mock_process
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+    mock_conn.create_process = MockCreateProcess
+
+    class MockSSHConnect:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return mock_conn
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+    with settings.override(router_monitor_enable=True, router_type="opnsense", router_monitor_mode="filterlog"):
+        with patch("asyncssh.connect", MockSSHConnect), \
+             patch("modules.router.monitor.opnsense_worker.setup_router_logging_rules", AsyncMock(return_value=True)), \
+             patch("modules.router.monitor.opnsense_worker.handle_router_filterlog_line", AsyncMock()) as mock_handler:
+            task = asyncio.create_task(monitor_router_opnsense())
+            await asyncio.sleep(0.1)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+            assert len(created_cmds) == 1
+            assert "tail -F -n 0 /var/log/filter/latest.log" in created_cmds[0]
+            mock_handler.assert_called_once()
