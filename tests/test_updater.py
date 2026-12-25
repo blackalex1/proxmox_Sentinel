@@ -183,3 +183,150 @@ def test_proxy_engine_manager_resolves_sha256_fallback_to_json(tmp_path):
     assert asset_name in payload["downloadUrl"]
 
 
+def test_downloader_parallel_speed_probe_and_sticky_route_reuse(tmp_path):
+    from updater.core.downloader import Downloader, FAST_MIRRORS, clear_downloader_route_cache
+
+    clear_downloader_route_cache()
+    dl = Downloader()
+    fast_prefix = FAST_MIRRORS[2]  # e.g. gh.ddlc.top
+    slow_prefix = FAST_MIRRORS[0]  # e.g. gh-proxy.com
+
+    probe_calls = []
+    download_calls = []
+
+    def fake_probe(url, use_proxy, timeout=2.5):
+        probe_calls.append(url)
+        if url.startswith(slow_prefix):
+            return 1024.0  # 1 KB/s (троттлинг)
+        if url.startswith(fast_prefix):
+            return 25 * 1024 * 1024.0  # 25 MB/s (быстрое зеркало)
+        return 0.0
+
+    def fake_download(url, dest, use_proxy, filename_label, expected_size=0, timeout=30.0, progress_callback=None, has_fallback=True, source_label=""):
+        download_calls.append(url)
+        if not url.startswith(fast_prefix):
+            return False
+        with open(dest, "wb") as f:
+            f.write(b"ok")
+        return True
+
+    with patch("shutil.which", return_value="curl"), \
+         patch.object(dl, "_probe_route_speed", side_effect=fake_probe), \
+         patch.object(dl, "_download_with_curl", side_effect=fake_download):
+        dest1 = tmp_path / "libsentinel-core-linux-amd64.so"
+        ok1 = dl.download_file_with_mirrors(
+            "https://github.com/blackalex1/sentinel-core/releases/download/v0.0.32-beta/libsentinel-core-linux-amd64.so",
+            str(dest1),
+            expected_size=10 * 1024 * 1024,
+        )
+        assert ok1 is True
+        # Благодаря параллельному зонду на 1-м файле сразу выбран самый быстрый источник (без 1 KB/s попыток)
+        assert len(download_calls) == 1
+        assert download_calls[0].startswith(fast_prefix)
+
+        # 2-й файл (.bin) должен сразу использовать запомненного победителя БЕЗ повторного зондирования
+        probe_count_after_first = len(probe_calls)
+        dest2 = tmp_path / "sentinel-core-linux-amd64"
+        ok2 = dl.download_file_with_mirrors(
+            "https://github.com/blackalex1/sentinel-core/releases/download/v0.0.32-beta/sentinel-core-linux-amd64",
+            str(dest2),
+            expected_size=10 * 1024 * 1024,
+        )
+        assert ok2 is True
+        assert len(probe_calls) == probe_count_after_first
+        assert len(download_calls) == 2
+        assert download_calls[1].startswith(fast_prefix)
+
+        # Если победитель внезапно отвалился при скачивании 3-го файла — переключение на резерв и запоминание нового
+        download_calls.clear()
+
+        def fake_download_failover(url, dest, use_proxy, filename_label, expected_size=0, timeout=30.0, progress_callback=None, has_fallback=True, source_label=""):
+            download_calls.append(url)
+            if url.startswith(FAST_MIRRORS[1]):
+                with open(dest, "wb") as f:
+                    f.write(b"ok2")
+                return True
+            return False
+
+        with patch.object(dl, "_download_with_curl", side_effect=fake_download_failover):
+            dest3 = tmp_path / "sentinel-core-3"
+            assert dl.download_file_with_mirrors(
+                "https://github.com/blackalex1/sentinel-core/releases/download/v0.0.32-beta/sentinel-core-linux-amd64",
+                str(dest3),
+                expected_size=10 * 1024 * 1024,
+            ) is True
+            # Сломанный fast_prefix был деградирован после 1-й неудачной попытки и заменён на FAST_MIRRORS[1]
+            assert download_calls[0].startswith(fast_prefix)
+            assert FAST_MIRRORS[1] in download_calls[-1]
+
+    clear_downloader_route_cache()
+
+
+def test_downloader_early_bail_on_stalled_source_and_speed_limit_flags(tmp_path):
+    from updater.core.downloader import Downloader
+
+    dl = Downloader()
+    dest = tmp_path / "libsentinel-core-linux-amd64.so"
+    captured_cmds = []
+
+    fake_proc = MagicMock()
+    fake_proc.poll.side_effect = [None, None, None, 0]
+    fake_proc.returncode = 28
+
+    def fake_popen(cmd, **kwargs):
+        captured_cmds.append(cmd)
+        # Эмулируем зависшую загрузку ~1 KB/s (1000 байт за 5 секунд)
+        tmp_part = cmd[cmd.index("-o") + 1]
+        with open(tmp_part, "wb") as f:
+            f.write(b"x" * 1000)
+        return fake_proc
+
+    fake_times = iter([100.0, 100.5, 102.0, 105.0, 105.1])
+    with patch("shutil.which", return_value="curl"), \
+         patch("subprocess.Popen", side_effect=fake_popen), \
+         patch("time.sleep"), \
+         patch("updater.core.downloader.time.monotonic", side_effect=lambda: next(fake_times, 110.0)):
+        ok = dl._download_with_curl(
+            "https://gh-proxy.com/https://github.com/blackalex1/sentinel-core/releases/download/v0.0.32-beta/libsentinel-core-linux-amd64.so",
+            str(dest),
+            use_proxy=False,
+            filename_label="libsentinel-core-linux-amd64.so",
+            expected_size=10 * 1024 * 1024,
+            has_fallback=True,
+            source_label="зеркало gh-proxy.com",
+        )
+
+    assert ok is False
+    fake_proc.terminate.assert_called_once()
+    cmd = captured_cmds[0]
+    assert cmd[cmd.index("--speed-limit") + 1] == "51200"
+    assert cmd[cmd.index("--speed-time") + 1] == "3"
+    clear_fn = __import__("updater.core.downloader", fromlist=["clear_downloader_route_cache"]).clear_downloader_route_cache
+    clear_fn()
+
+
+def test_downloader_probe_route_speed_rejects_html_and_caps_sample():
+    import io
+    from updater.core.downloader import Downloader, _PROBE_SAMPLE_BYTES
+
+    dl = Downloader()
+
+    html_proc = MagicMock()
+    html_proc.stdout = io.BytesIO(b"<!DOCTYPE html><html>404</html>")
+    html_proc.poll.return_value = 0
+
+    bin_proc = MagicMock()
+    # Поток длиннее 256 KB (как при игнорировании Range) должен остановиться на _PROBE_SAMPLE_BYTES
+    bin_proc.stdout = io.BytesIO(b"\x7fELF" + b"A" * (_PROBE_SAMPLE_BYTES * 2))
+    bin_proc.poll.return_value = None
+
+    with patch("shutil.which", return_value="curl"), \
+         patch("subprocess.Popen", side_effect=[html_proc, bin_proc]):
+        assert dl._probe_route_speed("https://bad.mirror/file.so", use_proxy=False) == 0.0
+        spd = dl._probe_route_speed("https://fast.mirror/file.so", use_proxy=False)
+        assert spd >= _PROBE_SAMPLE_BYTES
+        bin_proc.terminate.assert_called_once()
+
+
+
+

@@ -310,6 +310,7 @@ URL_CANDIDATES+=(
 )
 
 DIRECT_GITHUB_BLOCKED=0
+LAST_GOOD_BASE_URL=""
 
 download_asset() {
     local ASSET_NAME="$1"
@@ -317,7 +318,17 @@ download_asset() {
     local IS_EXEC="$3"
     local SUCCESS=0
 
-    for BASE_URL in "${URL_CANDIDATES[@]}"; do
+    local ORDERED_URLS=()
+    if [ -n "$LAST_GOOD_BASE_URL" ]; then
+        ORDERED_URLS+=("$LAST_GOOD_BASE_URL")
+    fi
+    for u in "${URL_CANDIDATES[@]}"; do
+        if [ "$u" != "$LAST_GOOD_BASE_URL" ]; then
+            ORDERED_URLS+=("$u")
+        fi
+    done
+
+    for BASE_URL in "${ORDERED_URLS[@]}"; do
         local IS_MIRROR=0
         local HOST_LABEL="Официальный GitHub"
         if [[ "$BASE_URL" =~ (ghproxy|gh-proxy|ghfast|ddlc|mirror\.ghproxy|fastgit) ]]; then
@@ -337,14 +348,16 @@ download_asset() {
 
         if command -v curl &>/dev/null; then
             local OPTS=("-fsSL")
+            local SPEED_FLOOR="51200"
+            [[ "$ASSET_NAME" == *.h ]] && SPEED_FLOOR="8192"
             if [ -n "$VALID_PROXY" ]; then
                 local PROXY_ARG="$VALID_PROXY"
                 [[ "$PROXY_ARG" =~ ^socks5:// ]] && PROXY_ARG="socks5h://${PROXY_ARG#socks5://}"
-                OPTS+=("--connect-timeout" "10" "--max-time" "60" "-x" "$PROXY_ARG")
+                OPTS+=("--connect-timeout" "5" "--max-time" "60" "--speed-limit" "$SPEED_FLOOR" "--speed-time" "4" "-x" "$PROXY_ARG")
             elif [ "$IS_MIRROR" -eq 1 ]; then
-                OPTS+=("--connect-timeout" "5" "--max-time" "45")
+                OPTS+=("--connect-timeout" "3" "--max-time" "45" "--speed-limit" "$SPEED_FLOOR" "--speed-time" "3")
             else
-                OPTS+=("--connect-timeout" "3" "--max-time" "6" "--speed-limit" "102400" "--speed-time" "2")
+                OPTS+=("--connect-timeout" "3" "--max-time" "45" "--speed-limit" "$SPEED_FLOOR" "--speed-time" "3")
             fi
             curl "${OPTS[@]}" "$URL" -o "$TMP_FILE" 2>/dev/null || true
         fi
@@ -410,6 +423,7 @@ except Exception:
                 chmod +x "$DEST_PATH" 2>/dev/null || true
             fi
             echo "[+] Успешно установлен $ASSET_NAME -> $DEST_PATH"
+            LAST_GOOD_BASE_URL="$BASE_URL"
             SUCCESS=1
             break
         fi
