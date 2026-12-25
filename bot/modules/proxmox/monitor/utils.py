@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 from typing import Any, Optional
 from core.bot import bot
 from core.config import settings
@@ -15,11 +16,13 @@ class LogTailer:
         self.concurrent = concurrent
         self.running = False
         self.task = None
+        self.started_at: float = 0.0
         self._background_tasks = set()
         self._callback_sem = asyncio.Semaphore(max(1, int(max_concurrent_tasks)))
 
     async def start(self):
         self.running = True
+        self.started_at = time.monotonic()
         self.task = asyncio.create_task(self._run())
         logging.info("tailer_started_for_source", self.source)
 
@@ -48,8 +51,46 @@ class LogTailer:
             # Если передана строка — работаем в режиме чтения файла
             await self._run_file()
 
+    @staticmethod
+    def _is_ssh_command_source(source: Any) -> bool:
+        if not isinstance(source, (list, tuple)) or not source:
+            return False
+        return os.path.basename(str(source[0]).strip()) == "ssh"
+
+    @staticmethod
+    async def _track_ssh_proc_ports(proc: asyncio.subprocess.Process) -> None:
+        """Регистрирует исходящие TCP-порты дочернего процесса ssh в recent_bot_ports."""
+        try:
+            from core.runtime_state import record_bot_port
+            from core.sys_utils import get_process_socket_inodes, parse_tcp_file
+        except Exception:
+            return
+
+        pid = getattr(proc, "pid", None)
+        if not pid:
+            return
+
+        for delay in (0.005, 0.015, 0.04, 0.1, 0.25):
+            if proc.returncode is not None:
+                return
+            try:
+                inodes = get_process_socket_inodes(pid)
+                if inodes:
+                    found_any = False
+                    for tcp_file in (f"/proc/{pid}/net/tcp", f"/proc/{pid}/net/tcp6"):
+                        for local_port, _remote_ip, remote_port, inode in parse_tcp_file(tcp_file):
+                            if local_port and remote_port and inode in inodes:
+                                record_bot_port(int(local_port))
+                                found_any = True
+                    if found_any:
+                        return
+            except Exception:
+                pass
+            await asyncio.sleep(delay)
+
     async def _run_command(self):
         proc = None
+        port_tracker_task = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *self.source,
@@ -57,6 +98,8 @@ class LogTailer:
                 stderr=asyncio.subprocess.PIPE,
                 limit=1024 * 1024,
             )
+            if self._is_ssh_command_source(self.source):
+                port_tracker_task = asyncio.create_task(self._track_ssh_proc_ports(proc))
             while self.running:
                 try:
                     line_bytes = await proc.stdout.readline()
@@ -82,6 +125,8 @@ class LogTailer:
         except Exception as e:
             logging.error("error_in_cmd-tailer", self.source, e)
         finally:
+            if port_tracker_task:
+                port_tracker_task.cancel()
             if proc:
                 try:
                     if proc.returncode is None:

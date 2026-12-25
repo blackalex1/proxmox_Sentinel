@@ -250,6 +250,14 @@ async def _is_local_bot_traffic(client, hid: str, vmid: int, direction: str, src
             return True
     except Exception as e:
         logging.error("error_checking_local_bot_process_in_watcher", e)
+
+    # Короткая задержка для гонки между приходом удалённого HOST_CONN и записью порта LogTailer/SSH-авторизацией
+    if not is_local_target_host and int(vmid) == 0 and direction == 'IN' and _is_managed_infra_endpoint(dst, dpt):
+        await asyncio.sleep(0.05)
+        if is_recent_bot_port(spt):
+            logging.debug("traffic_monitor_port_found_in_recent_bot_ports", spt)
+            return True
+
     return False
 
 

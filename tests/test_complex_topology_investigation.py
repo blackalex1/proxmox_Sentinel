@@ -584,3 +584,144 @@ async def test_router_helpers_resolve_hostnames_to_ips():
             # Untrusted LAN device hitting router.proxmox.home:8006 is NOT exempted
             with patch("modules.router.monitor.helpers.is_local_bot_process", AsyncMock(return_value=False)):
                 assert await router_helpers.check_is_bot_or_admin("192.168.1.115", 50003, dst_host="192.168.1.4", dst_port=8006) is False
+
+
+@pytest.mark.asyncio
+async def test_bot_pve_ecdsa_ssh_login_close_and_traffic_suppressed_while_intruder_alerts(tmp_path):
+    """
+    Verifies bot SSH sessions from controller (192.168.1.5) to remote PVE (bot user + ECDSA key)
+    are suppressed across SSH Access Report, SSH Session Close, and HOST_CONN :22 alerts,
+    while wrong-key or root logins from 192.168.1.5 still trigger alerts.
+    """
+    import asyncssh
+    from core import remote_ssh
+    from core.runtime_state import is_recent_bot_port, recent_bot_ports
+    from modules.proxmox.monitor import auth as pve_auth
+    from modules.proxmox.monitor.state import lxc_auth_history, lxc_traffic_history
+    from modules.proxmox.monitor.traffic import watcher as traffic_watcher
+
+    key_obj = asyncssh.generate_private_key("ecdsa-sha2-nistp256")
+    key_path = tmp_path / "id_rsa_pve_router"
+    key_path.write_bytes(key_obj.export_private_key())
+    bot_fp = key_obj.get_fingerprint("sha256")
+
+    hosts_json = json.dumps(
+        [
+            {
+                "id": "pve-main",
+                "name": "PVE-Main",
+                "host": "192.168.1.5:8006",
+                "user": "root@pam",
+                "token_id": "root@pam!bot",
+                "token_secret": "sec-main",
+                "verify_ssl": False,
+                "is_local": True,
+            },
+            {
+                "id": "pve-router",
+                "name": "PVE-Router",
+                "host": "192.168.1.4:8006",
+                "user": "root@pam",
+                "token_id": "root@pam!bot",
+                "token_secret": "sec-router",
+                "verify_ssl": False,
+                "is_local": False,
+                "ssh_host": "192.168.1.4",
+                "ssh_port": 22,
+                "ssh_user": "bot",
+                "ssh_key": str(key_path),
+            },
+        ]
+    )
+
+    pve_auth._suppressed_bot_ssh_sessions.clear()
+    pve_auth._alerted_ssh_sessions.clear()
+    pve_auth.recent_closed_events.clear()
+    recent_bot_ports.clear()
+    remote_ssh._KEY_FP_CACHE.clear()
+    sentinel_core_bridge.reset_auth_scope("pve-router:0")
+
+    with settings.override(proxmox_hosts_json=hosts_json, proxmox_host="192.168.1.5:8006", trusted_admin_ips=[]):
+        proxmox_manager.sync_clients()
+        try:
+            s_key = proxmox_manager.state_key("pve-router", 0)
+            lxc_auth_history[s_key].clear()
+            lxc_traffic_history[s_key].clear()
+
+            bot_login = (
+                f"Dec 26 01:30:21 proxmox sshd-session[118124]: "
+                f"Accepted publickey for bot from 192.168.1.5 port 35882 ssh2: ECDSA {bot_fp}"
+            )
+            bot_close = (
+                "Dec 26 01:30:21 proxmox sshd-session[118138]: "
+                "Disconnected from user bot 192.168.1.5 port 35882"
+            )
+            bad_key_login = (
+                "Dec 26 01:30:25 proxmox sshd-session[118150]: "
+                "Accepted publickey for bot from 192.168.1.5 port 44444 ssh2: ECDSA SHA256:WrongIntruderKey123"
+            )
+            bad_key_close = (
+                "Dec 26 01:30:25 proxmox sshd-session[118155]: "
+                "Disconnected from user bot 192.168.1.5 port 44444"
+            )
+            root_login = (
+                f"Dec 26 01:30:30 proxmox sshd-session[118160]: "
+                f"Accepted publickey for root from 192.168.1.5 port 44445 ssh2: ECDSA {bot_fp}"
+            )
+
+            auth_alerts = AsyncMock()
+            traffic_alerts = AsyncMock()
+            with patch("core.sys_utils.get_local_machine_ips", return_value={"127.0.0.1", "192.168.1.5"}), \
+                 patch("modules.proxmox.monitor.auth.send_alert_to_admins", auth_alerts), \
+                 patch("modules.proxmox.monitor.traffic.watcher.send_alert_to_admins", traffic_alerts), \
+                 patch("core.db.is_whitelisted", AsyncMock(return_value=False)), \
+                 patch("core.sys_utils.is_local_bot_process", AsyncMock(return_value=False)):
+                # 1. Legitimate bot SSH login + close are suppressed and port 35882 is recorded
+                await pve_auth.handle_auth_log_line(bot_login, 0, host_id="pve-router")
+                await pve_auth.handle_auth_log_line(bot_close, 0, host_id="pve-router")
+                auth_alerts.assert_not_awaited()
+                assert is_recent_bot_port(35882) is True
+
+                # 2. Matching HOST_CONN IN port 22 on PVE-Router is ignored as bot traffic
+                host_conn_bot = (
+                    "Dec 26 01:30:21 proxmox kernel: HOST_CONN: "
+                    "IN=vmbr0 OUT= SRC=192.168.1.5 DST=192.168.1.4 LEN=60 PROTO=TCP SPT=35882 DPT=22"
+                )
+                await traffic_watcher.handle_traffic_log_line(host_conn_bot, host_id="pve-router")
+                traffic_alerts.assert_not_awaited()
+
+                # 3. Wrong SSH key as bot from 192.168.1.5 still fires BOTH login & close alerts
+                sentinel_core_bridge.reset_auth_scope("pve-router:0")
+                await pve_auth.handle_auth_log_line(bad_key_login, 0, host_id="pve-router")
+                await pve_auth.handle_auth_log_line(bad_key_close, 0, host_id="pve-router")
+                assert auth_alerts.await_count == 2
+
+                # 4. Login as root from 192.168.1.5 still fires alert
+                await pve_auth.handle_auth_log_line(root_login, 0, host_id="pve-router")
+                assert auth_alerts.await_count == 3
+        finally:
+            pve_auth._suppressed_bot_ssh_sessions.clear()
+            pve_auth._alerted_ssh_sessions.clear()
+            pve_auth.recent_closed_events.clear()
+            recent_bot_ports.clear()
+            remote_ssh._KEY_FP_CACHE.clear()
+            proxmox_manager.sync_clients()
+
+
+@pytest.mark.asyncio
+async def test_logtailer_tracks_ssh_subprocess_socket_port():
+    """Verifies LogTailer._track_ssh_proc_ports registers ssh child TCP sockets into recent_bot_ports."""
+    from core.runtime_state import is_recent_bot_port, recent_bot_ports
+    from modules.proxmox.monitor.utils import LogTailer
+
+    recent_bot_ports.clear()
+    fake_proc = MagicMock()
+    fake_proc.pid = 424242
+    fake_proc.returncode = None
+
+    with patch("core.sys_utils.get_process_socket_inodes", return_value={"998877"}), \
+         patch("core.sys_utils.parse_tcp_file", return_value=[(60798, "192.168.1.4", 22, "998877")]):
+        await LogTailer._track_ssh_proc_ports(fake_proc)
+
+    assert is_recent_bot_port(60798) is True
+    recent_bot_ports.clear()

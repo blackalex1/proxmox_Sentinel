@@ -10,7 +10,7 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import asyncssh
 
-from core.config import settings
+from core.config import resolve_config_path, settings
 from core.runtime_state import recent_bot_ports, record_bot_port
 
 # Хранилище постоянных соединений: server_ip -> asyncssh.SSHClientConnection
@@ -18,6 +18,87 @@ _ssh_connections = {}
 _conn_lock = asyncio.Lock()
 _auth_cooldown_until = {}
 _AUTH_FAILURE_COOLDOWN_SEC = 30.0
+_KEY_FP_CACHE: Dict[Tuple[str, float], set[str]] = {}
+
+
+def normalize_ssh_fingerprint(fp: Optional[str]) -> str:
+    """Нормализует SSH-отпечаток ключа (убирает пробелы и хвостовой '=' у SHA256)."""
+    val = str(fp or "").strip()
+    if not val:
+        return ""
+    if val.upper().startswith("SHA256:"):
+        body = val.split(":", 1)[1].strip().rstrip("=")
+        return f"SHA256:{body}"
+    return val
+
+
+def get_ssh_key_fingerprints(key_path: Optional[str]) -> set[str]:
+    """Возвращает нормализованные SHA256/MD5-отпечатки настроенного SSH-ключа бота."""
+    raw = str(key_path or "").strip()
+    if not raw:
+        return set()
+    resolved = resolve_config_path(raw)
+    if not resolved or not os.path.isfile(resolved):
+        return set()
+
+    try:
+        mtime = float(os.path.getmtime(resolved))
+    except OSError:
+        mtime = 0.0
+
+    cache_key = (resolved, mtime)
+    cached = _KEY_FP_CACHE.get(cache_key)
+    if cached is not None:
+        return set(cached)
+
+    fps: set[str] = set()
+    try:
+        priv = asyncssh.read_private_key(resolved)
+        for hash_name in ("sha256", "md5"):
+            try:
+                fp = priv.get_fingerprint(hash_name)
+                if fp:
+                    fps.add(normalize_ssh_fingerprint(fp))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    pub_path = f"{resolved}.pub"
+    if os.path.isfile(pub_path):
+        try:
+            pub = asyncssh.read_public_key(pub_path)
+            for hash_name in ("sha256", "md5"):
+                try:
+                    fp = pub.get_fingerprint(hash_name)
+                    if fp:
+                        fps.add(normalize_ssh_fingerprint(fp))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    if fps:
+        if len(_KEY_FP_CACHE) > 128:
+            _KEY_FP_CACHE.clear()
+        _KEY_FP_CACHE[cache_key] = set(fps)
+    return fps
+
+
+def get_active_ssh_client_ports() -> set[int]:
+    """Возвращает локальные TCP-порты всех активных asyncssh-соединений бота."""
+    ports: set[int] = set()
+    for conn in list(_ssh_connections.values()):
+        try:
+            if conn and not conn.is_closed():
+                sock = conn.get_extra_info("socket")
+                if sock:
+                    sockname = sock.getsockname()
+                    if sockname and isinstance(sockname, tuple) and len(sockname) >= 2:
+                        ports.add(int(sockname[1]))
+        except Exception:
+            pass
+    return ports
 
 # Реестр недавних sudo -n команд самого бота для подавления ложных SUDO_EXEC алертов:
 # (match_kind, normalized_host, ssh_user, canonical_command) -> monotonic_expires_at

@@ -378,9 +378,13 @@ async def monitor_panel_2fa_logs():
             logging.error("2fa_monitor_failed_to_send_2fa_alert", e)
 
     err_streak = 0
+    tailer_failures: dict = {}
+    tailer_retry_after: dict = {}
+    backoff_steps = (30.0, 60.0, 120.0, 300.0)
     try:
         while True:
             try:
+                now_mono = time.monotonic()
                 panels = spectre_manager.iter_panel_items()
                 current_keys = set()
                 
@@ -393,10 +397,20 @@ async def monitor_panel_2fa_logs():
                     if p_key in active_tailers:
                         tailer = active_tailers[p_key]
                         if tailer.task and tailer.task.done():
-                            logging.warning(f"[2FA Monitor] Tailer task for {p_key} was terminated. Removing from active tailers to restart.")
+                            uptime = now_mono - float(getattr(tailer, "started_at", 0.0) or 0.0)
                             active_tailers.pop(p_key)
+                            if uptime < 5.0:
+                                streak = min(tailer_failures.get(p_key, 0) + 1, len(backoff_steps))
+                                tailer_failures[p_key] = streak
+                                delay = backoff_steps[streak - 1]
+                                tailer_retry_after[p_key] = now_mono + delay
+                                logging.warning(f"[2FA Monitor] Tailer task for {p_key} exited rapidly; backing off {int(delay)}s.")
+                            else:
+                                tailer_failures.pop(p_key, None)
+                                tailer_retry_after.pop(p_key, None)
+                                logging.warning(f"[2FA Monitor] Tailer task for {p_key} was terminated. Removing from active tailers to restart.")
                     
-                    if p_key not in active_tailers:
+                    if p_key not in active_tailers and now_mono >= tailer_retry_after.get(p_key, 0.0):
                         log_path = panel.env_path.replace(".env", "2fa.log")
                         
                         if panel.source_type == "lxc":

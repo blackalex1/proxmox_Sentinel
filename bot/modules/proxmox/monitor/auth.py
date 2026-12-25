@@ -1,14 +1,21 @@
 import asyncio
+import datetime
 import logging
 import os
 import re
-import datetime
 import shutil
 import time
 from collections import deque
 
 from core.config import settings
-from core.remote_ssh import build_ssh_tailer_cmd, get_ssh_base_cmd
+from core.remote_ssh import (
+    build_ssh_tailer_cmd,
+    get_active_ssh_client_ports,
+    get_ssh_base_cmd,
+    get_ssh_key_fingerprints,
+    normalize_ssh_fingerprint,
+)
+from core.runtime_state import is_recent_bot_port, record_bot_port
 from modules.proxmox.api import proxmox_manager
 from modules.proxmox.monitor.remote.watcher import is_ssh_port_open
 from .state import lxc_auth_history, lxc_name_cache, lxc_state_cache, auth_tailers
@@ -17,6 +24,109 @@ from core.messages.auth import get_auth_text
 
 # rolling-буфер для дедупликации закрытия SSH сессий: (state_key, key_type, value, timestamp)
 recent_closed_events = deque(maxlen=200)
+# Трекер подавленных SSH-сессий самого бота и сессий, по которым уже отправлен алерт:
+# (state_key, ip, port, user, expires_at)
+_suppressed_bot_ssh_sessions = deque(maxlen=500)
+_alerted_ssh_sessions = deque(maxlen=200)
+_BOT_SSH_SESSION_TTL = 86400.0
+_RAPID_TAILER_MIN_UPTIME_SEC = 5.0
+_TAILER_BACKOFF_STEPS = (30.0, 60.0, 120.0, 300.0)
+
+
+def _match_tracked_session(buf: deque, s_key, ip: str, port: int, user: str) -> bool:
+    now = time.monotonic()
+    for b_skey, b_ip, b_port, b_user, exp in list(buf):
+        if exp < now:
+            continue
+        if b_skey == s_key and b_ip == ip and b_user == user and (port == 0 or b_port == 0 or b_port == port):
+            return True
+    return False
+
+
+def _record_tracked_session(buf: deque, s_key, ip: str, port: int, user: str) -> None:
+    buf.append((s_key, ip, int(port or 0), user, time.monotonic() + _BOT_SSH_SESSION_TTL))
+
+
+async def _is_bot_pve_ssh_event(client, hid: str, vmid: int, s_key, host_ip: str, ssh_ip: str, event: dict) -> bool:
+    """
+    Проверяет, является ли SSH_LOGIN / SSH_LOGOUT на хосте PVE (vmid=0)
+    собственным подключением контроллер-бота.
+    """
+    if int(vmid) != 0:
+        return False
+    ev_type = event.get("type")
+    if ev_type not in ("SUCCESS", "CLOSE"):
+        return False
+
+    ip = str(event.get("ip") or "").strip()
+    user = str(event.get("user") or "").strip()
+    if not ip or ip == "WEB_GUI" or not user:
+        return False
+
+    try:
+        port = int(event.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+
+    from .traffic.watcher import _get_controller_host_ips
+    controller_ips = set(_get_controller_host_ips()) | {"127.0.0.1", "::1"}
+    if ip not in controller_ips:
+        return False
+
+    ssh_servers = []
+    if client and isinstance(getattr(client, "ssh_server", None), dict):
+        ssh_servers.append(client.ssh_server)
+    for cfg in settings.get_proxmox_hosts():
+        srv = cfg.get("ssh_server")
+        if isinstance(srv, dict) and srv not in ssh_servers:
+            srv_ip = settings._extract_ip_from_host(str(srv.get("ip") or ""))
+            if not (host_ip or ssh_ip) or srv_ip in (host_ip, ssh_ip):
+                ssh_servers.append(srv)
+
+    matching_srvs = [
+        srv for srv in ssh_servers
+        if str(srv.get("user") or "").strip() == user
+    ]
+    if not matching_srvs:
+        if ev_type == "SUCCESS":
+            _record_tracked_session(_alerted_ssh_sessions, s_key, ip, port, user)
+        return False
+
+    if ev_type == "CLOSE":
+        if _match_tracked_session(_alerted_ssh_sessions, s_key, ip, port, user):
+            return False
+        if _match_tracked_session(_suppressed_bot_ssh_sessions, s_key, ip, port, user):
+            return True
+        # Fallback на случай, если соединение открылось до перезапуска процесса бота
+        if port > 0 and (is_recent_bot_port(port) or port in get_active_ssh_client_ports()):
+            return True
+        return any(bool(get_ssh_key_fingerprints(srv.get("key"))) for srv in matching_srvs)
+
+    # ev_type == "SUCCESS" (SSH_LOGIN)
+    fp_norm = normalize_ssh_fingerprint(event.get("fingerprint"))
+    known_fps: set[str] = set()
+    for srv in matching_srvs:
+        known_fps.update(get_ssh_key_fingerprints(srv.get("key")))
+
+    verified = False
+    if fp_norm and known_fps:
+        verified = fp_norm in known_fps
+    else:
+        target_ip = ssh_ip or host_ip or next((str(s.get("ip") or "") for s in matching_srvs if s.get("ip")), "")
+        if port > 0 and (is_recent_bot_port(port) or port in get_active_ssh_client_ports()):
+            verified = True
+        elif port > 0 and target_ip:
+            from core.sys_utils import is_local_bot_process
+            verified = await is_local_bot_process(port, target_ip)
+
+    if verified:
+        if port > 0:
+            record_bot_port(port)
+        _record_tracked_session(_suppressed_bot_ssh_sessions, s_key, ip, port, user)
+        return True
+
+    _record_tracked_session(_alerted_ssh_sessions, s_key, ip, port, user)
+    return False
 
 def find_auth_log_path(vmid):
     """Определение пути к файлу логов авторизации контейнера на хосте (если они пишутся в файл)."""
@@ -132,6 +242,17 @@ async def handle_auth_log_line(line, vmid, host_id: str = "local", host_label: s
                     host_ip=host_ip,
                 )
         if event:
+            if await _is_bot_pve_ssh_event(client, hid, vmid, s_key, host_ip, ssh_ip, event):
+                logging.debug(
+                    "auth_monitor_ignoring_bot_ssh_event: host=%s type=%s user=%s ip=%s port=%s",
+                    hid,
+                    event.get("type"),
+                    event.get("user"),
+                    event.get("ip"),
+                    event.get("port"),
+                )
+                return
+
             if not msg:
                 lxc_auth_history[s_key].append(event)
                 if event.get('type') == 'FAILED':
@@ -218,15 +339,35 @@ async def monitor_lxc_auth():
     logging.info("lxc_and_host_authorization_tracking_service_started")
 
     err_streak = 0
+    tailer_failures: dict = {}
+    tailer_retry_after: dict = {}
+
+    def _can_start_tailer(key) -> bool:
+        return time.monotonic() >= tailer_retry_after.get(key, 0.0)
+
     try:
         while True:
             try:
+                now_mono = time.monotonic()
                 # Самолечение: если какой-либо тайлер завершил работу, удаляем его для автоперезапуска
                 for tailer_key in list(auth_tailers.keys()):
                     t = auth_tailers[tailer_key]
                     if t.task and t.task.done():
-                        logging.warning("auth_monitor_tailer_for_vmid_unexpectedly_terminated", tailer_key)
+                        uptime = now_mono - float(getattr(t, "started_at", 0.0) or 0.0)
                         auth_tailers.pop(tailer_key, None)
+                        if uptime < _RAPID_TAILER_MIN_UPTIME_SEC:
+                            streak = min(tailer_failures.get(tailer_key, 0) + 1, len(_TAILER_BACKOFF_STEPS))
+                            tailer_failures[tailer_key] = streak
+                            delay = _TAILER_BACKOFF_STEPS[streak - 1]
+                            tailer_retry_after[tailer_key] = now_mono + delay
+                            logging.warning(
+                                "auth_monitor_tailer_for_vmid_unexpectedly_terminated",
+                                f"{tailer_key} (backoff {int(delay)}s)",
+                            )
+                        else:
+                            tailer_failures.pop(tailer_key, None)
+                            tailer_retry_after.pop(tailer_key, None)
+                            logging.warning("auth_monitor_tailer_for_vmid_unexpectedly_terminated", tailer_key)
 
                 clients = proxmox_manager.iter_clients()
                 multi = len(clients) > 1
@@ -312,7 +453,7 @@ async def monitor_lxc_auth():
                         # 1. Удаленный хост PVE (vmid=0)
                         host_key = proxmox_manager.state_key(hid, 0)
                         desired_keys.add(host_key)
-                        if host_key not in auth_tailers and await _ensure_ssh_ready():
+                        if host_key not in auth_tailers and _can_start_tailer(host_key) and await _ensure_ssh_ready():
                             remote_host_sh = (
                                 "if [ -f /var/log/auth.log ]; then exec tail -n 0 -F /var/log/auth.log; "
                                 "elif [ -f /var/log/secure ]; then exec tail -n 0 -F /var/log/secure; "
@@ -335,7 +476,7 @@ async def monitor_lxc_auth():
 
                         pve_daemon_key = f"{hid}:pvedaemon"
                         desired_keys.add(pve_daemon_key)
-                        if pve_daemon_key not in auth_tailers and await _ensure_ssh_ready():
+                        if pve_daemon_key not in auth_tailers and _can_start_tailer(pve_daemon_key) and await _ensure_ssh_ready():
                             remote_pve_sh = (
                                 "if [ -f /var/log/auth.log ] || [ -f /var/log/secure ]; then "
                                 "if command -v stdbuf >/dev/null 2>&1; then exec stdbuf -oL journalctl -t pvedaemon -f -n 0; "
@@ -378,7 +519,7 @@ async def monitor_lxc_auth():
                                 continue
                             s_key = proxmox_manager.state_key(hid, vmid)
                             desired_keys.add(s_key)
-                            if s_key not in auth_tailers and await _ensure_ssh_ready():
+                            if s_key not in auth_tailers and _can_start_tailer(s_key) and await _ensure_ssh_ready():
                                 remote_lxc_sh = (
                                     f"if [ -f /var/lib/lxc/{vmid}/rootfs/var/log/auth.log ]; then "
                                     f"exec tail -n 0 -F /var/lib/lxc/{vmid}/rootfs/var/log/auth.log; "

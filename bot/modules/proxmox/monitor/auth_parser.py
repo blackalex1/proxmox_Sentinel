@@ -90,6 +90,7 @@ async def parse_auth_line(
             'type': 'SUCCESS',
             'user': user,
             'ip': ip,
+            'port': port,
             'pid': pid,
             'msg': get_auth_text("hist_ssh_login_port", auth_method=auth_method, port=port)
         }
@@ -155,6 +156,7 @@ async def parse_auth_line(
             'type': 'CLOSE',
             'user': user,
             'ip': ip,
+            'port': port,
             'pid': pid,
             'msg': (
                 get_auth_text("hist_ssh_close_port", port=port)
