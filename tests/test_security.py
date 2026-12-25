@@ -461,6 +461,167 @@ async def test_monitor_remote_server_launches_sudo_audit_task():
     assert "Sudo Audit" not in {name for _, name, _ in launched}
 
 
+def test_canonicalize_and_ttl_bot_sudo_commands(monkeypatch):
+    from core.remote_ssh import (
+        canonicalize_bot_sudo_command,
+        canonicalize_log_sudo_command,
+        clear_bot_sudo_commands,
+        format_tailer_remote_args,
+        is_bot_sudo_command,
+        record_bot_sudo_command,
+    )
+
+    clear_bot_sudo_commands()
+    bot_cmd = "sudo -n pct exec 102 -- cat /root/sentinel-panel/config/.env"
+    log_cmd = "/usr/sbin/pct exec 102 -- cat /root/sentinel-panel/config/.env"
+    assert canonicalize_bot_sudo_command(bot_cmd) == "pct exec 102 -- cat /root/sentinel-panel/config/.env"
+    assert canonicalize_log_sudo_command(log_cmd) == "pct exec 102 -- cat /root/sentinel-panel/config/.env"
+
+    remote_sh = "if [ -f /var/log/kern.log ]; then exec tail -n 0 -F /var/log/kern.log; fi"
+    server = {"ip": "213.176.77.170", "user": "bot"}
+    args = format_tailer_remote_args(server, ["sh", "-c", remote_sh])
+    assert args == [f"sudo -n sh -c '{remote_sh}'"]
+    assert is_bot_sudo_command("213.176.77.170", "bot", f"/usr/bin/sh -c {remote_sh}") is True
+    # Нестандартный бинарник (/tmp/sh) не должен маскироваться под системный sh
+    assert is_bot_sudo_command("213.176.77.170", "bot", f"/tmp/sh -c {remote_sh}") is False
+    # Отказ sudo всегда должен вызывать алерт даже для совпадающей команды
+    assert is_bot_sudo_command("213.176.77.170", "bot", f"/usr/bin/sh -c {remote_sh}", reason="not allowed") is False
+
+    fake_now = [1000.0]
+    monkeypatch.setattr("core.remote_ssh.time.monotonic", lambda: fake_now[0])
+    clear_bot_sudo_commands()
+    record_bot_sudo_command(server, "sudo -n id", ttl_sec=5.0)
+    assert is_bot_sudo_command("213.176.77.170", "bot", "/usr/bin/id") is True
+    fake_now[0] = 1006.0
+    assert is_bot_sudo_command("213.176.77.170", "bot", "/usr/bin/id") is False
+
+
+@pytest.mark.asyncio
+async def test_run_remote_ssh_cmd_suppresses_bot_sudo_on_pve_host():
+    from types import SimpleNamespace
+    from core.config import settings
+    from core.remote_ssh import clear_bot_sudo_commands, run_remote_ssh_cmd
+    from modules.proxmox.monitor.auth import handle_auth_log_line
+
+    clear_bot_sudo_commands()
+    ssh_server = {"ip": "router.proxmox.home", "port": 22, "user": "bot"}
+    mock_conn = MagicMock()
+    mock_conn.run = AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout=".env", stderr=""))
+
+    with patch("core.remote_ssh.get_ssh_connection", AsyncMock(return_value=mock_conn)):
+        ok, _, _ = await run_remote_ssh_cmd(
+            ssh_server,
+            ["pct", "exec", "102", "--", "cat", "/root/sentinel-panel/config/.env"],
+        )
+    assert ok is True
+
+    dummy_client = SimpleNamespace(
+        host_id="pve-router",
+        display_name="PVE-Router",
+        host="192.168.1.4:8006",
+        ssh_server=ssh_server,
+    )
+
+    with settings.override(alert_sudo_execute=True, sudo_ignore_users=[]):
+        with patch("modules.proxmox.monitor.auth.proxmox_manager") as mock_mgr, \
+             patch("modules.proxmox.monitor.auth.send_alert_to_admins", AsyncMock()) as mock_alert, \
+             patch("core.sentinel_core_bridge.parse_auth_line") as mock_parse:
+            mock_mgr.get_client.return_value = dummy_client
+
+            # 1) Собственная команда бота на PVE-Router (host != ssh_host) должна подавляться
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": "/usr/sbin/pct exec 102 -- cat /root/sentinel-panel/config/.env",
+                "reason": "",
+                "raw_line": "sudo: bot : USER=root ; COMMAND=/usr/sbin/pct exec 102 -- cat /root/sentinel-panel/config/.env",
+            }
+            await handle_auth_log_line("Dec 25 23:45:00 pve sudo: ...", vmid=0, host_id="pve-router")
+            mock_alert.assert_not_awaited()
+
+            # 2) Отказанная команда с тем же текстом должна слать алерт
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": "/usr/sbin/pct exec 102 -- cat /root/sentinel-panel/config/.env",
+                "reason": "command not allowed",
+                "raw_line": "sudo: bot : command not allowed",
+            }
+            await handle_auth_log_line("Dec 25 23:45:01 pve sudo: ...", vmid=0, host_id="pve-router")
+            assert mock_alert.await_count == 1
+
+            # 3) Несанкционированный sudo (bash) от того же пользователя bot должен слать алерт
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": "/bin/bash",
+                "reason": "",
+                "raw_line": "sudo: bot : USER=root ; COMMAND=/bin/bash",
+            }
+            await handle_auth_log_line("Dec 25 23:45:02 pve sudo: ...", vmid=0, host_id="pve-router")
+            assert mock_alert.await_count == 2
+
+            # 4) Внутри LXC (vmid=102) подавление host-команд не действует
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": "/usr/sbin/pct exec 102 -- cat /root/sentinel-panel/config/.env",
+                "reason": "",
+                "raw_line": "sudo: bot : USER=root ; COMMAND=/usr/sbin/pct exec 102 -- cat /root/sentinel-panel/config/.env",
+            }
+            await handle_auth_log_line("Dec 25 23:45:03 lxc sudo: ...", vmid=102, host_id="pve-router")
+            assert mock_alert.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_remote_vps_bot_sudo_suppressed_and_unauthorized_alerts():
+    from core.config import settings
+    from core.remote_ssh import clear_bot_sudo_commands, format_tailer_remote_args
+    from modules.proxmox.monitor.remote.auth import handle_remote_ssh_auth_line
+
+    clear_bot_sudo_commands()
+    server = {"ip": "213.176.77.170", "port": 22, "user": "bot"}
+    script = "if command -v journalctl >/dev/null 2>&1; then exec journalctl -t sudo -f -n 0; fi"
+    format_tailer_remote_args(server, ["sh", "-c", script])
+
+    with settings.override(alert_sudo_execute=True, sudo_ignore_users=[]):
+        with patch("modules.proxmox.monitor.remote.auth.send_alert_to_admins", AsyncMock()) as mock_alert, \
+             patch("core.sentinel_core_bridge.parse_auth_line") as mock_parse:
+            # 1) Собственный tailer на VPS подавляется
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": f"/usr/bin/sh -c {script}",
+                "reason": "",
+                "raw_line": f"sudo: bot : USER=root ; COMMAND=/usr/bin/sh -c {script}",
+            }
+            await handle_remote_ssh_auth_line("Dec 25 23:45:10 vps sudo: ...", server)
+            mock_alert.assert_not_awaited()
+
+            # 2) Неизвестная команда sudo id от bot на VPS вызывает алерт
+            mock_parse.return_value = {
+                "type": "SUDO_EXEC",
+                "user": "bot",
+                "run_as": "root",
+                "source_ip": "LOCAL",
+                "command": "/usr/bin/id",
+                "reason": "",
+                "raw_line": "sudo: bot : USER=root ; COMMAND=/usr/bin/id",
+            }
+            await handle_remote_ssh_auth_line("Dec 25 23:45:11 vps sudo: ...", server)
+            assert mock_alert.await_count == 1
+
+
 
 
 

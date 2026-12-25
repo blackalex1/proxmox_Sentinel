@@ -1,9 +1,13 @@
 import asyncio
+from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
+import os
 import re
 import shlex
 import time
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import asyncssh
 
 from core.config import settings
@@ -14,6 +18,205 @@ _ssh_connections = {}
 _conn_lock = asyncio.Lock()
 _auth_cooldown_until = {}
 _AUTH_FAILURE_COOLDOWN_SEC = 30.0
+
+# Реестр недавних sudo -n команд самого бота для подавления ложных SUDO_EXEC алертов:
+# (normalized_host, ssh_user, canonical_command) -> monotonic_expires_at
+_recent_bot_sudo: "OrderedDict[Tuple[str, str, str], float]" = OrderedDict()
+_MAX_TRACKED_SUDO_CMDS = 2000
+_sudo_host_context_var: ContextVar[Tuple[str, ...]] = ContextVar("_sudo_host_context_var", default=())
+_STD_BIN_PREFIXES = (
+    "/usr/local/sbin/",
+    "/usr/local/bin/",
+    "/usr/sbin/",
+    "/usr/bin/",
+    "/sbin/",
+    "/bin/",
+)
+
+
+def _normalize_sudo_host(host: Any) -> str:
+    raw = str(host or "").strip()
+    if not raw:
+        return ""
+    return settings._extract_ip_from_host(raw).strip().lower()
+
+
+def _normalize_sudo_binary(binary: str) -> str:
+    token = str(binary or "").strip().strip("'\"")
+    for prefix in _STD_BIN_PREFIXES:
+        if token.startswith(prefix):
+            return token[len(prefix):]
+    return token
+
+
+def canonicalize_bot_sudo_command(cmd: Union[str, Sequence[str]]) -> str:
+    """Нормализует команду, запускаемую ботом через sudo -n, к каноническому виду для сопоставления с auth-логами."""
+    if isinstance(cmd, (list, tuple)):
+        tokens = [str(part) for part in cmd if str(part) != ""]
+    else:
+        raw = str(cmd or "").strip()
+        if not raw:
+            return ""
+        try:
+            tokens = shlex.split(raw)
+        except ValueError:
+            tokens = raw.split()
+    if not tokens:
+        return ""
+    if os.path.basename(tokens[0].strip("'\"")) == "sudo":
+        tokens = tokens[1:]
+        while tokens and tokens[0] in ("-n", "--non-interactive"):
+            tokens = tokens[1:]
+    if not tokens:
+        return ""
+    tokens[0] = _normalize_sudo_binary(tokens[0])
+    return " ".join(" ".join(tokens).split())
+
+
+def canonicalize_log_sudo_command(log_command: str) -> str:
+    """Нормализует строку COMMAND= из sudo-лога к каноническому виду."""
+    raw = str(log_command or "").strip()
+    if not raw:
+        return ""
+    parts = raw.split(None, 1)
+    binary = _normalize_sudo_binary(parts[0])
+    if len(parts) == 1:
+        return binary
+    rest = " ".join(parts[1].split())
+    return f"{binary} {rest}" if rest else binary
+
+
+def _prune_bot_sudo_commands(now: float) -> None:
+    expired = [k for k, exp in _recent_bot_sudo.items() if exp < now]
+    for k in expired:
+        _recent_bot_sudo.pop(k, None)
+
+
+def record_bot_sudo_command(
+    server: Optional[Dict[str, Any]],
+    cmd: Union[str, Sequence[str]],
+    ttl_sec: float = 60.0,
+) -> None:
+    """Регистрирует sudo -n команду бота на (host, user) с ограниченным TTL для фильтрации self-SUDO алертов."""
+    if not isinstance(server, dict):
+        return
+    host = _normalize_sudo_host(server.get("ip") or server.get("ssh_host") or server.get("host"))
+    user = str(server.get("user") or "").strip()
+    canonical = canonicalize_bot_sudo_command(cmd)
+    if not host or not user or not canonical:
+        return
+
+    now = time.monotonic()
+    _prune_bot_sudo_commands(now)
+    expires_at = now + max(1.0, float(ttl_sec))
+    key = (host, user, canonical)
+    existing = _recent_bot_sudo.get(key)
+    if existing is None or expires_at > existing:
+        _recent_bot_sudo[key] = expires_at
+    _recent_bot_sudo.move_to_end(key)
+    while len(_recent_bot_sudo) > _MAX_TRACKED_SUDO_CMDS:
+        _recent_bot_sudo.popitem(last=False)
+
+
+def clear_bot_sudo_commands() -> None:
+    """Очищает кэш отслеживаемых sudo-команд бота (используется в тестах)."""
+    _recent_bot_sudo.clear()
+
+
+@contextmanager
+def sudo_host_context(hosts: Union[str, Iterable[str], None]):
+    """Передает дополнительные алиасы хоста (например, ssh_host) в парсер SUDO_EXEC без изменения его сигнатуры."""
+    extra: List[str] = []
+    if isinstance(hosts, str):
+        norm = _normalize_sudo_host(hosts)
+        if norm:
+            extra.append(norm)
+    elif hosts is not None:
+        for h in hosts:
+            norm = _normalize_sudo_host(h)
+            if norm and norm not in extra:
+                extra.append(norm)
+    if not extra:
+        yield
+        return
+    merged = tuple(dict.fromkeys((*_sudo_host_context_var.get(()), *extra)))
+    token = _sudo_host_context_var.set(merged)
+    try:
+        yield
+    finally:
+        _sudo_host_context_var.reset(token)
+
+
+def _collect_sudo_host_candidates(
+    hosts: Union[str, Iterable[str], None],
+    scope: Optional[str] = None,
+) -> List[str]:
+    candidates: List[str] = []
+
+    def _add(val: Any) -> None:
+        norm = _normalize_sudo_host(val)
+        if norm and norm not in candidates:
+            candidates.append(norm)
+
+    if isinstance(hosts, str):
+        _add(hosts)
+    elif hosts is not None:
+        for h in hosts:
+            _add(h)
+    for h in _sudo_host_context_var.get(()):
+        _add(h)
+
+    scope_hid = ""
+    if scope and ":" in str(scope):
+        scope_hid = str(scope).split(":", 1)[0].strip()
+
+    try:
+        pve_hosts = settings.get_proxmox_hosts()
+    except Exception:
+        pve_hosts = []
+
+    for entry in pve_hosts or ():
+        if not isinstance(entry, dict):
+            continue
+        entry_id = str(entry.get("id") or "").strip()
+        entry_host = _normalize_sudo_host(entry.get("host"))
+        entry_ssh_host = _normalize_sudo_host(entry.get("ssh_host"))
+        if (scope_hid and entry_id == scope_hid) or (
+            entry_host and entry_host in candidates
+        ) or (
+            entry_ssh_host and entry_ssh_host in candidates
+        ):
+            _add(entry_host)
+            _add(entry_ssh_host)
+
+    return candidates
+
+
+def is_bot_sudo_command(
+    hosts: Union[str, Iterable[str], None],
+    user: str,
+    log_command: str,
+    reason: str = "",
+    scope: Optional[str] = None,
+) -> bool:
+    """Возвращает True, если успешный SUDO_EXEC соответствует недавно запущенной sudo -n команде самого бота."""
+    if str(reason or "").strip():
+        return False
+    actor = str(user or "").strip()
+    canonical = canonicalize_log_sudo_command(log_command)
+    if not actor or not canonical:
+        return False
+    candidates = _collect_sudo_host_candidates(hosts, scope=scope)
+    if not candidates:
+        return False
+
+    now = time.monotonic()
+    _prune_bot_sudo_commands(now)
+    for host in candidates:
+        exp = _recent_bot_sudo.get((host, actor, canonical))
+        if exp is not None and exp >= now:
+            return True
+    return False
 
 _SHELL_META_RE = re.compile(r"[;&|><$`\n~(){}'\"*?\[\]]")
 _SHELL_KEYWORD_RE = re.compile(r"^(?:if|for|while|until|case|export|cd|exec|eval|\.)(?:\s|$)")
@@ -80,7 +283,10 @@ def format_tailer_remote_args(
     use_sudo = should_use_ssh_sudo(server)
     args = [str(a) for a in command_args]
     if use_sudo or (len(args) >= 3 and args[0] in ("sh", "bash") and args[1] == "-c"):
-        return [format_remote_command(args, use_sudo=use_sudo)]
+        formatted = format_remote_command(args, use_sudo=use_sudo)
+        if use_sudo:
+            record_bot_sudo_command(server, formatted, ttl_sec=120.0)
+        return [formatted]
     return args
 
 
@@ -178,6 +384,8 @@ async def run_remote_ssh_cmd(server, command_args, timeout: float = 30.0, use_su
     cmd_str = format_remote_command(command_args, use_sudo=effective_sudo)
     try:
         conn = await get_ssh_connection(server)
+        if effective_sudo:
+            record_bot_sudo_command(server, cmd_str, ttl_sec=60.0)
         result = await asyncio.wait_for(conn.run(cmd_str, check=False), timeout=timeout)
         return result.exit_status == 0, result.stdout.strip(), result.stderr.strip()
     except asyncssh.PermissionDenied as e:
@@ -194,6 +402,8 @@ async def run_remote_ssh_cmd(server, command_args, timeout: float = 30.0, use_su
                 del _ssh_connections[conn_key]
         try:
             conn = await get_ssh_connection(server)
+            if effective_sudo:
+                record_bot_sudo_command(server, cmd_str, ttl_sec=60.0)
             result = await asyncio.wait_for(conn.run(cmd_str, check=False), timeout=timeout)
             return result.exit_status == 0, result.stdout.strip(), result.stderr.strip()
         except Exception as e_retry:

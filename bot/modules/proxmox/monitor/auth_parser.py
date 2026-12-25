@@ -123,6 +123,16 @@ async def parse_auth_line(
             return None, None
         if settings.should_ignore_sudo_user(user):
             return None, None
+        if vmid in (0, "0", None):
+            from core.remote_ssh import is_bot_sudo_command
+            if is_bot_sudo_command(
+                host_ip,
+                user,
+                core_ev.get("command") or "",
+                reason=core_ev.get("reason") or "",
+                scope=scope,
+            ):
+                return None, None
         event = {
             'time': timestamp,
             'type': 'SUDO',

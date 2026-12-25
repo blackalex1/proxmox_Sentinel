@@ -84,10 +84,14 @@ async def handle_auth_log_line(line, vmid, host_id: str = "local", host_label: s
             effective_label = client.display_name
 
         host_ip = ""
+        ssh_ip = ""
         if client:
             raw_host = getattr(client, "ssh_host", None) or getattr(client, "host", "") or ""
             if raw_host:
                 host_ip = settings._extract_ip_from_host(str(raw_host))
+            raw_ssh_host = (getattr(client, "ssh_server", None) or {}).get("ip") or ""
+            if raw_ssh_host:
+                ssh_ip = settings._extract_ip_from_host(str(raw_ssh_host))
 
         default_name = (
             f"{get_auth_text('host_word')} {effective_label}" if (int(vmid) == 0 and effective_label)
@@ -105,26 +109,28 @@ async def handle_auth_log_line(line, vmid, host_id: str = "local", host_label: s
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         from .auth_parser import parse_auth_line
-        try:
-            event, msg = await parse_auth_line(
-                line,
-                vmid,
-                timestamp,
-                container_name,
-                host_label=effective_label,
-                host_ip=host_ip,
-                scope=f"{hid}:{vmid}",
-            )
-        except TypeError:
-            # Обратная совместимость с тестами, подменяющими parse_auth_line функцией без kwarg scope
-            event, msg = await parse_auth_line(
-                line,
-                vmid,
-                timestamp,
-                container_name,
-                host_label=effective_label,
-                host_ip=host_ip,
-            )
+        from core.remote_ssh import sudo_host_context
+        with sudo_host_context([h for h in (host_ip, ssh_ip) if h]):
+            try:
+                event, msg = await parse_auth_line(
+                    line,
+                    vmid,
+                    timestamp,
+                    container_name,
+                    host_label=effective_label,
+                    host_ip=host_ip,
+                    scope=f"{hid}:{vmid}",
+                )
+            except TypeError:
+                # Обратная совместимость с тестами, подменяющими parse_auth_line функцией без kwarg scope
+                event, msg = await parse_auth_line(
+                    line,
+                    vmid,
+                    timestamp,
+                    container_name,
+                    host_label=effective_label,
+                    host_ip=host_ip,
+                )
         if event:
             if not msg:
                 lxc_auth_history[s_key].append(event)

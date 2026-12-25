@@ -218,6 +218,14 @@ async def handle_remote_ssh_auth_line(line, server=None):
                 return
 
             server_ip = str(server.get("ip") or "unknown")
+            from modules.proxmox.monitor.remote.ssh import is_bot_sudo_command
+            if is_bot_sudo_command(
+                server_ip,
+                username,
+                str(event.get("command") or ""),
+                reason=str(event.get("reason") or ""),
+            ):
+                return
             clean_line = line.strip()
             if event.get("is_duplicate"):
                 return
