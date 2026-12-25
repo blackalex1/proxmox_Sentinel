@@ -27,6 +27,8 @@ lxc_alert_throttle = GoSyncedThrottleDict(("pve", "router"))    # (vmid, metric)
 # Rolling буфер для регистрации недавних исходящих портов самого бота (для мгновенного вайтлиста)
 recent_bot_ports = deque(maxlen=1000)
 _recent_bot_ports_lock = threading.Lock()
+# Кратковременный fallback-реестр недавних TCP-пингов без возврата local_port из старого бинарника: (host_or_ip, port) -> monotonic_expires_at
+_recent_bot_pings: dict[tuple[str, int], float] = {}
 
 
 def record_bot_port(port: int) -> None:
@@ -51,6 +53,52 @@ def is_recent_bot_port(port: int) -> bool:
         return False
     with _recent_bot_ports_lock:
         return p in recent_bot_ports
+
+
+def record_recent_bot_ping(host: str, port: int, ttl_sec: float = 2.5) -> None:
+    """Регистрирует кратковременную TCP-проверку доступности порта, если C-FFI не вернул local_port."""
+    clean_host = str(host or "").strip().lower()
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return
+    if not clean_host or p <= 0:
+        return
+
+    targets = {clean_host}
+    try:
+        import socket
+        for info in socket.getaddrinfo(clean_host, None):
+            if info and len(info) > 4 and info[4]:
+                targets.add(str(info[4][0]).split("%")[0].lower())
+    except OSError:
+        pass
+
+    now = time.monotonic()
+    exp = now + max(0.5, float(ttl_sec))
+    with _recent_bot_ports_lock:
+        for k in [k for k, v in _recent_bot_pings.items() if v < now]:
+            _recent_bot_pings.pop(k, None)
+        for t in targets:
+            _recent_bot_pings[(t, p)] = exp
+
+
+def is_recent_bot_ping(dst_ip: str, port: int) -> bool:
+    """Проверяет, был ли только что выполнен TCP-пинг бота на указанный IP:порт."""
+    clean_ip = str(dst_ip or "").strip().split("%")[0].lower()
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return False
+    if not clean_ip or p <= 0:
+        return False
+    now = time.monotonic()
+    with _recent_bot_ports_lock:
+        exp = _recent_bot_pings.get((clean_ip, p))
+        if exp is None or exp < now:
+            _recent_bot_pings.pop((clean_ip, p), None)
+            return False
+        return True
 
 # Реестр активных проверок прокси: (host, port) -> count
 active_proxy_checks = defaultdict(int)

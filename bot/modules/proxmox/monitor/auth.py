@@ -18,7 +18,7 @@ from core.remote_ssh import (
 from core.runtime_state import is_recent_bot_port, record_bot_port
 from modules.proxmox.api import proxmox_manager
 from modules.proxmox.monitor.remote.watcher import is_ssh_port_open
-from .state import lxc_auth_history, lxc_name_cache, lxc_state_cache, auth_tailers
+from .state import lxc_auth_history, lxc_name_cache, lxc_state_cache, auth_tailers, vm_type_cache
 from .utils import LogTailer, send_alert_to_admins
 from core.messages.auth import get_auth_text
 
@@ -353,7 +353,8 @@ async def monitor_lxc_auth():
                 for tailer_key in list(auth_tailers.keys()):
                     t = auth_tailers[tailer_key]
                     if t.task and t.task.done():
-                        uptime = now_mono - float(getattr(t, "started_at", 0.0) or 0.0)
+                        end_ts = float(getattr(t, "finished_at", 0.0) or 0.0) or now_mono
+                        uptime = end_ts - float(getattr(t, "started_at", 0.0) or 0.0)
                         auth_tailers.pop(tailer_key, None)
                         if uptime < _RAPID_TAILER_MIN_UPTIME_SEC:
                             streak = min(tailer_failures.get(tailer_key, 0) + 1, len(_TAILER_BACKOFF_STEPS))
@@ -405,6 +406,8 @@ async def monitor_lxc_auth():
                             for d in lxc_dirs:
                                 vmid = int(d)
                                 s_key = proxmox_manager.state_key(hid, vmid)
+                                if vm_type_cache.get(s_key, "lxc") != "lxc":
+                                    continue
                                 state = lxc_state_cache.get(s_key, "stopped")
                                 if state == "running":
                                     desired_keys.add(s_key)
@@ -495,11 +498,17 @@ async def monitor_lxc_auth():
                             auth_tailers[pve_daemon_key] = pve_tailer
                             await pve_tailer.start()
 
-                        # 2. Работающие LXC контейнеры на удаленном PVE
+                        # 2. Работающие LXC контейнеры на удаленном PVE (исключаем QEMU ВМ!)
                         remote_lxcs = {
                             k[1]: st
                             for k, st in list(lxc_state_cache.items())
-                            if isinstance(k, tuple) and len(k) == 2 and k[0] == hid and int(k[1]) != 0
+                            if (
+                                isinstance(k, tuple)
+                                and len(k) == 2
+                                and k[0] == hid
+                                and int(k[1]) != 0
+                                and vm_type_cache.get(k, "lxc") == "lxc"
+                            )
                         }
                         if not remote_lxcs and client.proxmox:
                             lxcs = await asyncio.to_thread(client.get_all_lxcs)
@@ -512,6 +521,7 @@ async def monitor_lxc_auth():
                                 vname = vm.get("name", "Unknown")
                                 lxc_name_cache[r_key] = f"[{client.display_name}] {vname}" if multi else vname
                                 lxc_state_cache[r_key] = vstate
+                                vm_type_cache[r_key] = "lxc"
                                 remote_lxcs[vid] = vstate
 
                         for vmid, state in remote_lxcs.items():

@@ -727,6 +727,13 @@ def ping_host(host: str, port: int = 443, timeout_ms: int = 3000) -> Dict[str, A
     try:
         res = _ffi_call_json("SentinelPing", host, int(port), int(timeout_ms))
         if isinstance(res, dict) and "success" in res:
+            from core.runtime_state import record_bot_port, record_recent_bot_ping
+
+            local_port = res.get("local_port")
+            if local_port:
+                record_bot_port(int(local_port))
+            else:
+                record_recent_bot_ping(host, int(port), ttl_sec=2.5)
             return res
     except Exception as e:
         logger.debug("FFI ping_host error: %s", e)

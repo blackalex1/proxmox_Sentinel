@@ -17,12 +17,14 @@ class LogTailer:
         self.running = False
         self.task = None
         self.started_at: float = 0.0
+        self.finished_at: float = 0.0
         self._background_tasks = set()
         self._callback_sem = asyncio.Semaphore(max(1, int(max_concurrent_tasks)))
 
     async def start(self):
         self.running = True
         self.started_at = time.monotonic()
+        self.finished_at = 0.0
         self.task = asyncio.create_task(self._run())
         logging.info("tailer_started_for_source", self.source)
 
@@ -44,12 +46,15 @@ class LogTailer:
         logging.info("tailer_stopped_for_source", self.source)
 
     async def _run(self):
-        if isinstance(self.source, list):
-            # Если передан список — запускаем как команду (стриминг stdout)
-            await self._run_command()
-        else:
-            # Если передана строка — работаем в режиме чтения файла
-            await self._run_file()
+        try:
+            if isinstance(self.source, list):
+                # Если передан список — запускаем как команду (стриминг stdout)
+                await self._run_command()
+            else:
+                # Если передана строка — работаем в режиме чтения файла
+                await self._run_file()
+        finally:
+            self.finished_at = time.monotonic()
 
     @staticmethod
     def _is_ssh_command_source(source: Any) -> bool:

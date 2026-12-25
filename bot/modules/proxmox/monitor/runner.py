@@ -397,7 +397,8 @@ async def monitor_panel_2fa_logs():
                     if p_key in active_tailers:
                         tailer = active_tailers[p_key]
                         if tailer.task and tailer.task.done():
-                            uptime = now_mono - float(getattr(tailer, "started_at", 0.0) or 0.0)
+                            end_ts = float(getattr(tailer, "finished_at", 0.0) or 0.0) or now_mono
+                            uptime = end_ts - float(getattr(tailer, "started_at", 0.0) or 0.0)
                             active_tailers.pop(p_key)
                             if uptime < 5.0:
                                 streak = min(tailer_failures.get(p_key, 0) + 1, len(backoff_steps))

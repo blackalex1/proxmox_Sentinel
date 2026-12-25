@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 import time
@@ -725,3 +726,105 @@ async def test_logtailer_tracks_ssh_subprocess_socket_port():
 
     assert is_recent_bot_port(60798) is True
     recent_bot_ports.clear()
+
+
+@pytest.mark.asyncio
+async def test_auth_monitor_skips_qemu_vms_and_ping_fallback_suppresses_ssh_probe():
+    """
+    Verifies monitor_lxc_auth never spawns `pct exec` tailers for QEMU VMs (100/101),
+    tracks LogTailer.finished_at accurately for backoff, and suppresses HOST_CONN :22 probes
+    from ping_host (both with local_port and old-binary ping fallback).
+    """
+    from core import runtime_state, sentinel_core_bridge
+    from modules.proxmox.monitor import auth as pve_auth
+    from modules.proxmox.monitor.state import auth_tailers, lxc_state_cache, vm_type_cache
+    from modules.proxmox.monitor.traffic import watcher as traffic_watcher
+    from modules.proxmox.monitor.utils import LogTailer
+
+    with settings.override(proxmox_hosts_json=_complex_hosts_json(), proxmox_host="192.168.1.5:8006"):
+        proxmox_manager.sync_clients()
+        orig_states = dict(lxc_state_cache)
+        orig_types = dict(vm_type_cache)
+        orig_tailers = dict(auth_tailers)
+        try:
+            lxc_state_cache.clear()
+            vm_type_cache.clear()
+            auth_tailers.clear()
+            runtime_state.recent_bot_ports.clear()
+            runtime_state._recent_bot_pings.clear()
+
+            # Simulate resources.py populating QEMU 100/101 + LXC 102 on pve-router
+            k100 = proxmox_manager.state_key("pve-router", 100)
+            k101 = proxmox_manager.state_key("pve-router", 101)
+            k102 = proxmox_manager.state_key("pve-router", 102)
+            lxc_state_cache[k100] = "running"
+            lxc_state_cache[k101] = "running"
+            lxc_state_cache[k102] = "running"
+            vm_type_cache[k100] = "qemu"
+            vm_type_cache[k101] = "qemu"
+            vm_type_cache[k102] = "lxc"
+
+            started_sources = []
+
+            class FakeTailer:
+                def __init__(self, source, callback, vmid, host_id="local", host_label=None):
+                    self.source = source
+                    self.vmid = vmid
+                    self.host_id = host_id
+                    self.started_at = 0.0
+                    self.finished_at = 0.0
+                    self.task = MagicMock()
+                    self.task.done.return_value = False
+
+                async def start(self):
+                    started_sources.append((self.host_id, self.vmid, self.source))
+
+                async def stop(self):
+                    pass
+
+            with patch.object(pve_auth, "LogTailer", FakeTailer), \
+                 patch.object(pve_auth, "is_ssh_port_open", AsyncMock(return_value=True)), \
+                 patch("modules.proxmox.monitor.auth.os.path.exists", return_value=False), \
+                 patch("modules.proxmox.monitor.auth.asyncio.sleep", side_effect=asyncio.CancelledError):
+                with pytest.raises(asyncio.CancelledError):
+                    await pve_auth.monitor_lxc_auth()
+
+            # Must NOT start tailers for QEMU 100 or 101; only LXC 102 (plus host 0 & pvedaemon)
+            router_vmids_started = {vmid for hid, vmid, _ in started_sources if hid == "pve-router"}
+            assert 100 not in router_vmids_started
+            assert 101 not in router_vmids_started
+            assert 102 in router_vmids_started
+
+            # Test LogTailer finished_at recording on rapid failure
+            lt = LogTailer(["nonexistent_binary_for_test"], AsyncMock())
+            await lt.start()
+            await lt.task
+            assert lt.finished_at >= lt.started_at
+            assert (lt.finished_at - lt.started_at) < 5.0
+
+            # Test ping_host -> _is_local_bot_traffic suppression (even without local_port in old .so)
+            remote_client = proxmox_manager.get_client("pve-router")
+            with patch("core.sentinel_core_bridge._ffi_call_json", return_value={"success": True, "latencyMs": 1.2}), \
+                 patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("192.168.1.4", 0))]), \
+                 patch.object(traffic_watcher, "_resolve_host_ips_cached", lambda h: {"192.168.1.4"} if "router.proxmox.home" in str(h) else {"192.168.1.5"}), \
+                 patch("core.sys_utils.get_local_machine_ips", return_value={"127.0.0.1", "192.168.1.5"}), \
+                 patch("core.sys_utils.is_local_bot_process", AsyncMock(return_value=False)):
+                res = sentinel_core_bridge.ping_host("router.proxmox.home", 22, 1500)
+                assert res["success"] is True
+                assert await traffic_watcher._is_local_bot_traffic(
+                    remote_client, "pve-router", 0, "IN", "192.168.1.5", "192.168.1.4", 49123, 22
+                ) is True
+                # Unrelated port 8006 on 192.168.1.4 must NOT be exempted by a port 22 ping
+                assert await traffic_watcher._is_local_bot_traffic(
+                    remote_client, "pve-router", 0, "IN", "192.168.1.5", "192.168.1.4", 49124, 8006
+                ) is False
+        finally:
+            lxc_state_cache.clear()
+            lxc_state_cache.update(orig_states)
+            vm_type_cache.clear()
+            vm_type_cache.update(orig_types)
+            auth_tailers.clear()
+            auth_tailers.update(orig_tailers)
+            runtime_state.recent_bot_ports.clear()
+            runtime_state._recent_bot_pings.clear()
+            proxmox_manager.sync_clients()

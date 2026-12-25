@@ -251,8 +251,13 @@ async def _is_local_bot_traffic(client, hid: str, vmid: int, direction: str, src
     except Exception as e:
         logging.error("error_checking_local_bot_process_in_watcher", e)
 
-    # Короткая задержка для гонки между приходом удалённого HOST_CONN и записью порта LogTailer/SSH-авторизацией
+    # Короткая задержка для гонки между приходом удалённого HOST_CONN и записью порта LogTailer/SSH-авторизацией,
+    # а также fallback на недавний TCP ping_host со старым бинарником без возврата local_port.
     if not is_local_target_host and int(vmid) == 0 and direction == 'IN' and _is_managed_infra_endpoint(dst, dpt):
+        from core.runtime_state import is_recent_bot_ping
+        if is_recent_bot_ping(dst, dpt):
+            logging.debug("traffic_monitor_match_found_for_router_ssh_host", dst, dpt)
+            return True
         await asyncio.sleep(0.05)
         if is_recent_bot_port(spt):
             logging.debug("traffic_monitor_port_found_in_recent_bot_ports", spt)
