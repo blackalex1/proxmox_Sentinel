@@ -6,9 +6,12 @@ import os
 import platform
 import queue
 import re
+import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Dict, Optional
@@ -47,6 +50,47 @@ def _set_pdeathsig():
             pass
 
 
+def _pick_free_port_pair(preferred: int = 10828) -> int:
+    """Находит пару свободных локальных TCP-портов (port для SOCKS5, port+1 для HTTP)."""
+    for base in (preferred, preferred + 10, preferred + 20):
+        s1 = s2 = None
+        try:
+            s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s1.bind(("127.0.0.1", base))
+            s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s2.bind(("127.0.0.1", base + 1))
+            return base
+        except OSError:
+            pass
+        finally:
+            for s in (s1, s2):
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+
+    for _ in range(16):
+        s1 = s2 = None
+        try:
+            s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s1.bind(("127.0.0.1", 0))
+            base = int(s1.getsockname()[1])
+            s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s2.bind(("127.0.0.1", base + 1))
+            return base
+        except OSError:
+            pass
+        finally:
+            for s in (s1, s2):
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+    return preferred
+
+
 class NetworkManager:
     """Manages VPN rotator tunnels and HTTP/SOCKS5 proxy settings for Sentinel components."""
 
@@ -68,6 +112,7 @@ class NetworkManager:
         self.use_rotator: bool = True if not (no_proxy or proxy_arg) else False
         self.use_env_proxy: bool = False
         self.rotator_proc: Optional[subprocess.Popen] = None
+        self._rotator_work_dir: Optional[str] = None
         self.active_proxy_url: Optional[str] = None
 
         import atexit
@@ -338,13 +383,16 @@ class NetworkManager:
             log_info("Запуск Go Sentinel Proxy Rotator для поиска рабочего VPN из списков...")
 
         self.cleanup()
+        self._rotator_work_dir = tempfile.mkdtemp(prefix="sentinel_updater_rotator_")
+        rotator_port = _pick_free_port_pair(10828)
 
         cmd = [
             cli_bin, "rotator",
             "--bin-dir", bin_dir,
             "--cache-file", cache_file,
-            "--port", "10818",
-            "--target-host", "cp.cloudflare.com",
+            "--work-dir", self._rotator_work_dir,
+            "--port", str(rotator_port),
+            "--target-host", "objects.githubusercontent.com",
             "--daemon",
         ]
         if self.allow_env and self.configured_vpn_node:
@@ -394,13 +442,13 @@ class NetworkManager:
                 line = line_queue.get(timeout=remaining)
             except queue.Empty:
                 if self.rotator_proc.poll() is not None:
-                    log_warn("Процесс ротатора завершился до установления соединения. Продолжение через зеркала...")
+                    log_warn("Процесс ротатора завершился до установления соединения. Продолжаем напрямую через CDN-зеркала GitHub.")
                     self.cleanup()
                     return None
                 continue
 
             if line is None:
-                log_warn("Процесс ротатора закрыл поток вывода до установления соединения.")
+                log_warn("Не удалось поднять локальный VPN-туннель — продолжаем напрямую через CDN-зеркала GitHub.")
                 self.cleanup()
                 return None
 
@@ -419,7 +467,7 @@ class NetworkManager:
             elif line_str:
                 print(f"    {DARK_GRAY}{line_str}{RESET}", flush=True)
 
-        log_warn("Превышено время ожидания ответа от VPN-нод. Продолжение через зеркала...")
+        log_warn("Превышено время ожидания ответа от VPN-нод. Продолжаем напрямую через CDN-зеркала GitHub.")
         self.cleanup()
         return None
 
@@ -452,3 +500,7 @@ class NetworkManager:
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
+        work_dir = getattr(self, "_rotator_work_dir", None)
+        if work_dir:
+            self._rotator_work_dir = None
+            shutil.rmtree(work_dir, ignore_errors=True)
