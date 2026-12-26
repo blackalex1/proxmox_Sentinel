@@ -3,6 +3,7 @@ import os
 import glob
 import html
 import logging
+from typing import Optional
 from aiogram import Router, types, F
 from aiogram.types import CallbackQuery
 from aiogram.fsm.context import FSMContext
@@ -10,13 +11,17 @@ from aiogram.fsm.state import State, StatesGroup
 
 from core.config import settings
 from core.runtime_state import get_ansible_reboot_session
-from core.sender import edit_rich_message, safe_callback_answer, safe_edit_text
+from core.sender import edit_rich_message, safe_callback_answer, safe_edit_text, send_rich_message
 from core.task_registry import spawn_background_task
 from modules.ansible.keyboards import (
+    build_ansible_host_select_rich_message,
     build_ansible_reboot_rich_message,
     get_ansible_dynamic_host_keyboard,
     get_ansible_main_keyboard,
     get_ansible_reboot_keyboard,
+    get_ansible_select_all_targets,
+    load_ansible_host_inventory,
+    resolve_ansible_toggle_target,
 )
 from modules.ansible.inventory import generate_ansible_hosts_ini
 from modules.ansible.executor import execute_ansible_playbook, run_reboot_hosts_for_session
@@ -62,6 +67,88 @@ async def process_ansible_main(callback: CallbackQuery, state: FSMContext):
     )
     await callback.answer()
 
+async def _render_host_selection(
+    message: Optional[types.Message],
+    state: FSMContext,
+    *,
+    filename: str,
+    selected_hosts: list[str],
+    page: int = 0,
+    inventory: Optional[dict] = None,
+    host_to_ip: Optional[dict[str, str]] = None,
+) -> None:
+    """Отрисовывает экран выбора серверов/групп для плейбука (Rich UI с фолбэком на inline-кнопки)."""
+    if not message:
+        return
+
+    if inventory is None or host_to_ip is None:
+        loaded_inv, loaded_ips = await asyncio.to_thread(load_ansible_host_inventory, False)
+        if inventory is None:
+            inventory = loaded_inv
+        if host_to_ip is None:
+            host_to_ip = loaded_ips
+
+    data = await state.get_data()
+    use_rich = data.get("use_rich_host_selector")
+
+    if use_rich is not False:
+        rich_msg = build_ansible_host_select_rich_message(
+            filename,
+            selected_hosts,
+            refresh_inventory=False,
+            page=page,
+            inventory=inventory,
+            host_to_ip=host_to_ip,
+        )
+        if rich_msg is not None:
+            has_non_text_media = bool(
+                getattr(message, "document", None)
+                or getattr(message, "photo", None)
+                or getattr(message, "video", None)
+            )
+            try:
+                if has_non_text_media:
+                    try:
+                        await message.delete()
+                    except Exception:
+                        pass
+                    await send_rich_message(message.chat.id, rich_msg)
+                else:
+                    try:
+                        await edit_rich_message(message.chat.id, message.message_id, rich_msg)
+                    except Exception as edit_err:
+                        if "there is no text in the message to edit" in str(edit_err).lower():
+                            try:
+                                await message.delete()
+                            except Exception:
+                                pass
+                            await send_rich_message(message.chat.id, rich_msg)
+                        else:
+                            raise
+                if use_rich is not True:
+                    await state.update_data(use_rich_host_selector=True)
+                return
+            except Exception as rich_err:
+                if "message is not modified" in str(rich_err).lower():
+                    return
+                logging.warning("Rich host selector delivery failed, falling back to inline markup: %s", rich_err)
+                await state.update_data(use_rich_host_selector=False)
+
+    ask_msg = get_ansible_ask_host_text(filename, selected_hosts=selected_hosts)
+    host_kb = get_ansible_dynamic_host_keyboard(
+        selected_hosts,
+        refresh_inventory=False,
+        page=page,
+        inventory=inventory,
+    )
+    await safe_edit_text(
+        message,
+        ask_msg,
+        reply_markup=host_kb,
+        recreate_on_no_text=True,
+    )
+
+
 @router.callback_query(F.data.startswith("ansible_run_"), F.data != "ansible_run_selected")
 async def ask_for_host(callback: CallbackQuery, state: FSMContext):
     clean_name = callback.data.removeprefix("ansible_run_")
@@ -71,67 +158,166 @@ async def ask_for_host(callback: CallbackQuery, state: FSMContext):
     playbook_path = next((f for f in files if os.path.basename(f)[:50] == clean_name and os.path.basename(f) != "reboot_server.yml"), None)
 
     if not playbook_path or not os.path.exists(playbook_path):
-        await callback.answer(get_ansible_text("playbook_not_found"), show_alert=True)
+        await safe_callback_answer(callback, get_ansible_text("playbook_not_found"), show_alert=True)
         return
 
     real_filename = os.path.basename(playbook_path)
 
-    # Сохраняем путь в FSM и сбрасываем выбранные хосты
-    await state.update_data(playbook_path=playbook_path, real_filename=real_filename, selected_hosts=[])
+    await state.update_data(
+        playbook_path=playbook_path,
+        real_filename=real_filename,
+        selected_hosts=[],
+        host_page=0,
+        use_rich_host_selector=None,
+    )
     await state.set_state(AnsibleState.waiting_for_host)
 
-    ask_msg = get_ansible_ask_host_text(real_filename)
-    await asyncio.to_thread(generate_ansible_hosts_ini, playbooks_dir)
-    host_kb = get_ansible_dynamic_host_keyboard([], refresh_inventory=False)
-    await safe_edit_text(
+    inventory, host_to_ip = await asyncio.to_thread(load_ansible_host_inventory, True, playbooks_dir)
+    await _render_host_selection(
         callback.message,
-        ask_msg,
-        reply_markup=host_kb,
-        recreate_on_no_text=True,
+        state,
+        filename=real_filename,
+        selected_hosts=[],
+        page=0,
+        inventory=inventory,
+        host_to_ip=host_to_ip,
     )
-
-
+    await safe_callback_answer(callback)
 
 
 @router.callback_query(AnsibleState.waiting_for_host, F.data == "ansible_do_all")
 async def process_ansible_all(callback: CallbackQuery, state: FSMContext):
     await execute_ansible_playbook(callback, state, limit_host=None)
 
+
 @router.callback_query(AnsibleState.waiting_for_host, F.data.startswith("ansible_toggle_h:"))
 async def process_ansible_toggle_host(callback: CallbackQuery, state: FSMContext):
-    target = callback.data.removeprefix("ansible_toggle_h:")
+    token = callback.data.removeprefix("ansible_toggle_h:")
     data = await state.get_data()
-    selected_hosts = data.get("selected_hosts", [])
-    
+    selected_hosts = list(data.get("selected_hosts", []))
+    page = int(data.get("host_page", 0) or 0)
+    filename = data.get("real_filename", "")
+
+    inventory, host_to_ip = await asyncio.to_thread(load_ansible_host_inventory, False)
+    target = resolve_ansible_toggle_target(token, inventory)
+
     if target in selected_hosts:
         selected_hosts.remove(target)
     else:
         selected_hosts.append(target)
-        
+
     await state.update_data(selected_hosts=selected_hosts)
-    
-    # Обновляем клавиатуру
-    from modules.ansible.keyboards import get_ansible_dynamic_host_keyboard
     try:
-        await callback.message.edit_reply_markup(
-            reply_markup=get_ansible_dynamic_host_keyboard(selected_hosts, refresh_inventory=False)
+        await _render_host_selection(
+            callback.message,
+            state,
+            filename=filename,
+            selected_hosts=selected_hosts,
+            page=page,
+            inventory=inventory,
+            host_to_ip=host_to_ip,
         )
     except Exception as e:
         logging.error(f"Error updating host selection keyboard: {e}")
     finally:
-        try:
-            await callback.answer()
-        except Exception:
-            pass
+        await safe_callback_answer(callback)
+
+
+@router.callback_query(AnsibleState.waiting_for_host, F.data == "ansible_select_all")
+async def process_ansible_select_all(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    page = int(data.get("host_page", 0) or 0)
+    filename = data.get("real_filename", "")
+
+    inventory, host_to_ip = await asyncio.to_thread(load_ansible_host_inventory, False)
+    selected_hosts = get_ansible_select_all_targets(inventory)
+    await state.update_data(selected_hosts=selected_hosts)
+
+    await _render_host_selection(
+        callback.message,
+        state,
+        filename=filename,
+        selected_hosts=selected_hosts,
+        page=page,
+        inventory=inventory,
+        host_to_ip=host_to_ip,
+    )
+    await safe_callback_answer(callback, get_ansible_text("toast_all_selected", count=len(selected_hosts)))
+
+
+@router.callback_query(AnsibleState.waiting_for_host, F.data == "ansible_clear_sel")
+async def process_ansible_clear_sel(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    page = int(data.get("host_page", 0) or 0)
+    filename = data.get("real_filename", "")
+
+    await state.update_data(selected_hosts=[])
+    await _render_host_selection(
+        callback.message,
+        state,
+        filename=filename,
+        selected_hosts=[],
+        page=page,
+    )
+    await safe_callback_answer(callback, get_ansible_text("toast_selection_cleared"))
+
+
+@router.callback_query(AnsibleState.waiting_for_host, F.data.startswith("ansible_host_page:"))
+async def process_ansible_host_page(callback: CallbackQuery, state: FSMContext):
+    raw_page = callback.data.removeprefix("ansible_host_page:")
+    try:
+        page = max(0, int(raw_page))
+    except ValueError:
+        page = 0
+
+    data = await state.get_data()
+    selected_hosts = list(data.get("selected_hosts", []))
+    filename = data.get("real_filename", "")
+    await state.update_data(host_page=page)
+
+    await _render_host_selection(
+        callback.message,
+        state,
+        filename=filename,
+        selected_hosts=selected_hosts,
+        page=page,
+    )
+    await safe_callback_answer(callback)
+
+
+@router.callback_query(AnsibleState.waiting_for_host, F.data == "ansible_refresh_hosts")
+async def process_ansible_refresh_hosts(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    selected_hosts = list(data.get("selected_hosts", []))
+    page = int(data.get("host_page", 0) or 0)
+    filename = data.get("real_filename", "")
+    playbooks_dir = settings.get_ansible_playbooks_dir()
+
+    inventory, host_to_ip = await asyncio.to_thread(load_ansible_host_inventory, True, playbooks_dir)
+    valid_targets = set(inventory.get("hosts") or []) | set((inventory.get("groups") or {}).keys())
+    selected_hosts = [h for h in selected_hosts if h in valid_targets]
+    await state.update_data(selected_hosts=selected_hosts)
+
+    await _render_host_selection(
+        callback.message,
+        state,
+        filename=filename,
+        selected_hosts=selected_hosts,
+        page=page,
+        inventory=inventory,
+        host_to_ip=host_to_ip,
+    )
+    await safe_callback_answer(callback, get_ansible_text("toast_targets_refreshed"))
+
 
 @router.callback_query(AnsibleState.waiting_for_host, F.data == "ansible_run_selected")
 async def process_ansible_run_selected(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     selected_hosts = data.get("selected_hosts", [])
     if not selected_hosts:
-        await callback.answer(get_ansible_text("no_hosts_selected"), show_alert=True)
+        await safe_callback_answer(callback, get_ansible_text("no_hosts_selected"), show_alert=True)
         return
-        
+
     limit_host = ",".join(selected_hosts)
     await execute_ansible_playbook(callback, state, limit_host=limit_host)
 

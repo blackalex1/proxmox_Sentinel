@@ -4,7 +4,7 @@
 """
 
 import html
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 from core.messages.i18n import _
 
 
@@ -142,8 +142,36 @@ def get_ansible_playbooks_menu_text() -> str:
     return _("ansible", "playbooks_menu")
 
 
-def get_ansible_ask_host_text(filename: str) -> str:
-    return _("ansible", "ask_host", filename=html.escape(filename))
+def get_ansible_selected_targets_summary_text(
+    selected_hosts: Optional[Sequence[str]] = None,
+    max_preview: int = 8,
+) -> str:
+    """Возвращает HTML-строку сводки по выбранным целям запуска плейбука."""
+    if not selected_hosts:
+        return _("ansible", "ask_host_selected_none")
+    items = [selected_hosts] if isinstance(selected_hosts, str) else [str(h) for h in selected_hosts if h]
+    if not items:
+        return _("ansible", "ask_host_selected_none")
+    shown = [f"<code>{html.escape(h)}</code>" for h in items[:max_preview]]
+    targets_html = ", ".join(shown)
+    if len(items) > max_preview:
+        targets_html += f" <i>(+{len(items) - max_preview})</i>"
+    return _("ansible", "ask_host_selected_list", count=len(items), targets=targets_html)
+
+
+def get_ansible_host_rich_heading_text(filename: str) -> str:
+    """Возвращает заголовок Rich-карточки выбора серверов для запуска плейбука."""
+    return _("ansible", "rich_ask_host_heading", filename=html.escape(filename or ""))
+
+
+def get_ansible_ask_host_text(
+    filename: str,
+    selected_hosts: Optional[Sequence[str]] = None,
+) -> str:
+    base = _("ansible", "ask_host", filename=html.escape(filename))
+    if selected_hosts is None:
+        return base
+    return f"{base}\n\n{get_ansible_selected_targets_summary_text(selected_hosts)}"
 
 
 def get_ansible_setup_loading_text() -> str:

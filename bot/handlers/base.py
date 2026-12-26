@@ -1,6 +1,8 @@
 import logging
+from typing import Optional
 from aiogram import Router, types, F
 from aiogram.filters.command import Command
+from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
 
 from core.messages.keyboards import (
@@ -93,8 +95,10 @@ async def btn_help(message: types.Message):
 
 
 @router.callback_query(F.data == "main_menu")
-async def process_main_menu(callback: CallbackQuery):
+async def process_main_menu(callback: CallbackQuery, state: Optional[FSMContext] = None):
     try:
+        if state is not None:
+            await state.clear()
         if callback.message:
             await _edit_main_menu_panel(callback.message.chat.id, callback.message.message_id)
     except Exception as e:
