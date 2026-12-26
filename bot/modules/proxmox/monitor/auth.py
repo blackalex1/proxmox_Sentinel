@@ -15,7 +15,12 @@ from core.remote_ssh import (
     get_ssh_key_fingerprints,
     normalize_ssh_fingerprint,
 )
-from core.runtime_state import is_recent_bot_port, record_bot_port
+from core.runtime_state import (
+    has_active_or_recent_ansible_run,
+    is_ansible_target_active,
+    is_recent_bot_port,
+    record_bot_port,
+)
 from modules.proxmox.api import proxmox_manager
 from modules.proxmox.monitor.remote.watcher import is_ssh_port_open
 from .state import lxc_auth_history, lxc_name_cache, lxc_state_cache, auth_tailers, vm_type_cache
@@ -33,99 +38,172 @@ _RAPID_TAILER_MIN_UPTIME_SEC = 5.0
 _TAILER_BACKOFF_STEPS = (30.0, 60.0, 120.0, 300.0)
 
 
-def _match_tracked_session(buf: deque, s_key, ip: str, port: int, user: str) -> bool:
+def _match_tracked_session(buf: deque, s_key, ip: str, port: int, user: str, pid: int = 0) -> bool:
     now = time.monotonic()
+    pid_tag = f"__pid__:{int(pid)}" if pid else ""
     for b_skey, b_ip, b_port, b_user, exp in list(buf):
         if exp < now:
             continue
-        if b_skey == s_key and b_ip == ip and b_user == user and (port == 0 or b_port == 0 or b_port == port):
+        if b_skey != s_key or b_user != user:
+            continue
+        if pid_tag and b_ip == pid_tag:
+            return True
+        if ip and b_ip == ip and (port == 0 or b_port == 0 or b_port == port):
             return True
     return False
 
 
-def _record_tracked_session(buf: deque, s_key, ip: str, port: int, user: str) -> None:
-    buf.append((s_key, ip, int(port or 0), user, time.monotonic() + _BOT_SSH_SESSION_TTL))
+def _record_tracked_session(buf: deque, s_key, ip: str, port: int, user: str, pid: int = 0) -> None:
+    exp = time.monotonic() + _BOT_SSH_SESSION_TTL
+    if ip:
+        buf.append((s_key, ip, int(port or 0), user, exp))
+    if pid:
+        buf.append((s_key, f"__pid__:{int(pid)}", 0, user, exp))
 
 
-async def _is_bot_pve_ssh_event(client, hid: str, vmid: int, s_key, host_ip: str, ssh_ip: str, event: dict) -> bool:
+async def _is_bot_pve_ssh_event(
+    client,
+    hid: str,
+    vmid: int,
+    s_key,
+    host_ip: str,
+    ssh_ip: str,
+    event: dict,
+    container_name: str = "",
+) -> bool:
     """
-    Проверяет, является ли SSH_LOGIN / SSH_LOGOUT на хосте PVE (vmid=0)
-    собственным подключением контроллер-бота.
+    Проверяет, является ли SSH_LOGIN / SSH_LOGOUT на хосте PVE (vmid=0) или в LXC (vmid!=0)
+    собственным подключением контроллер-бота (мониторинг или активный запуск Ansible).
     """
-    if int(vmid) != 0:
-        return False
     ev_type = event.get("type")
     if ev_type not in ("SUCCESS", "CLOSE"):
         return False
 
     ip = str(event.get("ip") or "").strip()
     user = str(event.get("user") or "").strip()
-    if not ip or ip == "WEB_GUI" or not user:
+    if ip == "WEB_GUI" or not user:
         return False
 
     try:
         port = int(event.get("port") or 0)
     except (TypeError, ValueError):
         port = 0
+    try:
+        pid = int(event.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+
+    is_host = int(vmid) == 0
+    playbooks_dir = settings.get_ansible_playbooks_dir()
+    from modules.ansible.handlers.setup_common import get_ansible_ssh_context, resolve_lxc_ansible_ip
+    ansible_users, ansible_key_fps = get_ansible_ssh_context(playbooks_dir)
+    is_ansible_user = user in ansible_users and user != "root"
+
+    target_name = container_name or lxc_name_cache.get(s_key, "")
+    if is_host:
+        target_ip = ssh_ip or host_ip
+        host_target_candidates = [c for c in (target_ip, host_ip, ssh_ip, "127.0.0.1") if c]
+    else:
+        target_ip = resolve_lxc_ansible_ip(playbooks_dir, target_name)
+        host_target_candidates = [target_ip] if target_ip else []
+
+    ansible_run_active = any(is_ansible_target_active(c) for c in host_target_candidates)
+    if not ansible_run_active and not is_host and has_active_or_recent_ansible_run():
+        ansible_run_active = True
+
+    # Строка pam_unix "session closed for user ..." может не содержать IP и порт — проверяем по PID и user
+    if not ip:
+        if ev_type != "CLOSE":
+            return False
+        if _match_tracked_session(_alerted_ssh_sessions, s_key, "", 0, user, pid=pid):
+            return False
+        if pid and _match_tracked_session(_suppressed_bot_ssh_sessions, s_key, "", 0, user, pid=pid):
+            return True
+        if is_ansible_user and ansible_run_active:
+            return True
+        return False
 
     from .traffic.watcher import _get_controller_host_ips
     controller_ips = set(_get_controller_host_ips()) | {"127.0.0.1", "::1"}
     if ip not in controller_ips:
+        if ev_type == "SUCCESS":
+            _record_tracked_session(_alerted_ssh_sessions, s_key, ip, port, user, pid=pid)
         return False
 
-    ssh_servers = []
-    if client and isinstance(getattr(client, "ssh_server", None), dict):
-        ssh_servers.append(client.ssh_server)
-    for cfg in settings.get_proxmox_hosts():
-        srv = cfg.get("ssh_server")
-        if isinstance(srv, dict) and srv not in ssh_servers:
-            srv_ip = settings._extract_ip_from_host(str(srv.get("ip") or ""))
-            if not (host_ip or ssh_ip) or srv_ip in (host_ip, ssh_ip):
-                ssh_servers.append(srv)
+    matching_srvs = []
+    if is_host:
+        ssh_servers = []
+        if client and isinstance(getattr(client, "ssh_server", None), dict):
+            ssh_servers.append(client.ssh_server)
+        for cfg in settings.get_proxmox_hosts():
+            srv = cfg.get("ssh_server")
+            if isinstance(srv, dict) and srv not in ssh_servers:
+                srv_ip = settings._extract_ip_from_host(str(srv.get("ip") or ""))
+                if not (host_ip or ssh_ip) or srv_ip in (host_ip, ssh_ip):
+                    ssh_servers.append(srv)
 
-    matching_srvs = [
-        srv for srv in ssh_servers
-        if str(srv.get("user") or "").strip() == user
-    ]
-    if not matching_srvs:
+        matching_srvs = [
+            srv for srv in ssh_servers
+            if str(srv.get("user") or "").strip() == user
+        ]
+
+    if not matching_srvs and not is_ansible_user:
         if ev_type == "SUCCESS":
-            _record_tracked_session(_alerted_ssh_sessions, s_key, ip, port, user)
+            _record_tracked_session(_alerted_ssh_sessions, s_key, ip, port, user, pid=pid)
         return False
 
     if ev_type == "CLOSE":
-        if _match_tracked_session(_alerted_ssh_sessions, s_key, ip, port, user):
+        if _match_tracked_session(_alerted_ssh_sessions, s_key, ip, port, user, pid=pid):
             return False
-        if _match_tracked_session(_suppressed_bot_ssh_sessions, s_key, ip, port, user):
+        if _match_tracked_session(_suppressed_bot_ssh_sessions, s_key, ip, port, user, pid=pid):
             return True
-        # Fallback на случай, если соединение открылось до перезапуска процесса бота
+        # Fallback на случай, если соединение открылось до перезапуска процесса бота или старта tailer
         if port > 0 and (is_recent_bot_port(port) or port in get_active_ssh_client_ports()):
             return True
-        return any(bool(get_ssh_key_fingerprints(srv.get("key"))) for srv in matching_srvs)
+        if matching_srvs and any(bool(get_ssh_key_fingerprints(srv.get("key"))) for srv in matching_srvs):
+            return True
+        if is_ansible_user and ansible_run_active:
+            return True
+        return False
 
     # ev_type == "SUCCESS" (SSH_LOGIN)
     fp_norm = normalize_ssh_fingerprint(event.get("fingerprint"))
-    known_fps: set[str] = set()
-    for srv in matching_srvs:
-        known_fps.update(get_ssh_key_fingerprints(srv.get("key")))
-
     verified = False
-    if fp_norm and known_fps:
-        verified = fp_norm in known_fps
-    else:
-        target_ip = ssh_ip or host_ip or next((str(s.get("ip") or "") for s in matching_srvs if s.get("ip")), "")
-        if port > 0 and (is_recent_bot_port(port) or port in get_active_ssh_client_ports()):
+
+    if matching_srvs:
+        known_fps: set[str] = set()
+        for srv in matching_srvs:
+            known_fps.update(get_ssh_key_fingerprints(srv.get("key")))
+
+        if fp_norm and known_fps:
+            verified = fp_norm in known_fps
+        else:
+            pve_target = ssh_ip or host_ip or next((str(s.get("ip") or "") for s in matching_srvs if s.get("ip")), "")
+            if port > 0 and (is_recent_bot_port(port) or port in get_active_ssh_client_ports()):
+                verified = True
+            elif port > 0 and pve_target:
+                from core.sys_utils import is_local_bot_process
+                verified = await is_local_bot_process(port, pve_target)
+
+    if not verified and is_ansible_user:
+        if fp_norm and ansible_key_fps and fp_norm in ansible_key_fps:
             verified = True
-        elif port > 0 and target_ip:
+        elif port > 0 and (is_recent_bot_port(port) or port in get_active_ssh_client_ports()):
+            verified = True
+        elif port > 0:
             from core.sys_utils import is_local_bot_process
-            verified = await is_local_bot_process(port, target_ip)
+            verified = await is_local_bot_process(port, target_ip or None)
+
+        if not verified and ansible_run_active:
+            verified = True
 
     if verified:
         if port > 0:
             record_bot_port(port)
-        _record_tracked_session(_suppressed_bot_ssh_sessions, s_key, ip, port, user)
+        _record_tracked_session(_suppressed_bot_ssh_sessions, s_key, ip, port, user, pid=pid)
         return True
 
-    _record_tracked_session(_alerted_ssh_sessions, s_key, ip, port, user)
+    _record_tracked_session(_alerted_ssh_sessions, s_key, ip, port, user, pid=pid)
     return False
 
 def find_auth_log_path(vmid):
@@ -242,7 +320,7 @@ async def handle_auth_log_line(line, vmid, host_id: str = "local", host_label: s
                     host_ip=host_ip,
                 )
         if event:
-            if await _is_bot_pve_ssh_event(client, hid, vmid, s_key, host_ip, ssh_ip, event):
+            if await _is_bot_pve_ssh_event(client, hid, vmid, s_key, host_ip, ssh_ip, event, container_name=container_name):
                 logging.debug(
                     "auth_monitor_ignoring_bot_ssh_event: host=%s type=%s user=%s ip=%s port=%s",
                     hid,

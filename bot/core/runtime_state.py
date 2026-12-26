@@ -1,9 +1,10 @@
 from collections import deque, defaultdict, OrderedDict
 from contextlib import asynccontextmanager
 import os
+import secrets
 import threading
 import time
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Iterable, Optional, Sequence, Tuple
 
 
 class GoSyncedThrottleDict(dict):
@@ -317,6 +318,122 @@ active_proxy_checks = defaultdict(int)
 
 # Временный набор IP-адресов, на которых сейчас активно выполняется ansible-playbook
 active_ansible_targets = set()
+_active_ansible_runs: dict[str, int] = defaultdict(int)
+_recent_ansible_targets: dict[str, float] = {}
+_active_ansible_run_count = 0
+_last_ansible_finish_ts = 0.0
+_DEFAULT_ANSIBLE_GRACE_SEC = 45.0
+
+# Уникальный per-process токен для идентификации дочерних процессов бота (включая daemonized SSH/ControlPersist)
+_BOT_CHILD_ENV_VAR = "SENTINEL_BOT_CHILD_TOKEN"
+_BOT_CHILD_TOKEN = secrets.token_hex(24)
+
+
+def get_bot_subprocess_env(base_env: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """Возвращает окружение для дочерних процессов бота с токеном самозащиты IPS."""
+    env = dict(os.environ if base_env is None else base_env)
+    env[_BOT_CHILD_ENV_VAR] = _BOT_CHILD_TOKEN
+    return env
+
+
+def process_has_bot_token(pid: int) -> bool:
+    """Проверяет наличие per-process токена бота в /proc/<pid>/environ (без исключений)."""
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return False
+        env_path = f"/proc/{pid_int}/environ"
+        if not os.path.exists(env_path):
+            return False
+        needle = f"{_BOT_CHILD_ENV_VAR}={_BOT_CHILD_TOKEN}".encode("utf-8")
+        with open(env_path, "rb") as f:
+            raw = f.read(65536)
+        if not isinstance(raw, (bytes, bytearray)):
+            return False
+        return needle in raw.split(b"\x00")
+    except Exception:
+        return False
+
+
+def _prune_recent_ansible_targets(now: float) -> None:
+    expired = [ip for ip, exp in _recent_ansible_targets.items() if exp < now]
+    for ip in expired:
+        _recent_ansible_targets.pop(ip, None)
+
+
+def begin_ansible_run(target_ips: Iterable[str]) -> list[str]:
+    """Регистрирует активный запуск Ansible по набору целевых IP (с подсчётом ссылок)."""
+    global _active_ansible_run_count
+    cleaned = [str(ip).strip() for ip in (target_ips or ()) if str(ip).strip()]
+    with _recent_bot_ports_lock:
+        _active_ansible_run_count += 1
+        for ip in cleaned:
+            _active_ansible_runs[ip] += 1
+            active_ansible_targets.add(ip)
+    return cleaned
+
+
+def end_ansible_run(target_ips: Iterable[str], grace_sec: float = _DEFAULT_ANSIBLE_GRACE_SEC) -> None:
+    """Завершает запуск Ansible и сохраняет короткое grace-окно для асинхронных логов IPS/SSH."""
+    global _active_ansible_run_count, _last_ansible_finish_ts
+    cleaned = [str(ip).strip() for ip in (target_ips or ()) if str(ip).strip()]
+    now = time.monotonic()
+    expires_at = now + max(0.0, float(grace_sec))
+    with _recent_bot_ports_lock:
+        if _active_ansible_run_count > 0:
+            _active_ansible_run_count -= 1
+        if grace_sec > 0:
+            _last_ansible_finish_ts = max(_last_ansible_finish_ts, expires_at)
+        for ip in cleaned:
+            if _active_ansible_runs.get(ip, 0) > 1:
+                _active_ansible_runs[ip] -= 1
+            else:
+                _active_ansible_runs.pop(ip, None)
+                active_ansible_targets.discard(ip)
+                if grace_sec > 0:
+                    prev = _recent_ansible_targets.get(ip, 0.0)
+                    if expires_at > prev:
+                        _recent_ansible_targets[ip] = expires_at
+        _prune_recent_ansible_targets(now)
+
+
+def is_ansible_target_active(ip: Optional[str]) -> bool:
+    """Возвращает True, если IP является целью активного или недавно завершённого запуска Ansible."""
+    clean = str(ip or "").strip()
+    if not clean:
+        return False
+    now = time.monotonic()
+    with _recent_bot_ports_lock:
+        if clean in active_ansible_targets or _active_ansible_runs.get(clean, 0) > 0:
+            return True
+        _prune_recent_ansible_targets(now)
+        exp = _recent_ansible_targets.get(clean)
+        return bool(exp is not None and exp >= now)
+
+
+def has_active_or_recent_ansible_run() -> bool:
+    """Возвращает True, если сейчас выполняется Ansible или не истекло grace-окно."""
+    now = time.monotonic()
+    with _recent_bot_ports_lock:
+        _prune_recent_ansible_targets(now)
+        return bool(
+            _active_ansible_run_count > 0
+            or active_ansible_targets
+            or _active_ansible_runs
+            or _recent_ansible_targets
+            or _last_ansible_finish_ts >= now
+        )
+
+
+def clear_ansible_runtime_state() -> None:
+    """Очищает состояние активных и недавних запусков Ansible (для тестов)."""
+    global _active_ansible_run_count, _last_ansible_finish_ts
+    with _recent_bot_ports_lock:
+        active_ansible_targets.clear()
+        _active_ansible_runs.clear()
+        _recent_ansible_targets.clear()
+        _active_ansible_run_count = 0
+        _last_ansible_finish_ts = 0.0
 
 # Состояния интерактивных карточек перезагрузки Ansible: (chat_id, message_id) -> session dict
 ansible_reboot_sessions: OrderedDict = OrderedDict()

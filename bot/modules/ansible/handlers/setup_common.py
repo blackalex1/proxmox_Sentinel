@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import os
 import re
 import shlex
@@ -111,29 +112,153 @@ def build_ansible_check_key_cmd(pub_key_content: str) -> str:
     return f"id ansible && test -f /home/ansible/.ssh/authorized_keys && grep -F -q -- {key_q} /home/ansible/.ssh/authorized_keys"
 
 
+def _expand_group_hosts(
+    group_name: str,
+    groups: dict[str, list[str]],
+    visited: set[str] | None = None,
+) -> set[str]:
+    """Recursively expand an Ansible inventory group into member hostnames."""
+    if visited is None:
+        visited = set()
+    if group_name in visited:
+        return set()
+    visited.add(group_name)
+    members: set[str] = set()
+    for item in groups.get(group_name, []) or []:
+        if item in groups:
+            members.update(_expand_group_hosts(item, groups, visited))
+        else:
+            members.add(item)
+    return members
+
+
+def _build_name_to_ips_map(playbooks_dir: str) -> tuple[dict[str, set[str]], dict[str, str], dict[str, list[str]]]:
+    """Return (name_to_ips, global_vars, groups) parsed from Ansible inventory."""
+    from modules.ansible.inventory import get_existing_ip_mappings
+    from core.ansible_inventory import parse_ansible_inventory
+
+    name_to_ips: dict[str, set[str]] = {}
+    global_vars: dict[str, str] = {}
+    groups: dict[str, list[str]] = {}
+    try:
+        ip_to_name, global_vars = get_existing_ip_mappings(playbooks_dir)
+        for ip, name in (ip_to_name or {}).items():
+            if name and ip:
+                name_to_ips.setdefault(name, set()).add(ip)
+    except Exception:
+        pass
+    try:
+        inv = parse_ansible_inventory(playbooks_dir)
+        if isinstance(inv, dict):
+            groups = inv.get("groups") or {}
+    except Exception:
+        pass
+    return name_to_ips, global_vars, groups
+
+
 def resolve_ansible_target_ips(limit_host: str | None, playbooks_dir: str) -> set[str]:
     """Resolve target IP addresses affected by an Ansible execution for IPS alert suppression."""
+    from core.ansible_inventory import get_ansible_inventory_ips
+
     if not limit_host:
-        from modules.ansible.parser import get_ansible_inventory_ips
         try:
             return get_ansible_inventory_ips(playbooks_dir)
         except Exception:
             return set()
 
-    running_targets = set()
-    from modules.ansible.inventory import get_existing_ip_mappings
-    for single_host in (h.strip() for h in limit_host.split(",") if h.strip()):
-        if re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$", single_host):
-            running_targets.add(single_host)
+    name_to_ips, _, groups = _build_name_to_ips_map(playbooks_dir)
+    running_targets: set[str] = set()
+    raw_tokens: list[str] = []
+    for part in (p.strip() for p in str(limit_host).split(",") if p.strip()):
+        bare = part.lstrip("!&")
+        is_ip_literal = False
+        try:
+            ipaddress.ip_address(bare)
+            is_ip_literal = True
+        except ValueError:
+            is_ip_literal = False
+        if is_ip_literal:
+            raw_tokens.append(bare)
         else:
+            raw_tokens.extend(tok.strip() for tok in part.split(":") if tok.strip())
+    for token in raw_tokens:
+        clean_tok = token.lstrip("!&")
+        if not clean_tok:
+            continue
+        if clean_tok in ("all", "*"):
             try:
-                ip_to_name, _ = get_existing_ip_mappings(playbooks_dir)
-                for ip, name in ip_to_name.items():
-                    if name == single_host:
-                        running_targets.add(ip)
+                running_targets.update(get_ansible_inventory_ips(playbooks_dir))
             except Exception:
                 pass
+            continue
+        try:
+            ipaddress.ip_address(clean_tok)
+            running_targets.add(clean_tok)
+            continue
+        except ValueError:
+            pass
+        if clean_tok in groups:
+            for member in _expand_group_hosts(clean_tok, groups):
+                running_targets.update(name_to_ips.get(member, set()))
+            continue
+        if clean_tok in name_to_ips:
+            running_targets.update(name_to_ips[clean_tok])
     return running_targets
+
+
+def get_ansible_ssh_context(playbooks_dir: str | None = None) -> tuple[set[str], set[str]]:
+    """Return (configured_ansible_users, ansible_key_fingerprints) from hosts.ini and playbooks_dir."""
+    from core.remote_ssh import get_ssh_key_fingerprints
+    from modules.ansible.inventory import get_existing_ip_mappings
+
+    target_dir = playbooks_dir or settings.get_ansible_playbooks_dir()
+    users: set[str] = {"ansible"}
+    key_paths: list[str] = []
+    if target_dir:
+        try:
+            _, global_vars = get_existing_ip_mappings(target_dir)
+        except Exception:
+            global_vars = {}
+        cfg_user = str((global_vars or {}).get("ansible_user") or "").strip()
+        if cfg_user and cfg_user != "root":
+            users.add(cfg_user)
+        cfg_key = str((global_vars or {}).get("ansible_ssh_private_key_file") or "").strip()
+        if cfg_key:
+            resolved = cfg_key if os.path.isabs(cfg_key) else os.path.join(target_dir, cfg_key)
+            key_paths.append(resolved)
+        for default_name in ("id_ed25519_ansible", "id_ecdsa_ansible", "id_rsa_ansible"):
+            candidate = os.path.join(target_dir, default_name)
+            if candidate not in key_paths:
+                key_paths.append(candidate)
+
+    fps: set[str] = set()
+    for kp in key_paths:
+        if os.path.exists(kp) or os.path.exists(f"{kp}.pub"):
+            fps.update(get_ssh_key_fingerprints(kp))
+    return users, fps
+
+
+def resolve_lxc_ansible_ip(playbooks_dir: str | None, container_name: str = "") -> str:
+    """Resolve an LXC container's Ansible inventory IP from its normalized container name."""
+    if not container_name:
+        return ""
+    target_dir = playbooks_dir or settings.get_ansible_playbooks_dir()
+    if not target_dir:
+        return ""
+    stripped = re.sub(r"^\[[^\]]+\]\s*", "", str(container_name or "")).strip()
+    norm = stripped.lower().replace("-", "_").replace(" ", "_")
+    if not norm:
+        return ""
+    try:
+        from modules.ansible.inventory import get_existing_ip_mappings
+        ip_to_name, _ = get_existing_ip_mappings(target_dir)
+    except Exception:
+        return ""
+    for ip, inv_name in (ip_to_name or {}).items():
+        inv_low = str(inv_name or "").strip().lower()
+        if inv_low == norm or inv_low.endswith(f"_{norm}"):
+            return ip
+    return ""
 
 
 def detect_critical_reboot_hosts(reboot_hosts: list[str], playbooks_dir: str | None = None) -> set[str]:

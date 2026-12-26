@@ -9,7 +9,7 @@ import time
 from typing import Any, Optional, Sequence, Tuple
 
 from core.config import settings
-from core.runtime_state import is_recent_bot_port, recent_bot_ports
+from core.runtime_state import is_recent_bot_port, process_has_bot_token, recent_bot_ports
 
 bot_public_ip = None
 _bot_public_ip_ts = 0.0
@@ -199,8 +199,17 @@ async def is_local_bot_process(sport, dst_ip=None):
                 if int(sport) in go_ports:
                     return True
             else:
-                child_pids = get_child_pids(my_pid)
-                for pid in [my_pid] + child_pids:
+                candidate_pids = set(get_child_pids(my_pid))
+                candidate_pids.add(my_pid)
+                try:
+                    for pid_dir in os.listdir('/proc'):
+                        if pid_dir.isdigit():
+                            p_int = int(pid_dir)
+                            if p_int not in candidate_pids and process_has_bot_token(p_int):
+                                candidate_pids.add(p_int)
+                except Exception:
+                    pass
+                for pid in candidate_pids:
                     try:
                         comm_path = f"/proc/{pid}/comm"
                         if not os.path.exists(comm_path):
@@ -242,9 +251,13 @@ async def is_local_bot_process(sport, dst_ip=None):
             curr_pid = target_pid
             is_bot_ancestor = False
             pids_checked = []
-            for _ in range(5):
+            visited_pids: set[int] = set()
+            for _ in range(64):
+                if curr_pid <= 0 or curr_pid in visited_pids:
+                    break
+                visited_pids.add(curr_pid)
                 pids_checked.append(curr_pid)
-                if curr_pid == os.getpid():
+                if curr_pid == os.getpid() or process_has_bot_token(curr_pid):
                     is_bot_ancestor = True
                     break
                 if curr_pid == target_pid and getattr(settings, 'ips_temp_whitelist_cmdline', None):
@@ -333,6 +346,7 @@ async def run_local_cmd(
     *,
     timeout: Optional[float] = 15.0,
     cwd: Optional[str] = None,
+    env: Optional[dict[str, str]] = None,
     capture_stdout: Optional[bool] = True,
     capture_stderr: Optional[bool] = True,
     decode: bool = True,
@@ -357,6 +371,8 @@ async def run_local_cmd(
         exec_kwargs["stderr"] = asyncio.subprocess.DEVNULL
     if cwd is not None:
         exec_kwargs["cwd"] = cwd
+    if env is not None:
+        exec_kwargs["env"] = env
 
     proc = await asyncio.create_subprocess_exec(*cmd, **exec_kwargs)
     use_communicate = capture_stdout is True or capture_stderr is True

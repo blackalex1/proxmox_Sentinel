@@ -81,6 +81,7 @@ async def handle_remote_ssh_auth_line(line, server=None):
             from core.runtime_state import (
                 active_ansible_targets,
                 consume_bot_ssh_nat_token,
+                is_ansible_target_active,
                 is_recent_bot_port,
                 is_verified_nat_ssh_session,
                 record_verified_nat_ssh_session,
@@ -151,7 +152,7 @@ async def handle_remote_ssh_auth_line(line, server=None):
                             elif consume_bot_ssh_nat_token(server_ip, port=expected_port, user=username):
                                 record_verified_nat_ssh_session(server_ip, sshd_pid, client_port, username, fp_norm)
                                 is_verified_bot = True
-                            elif server_ip in active_ansible_targets:
+                            elif is_ansible_target_active(server_ip) or server_ip in active_ansible_targets:
                                 record_verified_nat_ssh_session(server_ip, sshd_pid, client_port, username, fp_norm)
                                 is_verified_bot = True
                 else:

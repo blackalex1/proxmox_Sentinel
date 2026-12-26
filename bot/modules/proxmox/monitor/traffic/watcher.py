@@ -225,9 +225,13 @@ async def _is_local_bot_traffic(client, hid: str, vmid: int, direction: str, src
     if not is_source_local:
         return False
 
-    from core.runtime_state import is_recent_bot_port
+    from core.runtime_state import is_ansible_target_active, is_recent_bot_port
     if is_recent_bot_port(spt):
         logging.debug("traffic_monitor_port_found_in_recent_bot_ports", spt)
+        return True
+
+    if int(dpt) == 22 and is_ansible_target_active(dst):
+        logging.debug("traffic_monitor_ignoring_legitimate_ssh_connection_ansible_pve", src, dst)
         return True
 
     if is_local_target_host and int(vmid) == 0 and direction == 'OUT':
@@ -326,20 +330,24 @@ async def _handle_classified_traffic_event(client, hid: str, event: dict, risk_l
     else:
         whitelisted = await is_whitelisted(node, ip=dst, port=dpt)
 
-    # Обход предупреждений для легитимного Ansible/SSH трафика между хостами Proxmox и инвентарными хостами
+    # Обход предупреждений для легитимного Ansible/SSH трафика между хостами Proxmox/контроллером и инвентарными хостами
     if not whitelisted and dpt == 22:
-        proxmox_ip = extract_host_ip(client.host if client and client.host else settings.proxmox_host) or "127.0.0.1"
-        pve_ips = set(settings.get_proxmox_host_ips())
-        if proxmox_ip:
-            pve_ips.add(proxmox_ip)
+        from core.runtime_state import is_ansible_target_active
 
-        if src in pve_ips or dst in pve_ips:
-            target_ip = dst if src in pve_ips else src
+        proxmox_ip = extract_host_ip(client.host if client and client.host else settings.proxmox_host) or "127.0.0.1"
+        pve_and_ctrl_ips = set(settings.get_proxmox_host_ips()) | set(_get_controller_host_ips())
+        if proxmox_ip:
+            pve_and_ctrl_ips.add(proxmox_ip)
+
+        if src in pve_and_ctrl_ips:
+            if is_ansible_target_active(dst):
+                logging.info("traffic_monitor_ignoring_legitimate_ssh_connection_ansible_pve", src, dst)
+                return
             from core.ansible_inventory import get_ansible_inventory_ips
             try:
                 inventory_ips = get_ansible_inventory_ips(settings.get_ansible_playbooks_dir())
-                if target_ip in inventory_ips:
-                    logging.info("traffic_monitor_ignoring_legitimate_ssh_connection_ansible_pve", proxmox_ip, target_ip)
+                if dst in inventory_ips:
+                    logging.info("traffic_monitor_ignoring_legitimate_ssh_connection_ansible_pve", src, dst)
                     return
             except Exception as e:
                 logging.error("traffic_monitor_error_during_automatic_ansible_inventory", e)

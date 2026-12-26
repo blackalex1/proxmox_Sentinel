@@ -7,23 +7,40 @@ from core.firewall_common import find_ss_process_by_port
 
 def _is_self_or_child_pid(target_pid: int) -> bool:
     import os
+    from core.runtime_state import process_has_bot_token
+
     try:
-        if target_pid == os.getpid():
-            return True
-        if getattr(settings, 'ips_temp_whitelist_cmdline', None):
-            cmdline_path = f"/proc/{target_pid}/cmdline"
-            if os.path.exists(cmdline_path):
-                with open(cmdline_path, "r") as f:
-                    if settings.ips_temp_whitelist_cmdline in f.read():
-                        return True
-        status_path = f"/proc/{target_pid}/status"
-        if os.path.exists(status_path):
+        my_pid = os.getpid()
+        curr_pid = int(target_pid)
+        visited: set[int] = set()
+        for _ in range(64):
+            if curr_pid <= 0 or curr_pid in visited:
+                break
+            visited.add(curr_pid)
+            if curr_pid == my_pid or process_has_bot_token(curr_pid):
+                return True
+            if curr_pid == int(target_pid) and getattr(settings, 'ips_temp_whitelist_cmdline', None):
+                cmdline_path = f"/proc/{curr_pid}/cmdline"
+                if os.path.exists(cmdline_path):
+                    try:
+                        with open(cmdline_path, "r") as f:
+                            cmdline = f.read()
+                        if isinstance(cmdline, str) and settings.ips_temp_whitelist_cmdline in cmdline:
+                            return True
+                    except Exception:
+                        pass
+            status_path = f"/proc/{curr_pid}/status"
+            if not os.path.exists(status_path):
+                break
+            next_ppid = None
             with open(status_path, "r") as f:
                 for status_line in f:
                     if status_line.startswith("PPid:"):
-                        if int(status_line.split()[1]) == os.getpid():
-                            return True
+                        next_ppid = int(status_line.split()[1])
                         break
+            if next_ppid is None or next_ppid <= 1:
+                break
+            curr_pid = next_ppid
     except Exception:
         pass
     return False

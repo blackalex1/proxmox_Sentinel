@@ -11,7 +11,10 @@ from core.config import settings
 from core.rich import HAS_RICH_API, HAS_RICH_BUTTONS_API, HAS_RICH_DOCUMENT_API
 from core.runtime_state import (
     active_ansible_targets,
+    begin_ansible_run,
+    end_ansible_run,
     get_ansible_reboot_session,
+    get_bot_subprocess_env,
     register_ansible_reboot_session,
 )
 from core.sender import edit_rich_message, send_rich_message
@@ -70,7 +73,12 @@ async def _run_playbook_subprocess(cmd: list[str], cwd: str, timeout: float = 60
     """Запускает ansible-playbook в подпроцессе с таймаутом и возвращает (returncode, stdout, stderr)."""
     from core.sys_utils import run_local_cmd
 
-    rc, out_s, err_s, timed_out = await run_local_cmd(cmd, timeout=timeout, cwd=cwd)
+    rc, out_s, err_s, timed_out = await run_local_cmd(
+        cmd,
+        timeout=timeout,
+        cwd=cwd,
+        env=get_bot_subprocess_env(),
+    )
     if timed_out:
         raise TimeoutError(f"Ansible playbook execution timed out after {int(timeout)}s")
     return int(rc or 0), out_s, err_s
@@ -121,7 +129,7 @@ async def execute_ansible_playbook(message_or_callback, state: FSMContext, limit
     await asyncio.to_thread(generate_ansible_hosts_ini, playbooks_dir)
 
     running_targets = await asyncio.to_thread(resolve_ansible_target_ips, limit_host, playbooks_dir)
-    active_ansible_targets.update(running_targets)
+    begin_ansible_run(running_targets)
 
     try:
         returncode, output, err_output = await _run_playbook_subprocess(cmd, cwd=playbooks_dir, timeout=600.0)
@@ -250,8 +258,7 @@ async def execute_ansible_playbook(message_or_callback, state: FSMContext, limit
             reply_markup=get_ansible_main_keyboard(),
         )
     finally:
-        for ip in running_targets:
-            active_ansible_targets.discard(ip)
+        end_ansible_run(running_targets)
 
 def remove_reboot_button(reply_markup, host_name: str):
     if not reply_markup or not reply_markup.inline_keyboard:
@@ -343,7 +350,7 @@ async def run_reboot_hosts_for_session(chat_id: int, message_id: int, targets: l
     from modules.ansible.inventory import generate_ansible_hosts_ini
     await asyncio.to_thread(generate_ansible_hosts_ini, playbooks_dir)
     running_targets = await asyncio.to_thread(resolve_ansible_target_ips, validated_limit, playbooks_dir)
-    active_ansible_targets.update(running_targets)
+    begin_ansible_run(running_targets)
 
     new_status = "failed"
     err_detail = ""
@@ -358,8 +365,7 @@ async def run_reboot_hosts_for_session(chat_id: int, message_id: int, targets: l
         err_detail = str(e)
         logging.error("Error rebooting hosts %s: %s", validated_limit, e)
     finally:
-        for ip in running_targets:
-            active_ansible_targets.discard(ip)
+        end_ansible_run(running_targets)
 
     async with session["lock"]:
         for h in targets:
@@ -436,7 +442,7 @@ async def reboot_host_via_ansible(message_or_callback, host_name: str):
     await asyncio.to_thread(generate_ansible_hosts_ini, playbooks_dir)
 
     running_targets = await asyncio.to_thread(resolve_ansible_target_ips, host_name, playbooks_dir)
-    active_ansible_targets.update(running_targets)
+    begin_ansible_run(running_targets)
 
     try:
         returncode, output, err_output = await _run_playbook_subprocess(cmd, cwd=playbooks_dir, timeout=600.0)
@@ -467,5 +473,4 @@ async def reboot_host_via_ansible(message_or_callback, host_name: str):
         )
 
     finally:
-        for ip in running_targets:
-            active_ansible_targets.discard(ip)
+        end_ansible_run(running_targets)
