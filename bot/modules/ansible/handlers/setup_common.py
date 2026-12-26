@@ -238,8 +238,8 @@ def get_ansible_ssh_context(playbooks_dir: str | None = None) -> tuple[set[str],
     return users, fps
 
 
-def resolve_lxc_ansible_ip(playbooks_dir: str | None, container_name: str = "") -> str:
-    """Resolve an LXC container's Ansible inventory IP from its normalized container name."""
+def resolve_lxc_ansible_ip(playbooks_dir: str | None, container_name: str = "", host_id: str = "") -> str:
+    """Resolve an LXC container's Ansible inventory IP from its normalized container name (and optional host_id)."""
     if not container_name:
         return ""
     target_dir = playbooks_dir or settings.get_ansible_playbooks_dir()
@@ -254,11 +254,88 @@ def resolve_lxc_ansible_ip(playbooks_dir: str | None, container_name: str = "") 
         ip_to_name, _ = get_existing_ip_mappings(target_dir)
     except Exception:
         return ""
+    clean_hid = str(host_id or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if clean_hid and clean_hid != "local":
+        prefixed = f"{clean_hid}_{norm}"
+        for ip, inv_name in (ip_to_name or {}).items():
+            if str(inv_name or "").strip().lower() == prefixed:
+                return ip
     for ip, inv_name in (ip_to_name or {}).items():
         inv_low = str(inv_name or "").strip().lower()
         if inv_low == norm or inv_low.endswith(f"_{norm}"):
             return ip
     return ""
+
+
+def is_active_ansible_sudo_execution(
+    user: str,
+    command: str = "",
+    *,
+    reason: str = "",
+    vmid: int | str | None = 0,
+    host_ip: str = "",
+    ssh_ip: str = "",
+    container_name: str = "",
+    scope: str | None = None,
+    target_ips: tuple[str, ...] | list[str] = (),
+    playbooks_dir: str | None = None,
+) -> bool:
+    """Return True if a successful SUDO_EXEC matches an active or recent bot Ansible playbook run."""
+    if str(reason or "").strip():
+        return False
+
+    from core.runtime_state import has_active_or_recent_ansible_run, is_ansible_target_active
+
+    if not has_active_or_recent_ansible_run():
+        return False
+
+    actor = str(user or "").strip()
+    target_dir = playbooks_dir or settings.get_ansible_playbooks_dir()
+    ansible_users, _ = get_ansible_ssh_context(target_dir)
+    if not actor or actor == "root" or actor not in ansible_users:
+        return False
+
+    scope_hid = ""
+    if scope and ":" in str(scope):
+        scope_hid = str(scope).split(":", 1)[0].strip()
+
+    candidates: list[str] = []
+    for raw in target_ips or ():
+        clean = settings._extract_ip_from_host(str(raw or "")) if raw else ""
+        if clean and clean not in candidates:
+            candidates.append(clean)
+
+    try:
+        is_lxc = vmid is not None and int(vmid) != 0
+    except (TypeError, ValueError):
+        is_lxc = False
+
+    if is_lxc and not candidates:
+        lxc_ip = resolve_lxc_ansible_ip(target_dir, container_name, host_id=scope_hid)
+        if lxc_ip:
+            candidates.append(lxc_ip)
+    elif not is_lxc:
+        from core.remote_ssh import _collect_sudo_host_candidates
+        from core.sys_utils import get_local_machine_ips
+
+        for h in _collect_sudo_host_candidates([x for x in (host_ip, ssh_ip) if x], scope=scope):
+            if h and h not in candidates:
+                candidates.append(h)
+        local_ips = set(get_local_machine_ips()) | {"127.0.0.1"}
+        if not host_ip or host_ip in local_ips or not scope_hid or scope_hid == "local":
+            for lip in sorted(local_ips):
+                if lip not in candidates:
+                    candidates.append(lip)
+
+    if candidates:
+        return any(is_ansible_target_active(c) for c in candidates)
+
+    # Fallback only for LXCs whose inventory IP could not be resolved by name:
+    # require explicit Ansible become wrapper markers in COMMAND=.
+    if is_lxc:
+        cmd_str = str(command or "")
+        return "BECOME-SUCCESS-" in cmd_str or "/.ansible/tmp/ansible-tmp-" in cmd_str
+    return False
 
 
 def detect_critical_reboot_hosts(reboot_hosts: list[str], playbooks_dir: str | None = None) -> set[str]:

@@ -124,6 +124,17 @@ async def parse_auth_line(
             return None, None
         if settings.should_ignore_sudo_user(user):
             return None, None
+        from modules.ansible.handlers.setup_common import is_active_ansible_sudo_execution
+        if is_active_ansible_sudo_execution(
+            user,
+            command,
+            reason=reason,
+            vmid=vmid,
+            host_ip=host_ip or "",
+            container_name=container_name,
+            scope=scope,
+        ):
+            return None, None
         if vmid in (0, "0", None):
             from core.remote_ssh import is_bot_sudo_command
             if is_bot_sudo_command(

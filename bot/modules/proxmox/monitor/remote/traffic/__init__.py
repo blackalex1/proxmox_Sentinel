@@ -527,6 +527,13 @@ async def handle_remote_traffic_line(line, server=None):
         if direction == 'IN' and is_sensitive:
             if not getattr(settings, "remote_alert_inbound_sensitive", False):
                 return
+            if int(dpt) == 22:
+                from core.runtime_state import active_ansible_targets, is_ansible_target_active
+                if is_ansible_target_active(server['ip']) or server['ip'] in active_ansible_targets:
+                    from .helpers import get_bot_public_ip
+                    auto_ip = await get_bot_public_ip()
+                    if auto_ip and src == auto_ip:
+                        return
             if not settings.is_trusted_admin_ip(src):
                 storm_key = f"remote_in_sens_storm_{server['ip']}_{dpt}"
                 if not _evaluate_remote_throttle(

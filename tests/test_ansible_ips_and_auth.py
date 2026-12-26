@@ -378,3 +378,208 @@ async def test_auth_suppresses_ansible_lxc_login_and_pid_close_but_alerts_intrud
             runtime_state.clear_ansible_runtime_state()
             sentinel_core_bridge.reset_auth_scope("local:103")
             proxmox_manager.sync_clients()
+
+
+@pytest.mark.asyncio
+async def test_sudo_suppressed_for_active_ansible_on_host_lxc_and_vps_only(tmp_path):
+    from core import runtime_state, sentinel_core_bridge
+    from core.config import settings
+    from modules.proxmox.api import proxmox_manager
+    from modules.proxmox.monitor import auth as pve_auth
+    from modules.proxmox.monitor.remote.auth import _recent_sudo_events, handle_remote_ssh_auth_line
+    from modules.proxmox.monitor.state import lxc_auth_history, lxc_name_cache
+
+    _write_sample_hosts_ini(tmp_path)
+    runtime_state.clear_ansible_runtime_state()
+    _recent_sudo_events.clear()
+    sentinel_core_bridge.reset_auth_scope("")
+
+    vps_server = {"ip": "213.176.77.170", "user": "bot", "key": str(tmp_path / "bot_vps_key")}
+    lxc_become = (
+        "2026-12-26T14:13:20.252342+00:00 Nextcloud sudo: ansible : TTY=/dev/pts/3 ; PWD=/home/ansible ; "
+        "USER=root ; COMMAND=/usr/bin/sh -c echo BECOME-SUCCESS-abc ; /usr/bin/python3 /home/ansible/.ansible/tmp/ansible-tmp-1/AnsiballZ_setup.py"
+    )
+    host_become = (
+        "Dec 26 17:13:20 proxmox sudo[2393113]: ansible : TTY=pts/8 ; PWD=/home/ansible ; USER=root ; "
+        "COMMAND=/bin/sh -c 'echo BECOME-SUCCESS-def ; /usr/bin/python3.13 /home/ansible/.ansible/tmp/ansible-tmp-2/AnsiballZ_setup.py'"
+    )
+    vps_become = (
+        "Dec 26 17:13:26 instance249871.waicore.network sudo[612500]: ansible : TTY=pts/2 ; PWD=/home/ansible ; USER=root ; "
+        "COMMAND=/bin/sh -c 'echo BECOME-SUCCESS-ghi ; /usr/bin/python3 /home/ansible/.ansible/tmp/ansible-tmp-3/AnsiballZ_setup.py'"
+    )
+    denied_ansible = (
+        "Dec 26 17:13:22 proxmox sudo[2393115]: ansible : user NOT in sudoers ; TTY=pts/8 ; PWD=/home/ansible ; "
+        "USER=root ; COMMAND=/bin/sh -c 'echo BECOME-SUCCESS-bad ; /bin/id'"
+    )
+    untargeted_grafana_become = (
+        "Dec 26 17:13:20 grafana sudo[26661]: ansible : TTY=pts/3 ; PWD=/home/ansible ; USER=root ; "
+        "COMMAND=/bin/sh -c 'echo BECOME-SUCCESS-xyz ; /usr/bin/python3.13 /home/ansible/.ansible/tmp/ansible-tmp-4/AnsiballZ_setup.py'"
+    )
+    idle_ansible_sudo = (
+        "Dec 26 17:20:00 Nextcloud sudo[99999]: ansible : TTY=pts/1 ; PWD=/home/ansible ; USER=root ; "
+        "COMMAND=/usr/bin/cat /etc/shadow"
+    )
+
+    with settings.override(
+        proxmox_host="127.0.0.1:8006",
+        proxmox_hosts_json="",
+        ansible_playbooks_dir=str(tmp_path),
+        alert_sudo_execute=True,
+        sudo_ignore_users=[],
+    ):
+        proxmox_manager.sync_clients()
+        s_nextcloud = proxmox_manager.state_key("local", 103)
+        s_grafana = proxmox_manager.state_key("local", 104)
+        lxc_name_cache[s_nextcloud] = "Nextcloud"
+        lxc_name_cache[s_grafana] = "grafana"
+        lxc_auth_history[s_nextcloud].clear()
+        lxc_auth_history[s_grafana].clear()
+        lxc_auth_history[vps_server["ip"]].clear()
+
+        pve_alerts = []
+        vps_alerts = []
+
+        async def fake_pve_alert(msg, parse_mode=None, reply_markup=None):
+            pve_alerts.append(msg)
+
+        async def fake_vps_alert(msg, parse_mode=None, reply_markup=None):
+            vps_alerts.append(msg)
+
+        try:
+            with patch("modules.proxmox.monitor.auth.send_alert_to_admins", fake_pve_alert), \
+                 patch("modules.proxmox.monitor.remote.auth.send_alert_to_admins", fake_vps_alert), \
+                 patch("core.sys_utils.get_local_machine_ips", return_value={"127.0.0.1", "192.168.1.5"}):
+                # Active run targeting proxmox + Nextcloud + VPS (NOT grafana)
+                runtime_state.begin_ansible_run(["127.0.0.1", "192.168.1.63", "213.176.77.170"])
+                await pve_auth.handle_auth_log_line(host_become, 0, host_id="local")
+                await pve_auth.handle_auth_log_line(lxc_become, 103, host_id="local")
+                await handle_remote_ssh_auth_line(vps_become, server=vps_server)
+                assert pve_alerts == []
+                assert vps_alerts == []
+
+                # Denied sudo attempt MUST STILL fire alert even during active Ansible run
+                await pve_auth.handle_auth_log_line(denied_ansible, 0, host_id="local")
+                assert len(pve_alerts) == 1
+
+                # Resolved LXC NOT in active targets (grafana=192.168.1.60) MUST NOT be suppressed
+                await pve_auth.handle_auth_log_line(untargeted_grafana_become, 104, host_id="local")
+                assert len(pve_alerts) == 2
+
+                # Outside active/grace run, arbitrary sudo by ansible MUST STILL fire alert when sudo_ignore_users=[]
+                runtime_state.end_ansible_run(["127.0.0.1", "192.168.1.63", "213.176.77.170"], grace_sec=0.0)
+                await pve_auth.handle_auth_log_line(idle_ansible_sudo, 103, host_id="local")
+                assert len(pve_alerts) == 3
+        finally:
+            _recent_sudo_events.clear()
+            runtime_state.clear_ansible_runtime_state()
+            sentinel_core_bridge.reset_auth_scope("")
+            proxmox_manager.sync_clients()
+
+
+@pytest.mark.asyncio
+async def test_remote_vps_suppresses_ansible_ssh_login_behind_nat_but_alerts_leaks(tmp_path):
+    import asyncssh
+    from core import remote_ssh, runtime_state, sentinel_core_bridge
+    from core.config import settings
+    from modules.proxmox.monitor.remote.auth import (
+        _recent_ssh_login_lines,
+        _recent_sudo_events,
+        handle_remote_ssh_auth_line,
+        remote_key_caches,
+    )
+    from modules.proxmox.monitor.state import lxc_auth_history
+
+    _write_sample_hosts_ini(tmp_path)
+    bot_key_path = tmp_path / "vps_bot_key"
+    bot_key = asyncssh.generate_private_key("ssh-ed25519")
+    bot_key.write_private_key(str(bot_key_path))
+    bot_key.write_public_key(f"{bot_key_path}.pub")
+
+    ansible_key_path = tmp_path / "id_ed25519_ansible"
+    ansible_key = asyncssh.generate_private_key("ecdsa-sha2-nistp256")
+    ansible_key.write_private_key(str(ansible_key_path))
+    ansible_key.write_public_key(f"{ansible_key_path}.pub")
+    ansible_fp = ansible_key.get_fingerprint("sha256")
+
+    server = {"ip": "213.176.77.170", "port": 22, "user": "bot", "key": str(bot_key_path)}
+    nat_public_ip = "89.110.53.137"
+
+    runtime_state.clear_ansible_runtime_state()
+    runtime_state.clear_bot_ssh_nat_state()
+    _recent_ssh_login_lines.clear()
+    _recent_sudo_events.clear()
+    remote_ssh._KEY_FP_CACHE.clear()
+    remote_key_caches.pop(server["ip"], None)
+    lxc_auth_history[server["ip"]].clear()
+    sentinel_core_bridge.reset_auth_scope("vps:213.176.77.170")
+
+    ansible_ecdsa_login = (
+        "Dec 26 17:13:25 instance249871.waicore.network sshd-session[612465]: "
+        "Accepted publickey for ansible from 89.110.53.137 port 31449 ssh2: "
+        "ECDSA SHA256:qLLRzjH+moUey/ZrHYO8f6e/qlOoDK2NebGu9u9GlcI"
+    )
+    ansible_ecdsa_replay_login = (
+        "Dec 26 17:13:28 instance249871.waicore.network sshd-session[612465]: "
+        "Accepted publickey for ansible from 89.110.53.137 port 31449 ssh2: "
+        "ECDSA SHA256:qLLRzjH+moUey/ZrHYO8f6e/qlOoDK2NebGu9u9GlcI"
+    )
+    ansible_fp_login = (
+        f"Dec 26 17:14:00 instance249871.waicore.network sshd-session[612800]: "
+        f"Accepted publickey for ansible from 89.110.53.137 port 31455 ssh2: ECDSA {ansible_fp}"
+    )
+    ansible_fp_replay_login = (
+        f"Dec 26 17:14:05 instance249871.waicore.network sshd-session[612800]: "
+        f"Accepted publickey for ansible from 89.110.53.137 port 31455 ssh2: ECDSA {ansible_fp}"
+    )
+    ansible_leak_login = (
+        f"Dec 26 17:15:00 instance249871.waicore.network sshd-session[613000]: "
+        f"Accepted publickey for ansible from 198.51.100.77 port 44444 ssh2: ECDSA {ansible_fp}"
+    )
+
+    alerts = []
+
+    async def fake_send(msg, parse_mode=None, reply_markup=None):
+        alerts.append(msg)
+
+    with settings.override(
+        ansible_playbooks_dir=str(tmp_path),
+        remote_monitor_ignore_keys=["bot@bot"],
+        remote_monitor_ignore_ips=[],
+    ):
+        try:
+            with patch("modules.proxmox.monitor.remote.auth.get_bot_public_ip", AsyncMock(return_value=nat_public_ip)), \
+                 patch("core.sys_utils.get_local_machine_ips", return_value={"127.0.0.1", "192.168.1.5"}), \
+                 patch("core.sys_utils.is_local_bot_process", AsyncMock(return_value=False)), \
+                 patch("modules.proxmox.monitor.remote.auth.get_active_ssh_ports_for_vps", return_value=[49100]), \
+                 patch("modules.proxmox.monitor.remote.auth.refresh_remote_key_cache", AsyncMock()), \
+                 patch("modules.proxmox.monitor.remote.auth.send_alert_to_admins", fake_send), \
+                 patch("modules.proxmox.monitor.utils.get_geoip_info", AsyncMock(return_value="NL")):
+                # 1. Exact bug-report VPS login as ansible (different user/key from server['user']='bot') behind NAT during active Ansible run is suppressed
+                runtime_state.begin_ansible_run(["213.176.77.170"])
+                await handle_remote_ssh_auth_line(ansible_ecdsa_login, server=server)
+                await handle_remote_ssh_auth_line(ansible_fp_login, server=server)
+                assert alerts == []
+
+                # 2. Replay of verified Ansible NAT sessions (both custom ECDSA and hosts.ini key) after ending run is still recognized
+                _recent_ssh_login_lines.clear()
+                runtime_state.end_ansible_run(["213.176.77.170"], grace_sec=0.0)
+                sentinel_core_bridge.reset_auth_scope("vps:213.176.77.170")
+                await handle_remote_ssh_auth_line(ansible_ecdsa_replay_login, server=server)
+                await handle_remote_ssh_auth_line(ansible_fp_replay_login, server=server)
+                assert alerts == []
+
+                # 3. Same ECDSA replay outside run also suppressed if fp_matches (here fp not in file so it's treated cautiously outside run),
+                # while compromised Ansible key used from unauthorized external IP MUST fire CRITICAL key-leak alert
+                sentinel_core_bridge.reset_auth_scope("vps:213.176.77.170")
+                await handle_remote_ssh_auth_line(ansible_leak_login, server=server)
+                assert len(alerts) == 1
+                assert "утечка приватного ключа" in alerts[0]
+        finally:
+            runtime_state.clear_ansible_runtime_state()
+            runtime_state.clear_bot_ssh_nat_state()
+            _recent_ssh_login_lines.clear()
+            _recent_sudo_events.clear()
+            remote_ssh._KEY_FP_CACHE.clear()
+            remote_key_caches.pop(server["ip"], None)
+            sentinel_core_bridge.reset_auth_scope("vps:213.176.77.170")
+

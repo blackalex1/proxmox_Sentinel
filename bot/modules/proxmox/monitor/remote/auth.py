@@ -86,7 +86,8 @@ async def handle_remote_ssh_auth_line(line, server=None):
                 is_verified_nat_ssh_session,
                 record_verified_nat_ssh_session,
             )
-            from core.sys_utils import get_local_machine_ips
+            from core.sys_utils import get_local_machine_ips, is_local_bot_process
+            from modules.ansible.handlers.setup_common import get_ansible_ssh_context
 
             try:
                 expected_user = str(server.get("user") or "").strip()
@@ -95,8 +96,12 @@ async def handle_remote_ssh_auth_line(line, server=None):
                 expected_user = str(server.get("user") or "").strip()
                 expected_port = 22
             known_bot_fps = get_ssh_key_fingerprints(server.get("key"))
+            ansible_users, ansible_key_fps = get_ansible_ssh_context()
             fp_norm = normalize_ssh_fingerprint(fingerprint)
             fp_matches_local_key = bool(fp_norm and known_bot_fps and fp_norm in known_bot_fps)
+            fp_matches_ansible_key = bool(fp_norm and ansible_key_fps and fp_norm in ansible_key_fps)
+            is_ansible_user = bool(username in ansible_users and username != "root")
+            ansible_run_active = bool(is_ansible_target_active(server_ip) or server_ip in active_ansible_targets)
             user_matches = (not expected_user or username == expected_user)
             key_crypto_ok = (not known_bot_fps) or fp_matches_local_key
 
@@ -133,33 +138,52 @@ async def handle_remote_ssh_auth_line(line, server=None):
 
             ip_is_trusted = client_ip in trusted_ips
 
-            # Идентификация процесса: действительно ли это наш собственный бот (direct port или 1-to-1 NAT токен)
+            # Идентификация процесса: действительно ли это наш собственный бот (direct port, 1-to-1 NAT токен или Ansible)
             is_verified_bot = False
+            is_verified_ansible_bot = False
+            is_behind_nat = bool(
+                auto_ip
+                and client_ip == auto_ip
+                and auto_ip not in get_local_machine_ips()
+            )
             if ip_is_trusted:
                 if client_port is not None:
                     bot_active_ports = get_active_ssh_ports_for_vps(server['ip'])
                     if client_port in bot_active_ports or is_recent_bot_port(client_port):
-                        is_verified_bot = bool(user_matches and key_crypto_ok) if fp_norm and known_bot_fps else True
+                        if user_matches and key_crypto_ok:
+                            is_verified_bot = True
+                        elif not fp_norm and not known_bot_fps:
+                            is_verified_bot = True
+                        elif is_ansible_user and (fp_matches_ansible_key or ansible_run_active):
+                            is_verified_ansible_bot = True
                     else:
-                        is_behind_nat = bool(
-                            auto_ip
-                            and client_ip == auto_ip
-                            and auto_ip not in get_local_machine_ips()
-                        )
                         if is_behind_nat and user_matches and key_crypto_ok:
                             if is_verified_nat_ssh_session(server_ip, sshd_pid, client_port, username, fp_norm):
                                 is_verified_bot = True
                             elif consume_bot_ssh_nat_token(server_ip, port=expected_port, user=username):
                                 record_verified_nat_ssh_session(server_ip, sshd_pid, client_port, username, fp_norm)
                                 is_verified_bot = True
-                            elif is_ansible_target_active(server_ip) or server_ip in active_ansible_targets:
+                            elif ansible_run_active:
                                 record_verified_nat_ssh_session(server_ip, sshd_pid, client_port, username, fp_norm)
                                 is_verified_bot = True
+
+                    if not is_verified_bot and not is_verified_ansible_bot and is_ansible_user:
+                        if ansible_run_active:
+                            if is_behind_nat:
+                                record_verified_nat_ssh_session(server_ip, sshd_pid, client_port, username, fp_norm)
+                            is_verified_ansible_bot = True
+                        elif is_behind_nat and is_verified_nat_ssh_session(server_ip, sshd_pid, client_port, username, fp_norm):
+                            is_verified_ansible_bot = True
+                        elif fp_matches_ansible_key and await is_local_bot_process(client_port, server_ip):
+                            is_verified_ansible_bot = True
                 else:
                     # Если порт не удалось распарсить (старая версия логов), доверяем IP-адресу
                     is_verified_bot = True
             else:
                 is_verified_bot = False
+
+            if is_verified_ansible_bot:
+                is_verified_bot = True
 
             ignore_by_key = False
             ignore_keys = settings.get_remote_ignore_keys()
@@ -173,7 +197,7 @@ async def handle_remote_ssh_auth_line(line, server=None):
                 if fingerprint and ignored.lower() in fingerprint.lower():
                     service_key_matched = True
                     break
-            if not service_key_matched and fp_matches_local_key:
+            if not service_key_matched and (fp_matches_local_key or fp_matches_ansible_key or is_verified_ansible_bot):
                 service_key_matched = True
 
             if service_key_matched:
@@ -279,6 +303,15 @@ async def handle_remote_ssh_auth_line(line, server=None):
                 return
 
             server_ip = str(server.get("ip") or "unknown")
+            from modules.ansible.handlers.setup_common import is_active_ansible_sudo_execution
+            if is_active_ansible_sudo_execution(
+                username,
+                str(event.get("command") or ""),
+                reason=str(event.get("reason") or ""),
+                vmid=0,
+                target_ips=(server_ip,),
+            ):
+                return
             from modules.proxmox.monitor.remote.ssh import is_bot_sudo_command
             if is_bot_sudo_command(
                 server_ip,
