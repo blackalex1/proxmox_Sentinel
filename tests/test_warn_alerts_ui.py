@@ -246,10 +246,14 @@ def test_router_warn_keyboards():
     btns_warn = _flatten_buttons(kb_warn)
     cb_warn = {b.callback_data: b for b in btns_warn if b.callback_data}
     assert "router_block:192.168.1.40" in cb_warn
+    assert "r_bl_alert:192.168.1.40:8006:tcp" in cb_warn
     assert "r_al_alert:192.168.1.40:8006:tcp" in cb_warn
+    assert "r_al_alert:192.168.1.40:0:all" in cb_warn
     if "style" in type(btns_warn[0]).model_fields:
         assert cb_warn["router_block:192.168.1.40"].style == "danger"
+        assert cb_warn["r_bl_alert:192.168.1.40:8006:tcp"].style == "danger"
         assert cb_warn["r_al_alert:192.168.1.40:8006:tcp"].style == "success"
+        assert cb_warn["r_al_alert:192.168.1.40:0:all"].style == "primary"
 
 
 @pytest.mark.asyncio

@@ -174,6 +174,17 @@ async def allow_router_port(ip: str, port: int, proto: str = "tcp", reason: Opti
 
     if port == 0:
         await unban_router_ip(ip)
+        try:
+            from core.db import execute_read_all
+
+            port_bans = await execute_read_all(
+                "SELECT port, protocol FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?",
+                (ip,),
+            )
+            for pb in port_bans:
+                await unban_router_port(ip, int(pb["port"]), proto=pb["protocol"])
+        except Exception as err:
+            logging.debug("Failed to clear port bans while allowing all ports for %s: %s", ip, err)
     else:
         await unban_router_port(ip, port, proto=proto)
 

@@ -195,19 +195,300 @@ async def test_opnsense_port_ban_and_allow_rules():
              patch.object(OPNsenseAPIClient, "delete_rule", AsyncMock(return_value=(True, ""))) as mock_del_allow, \
              patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock(return_value=(True, ""))):
 
-            ok_allow, _ = await allow_router_port(client_ip, 8006, proto="tcp", reason="Admin")
+            ok_allow, desc_allow = await allow_router_port(client_ip, 8006, proto="tcp", reason="Admin")
             assert ok_allow is True
-            allow_rule = mock_add_allow.call_args[0][0]
-            assert allow_rule["action"] == "pass"
-            assert allow_rule["quick"] == "1"
-            assert allow_rule["sequence"] == "1"
-            assert allow_rule["log"] == "0"
+            assert "OPNsense Filter API" not in desc_allow
+            mock_add_allow.assert_not_called()
             assert await is_router_port_allowed(client_ip, 8006, "tcp") is True
 
             ok_dis, _ = await disallow_router_port(client_ip, 8006, proto="tcp")
             assert ok_dis is True
             mock_del_allow.assert_called_with("u-allow")
             assert await is_router_port_allowed(client_ip, 8006, "tcp") is False
+
+        # Disallow succeeds even when no SENTINEL-PORT-ALLOW rule exists in OPNsense
+        await allow_router_port(client_ip, 8006, proto="tcp", reason="Admin")
+        with patch.object(OPNsenseAPIClient, "search_rules", AsyncMock(return_value=(True, [], ""))), \
+             patch.object(OPNsenseAPIClient, "delete_rule", AsyncMock(return_value=(True, ""))) as mock_del_empty, \
+             patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock(return_value=(True, ""))) as mock_apply_empty:
+            ok_dis_empty, _ = await disallow_router_port(client_ip, 8006, proto="tcp")
+            assert ok_dis_empty is True
+            mock_del_empty.assert_not_called()
+            mock_apply_empty.assert_not_called()
+            assert await is_router_port_allowed(client_ip, 8006, "tcp") is False
+
+
+@pytest.mark.asyncio
+async def test_opnsense_allow_all_ports_unbans_without_pbr_override():
+    from core.config import settings
+    from core.db import execute_read_one, execute_write, is_router_port_allowed
+    from modules.router.backends.opnsense_api import OPNsenseAPIClient
+    from modules.router.monitor.router_handlers import _process_router_event
+    from modules.router.router import allow_router_port, disallow_router_port
+
+    client_ip = "192.168.1.100"
+    await execute_write("DELETE FROM temp_bans WHERE server_ip = 'router' AND dst_ip = ?", (client_ip,))
+    await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+    await execute_write("DELETE FROM router_allowed_ports WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+
+    await execute_write(
+        "INSERT INTO temp_bans (server_ip, dst_ip, expire_time, reason) VALUES (?, ?, ?, ?)",
+        ("router", client_ip, "2099-01-01T00:00:00", "Test ban"),
+    )
+    await execute_write(
+        "INSERT INTO temp_port_bans (server_ip, client_ip, port, protocol, expire_time, reason) VALUES (?, ?, ?, ?, ?, ?)",
+        ("router", client_ip, 22, "tcp", "2099-01-01T00:00:00", "Test port ban"),
+    )
+
+    try:
+        with settings.override(
+            router_monitor_enable=True,
+            router_type="opnsense",
+            opnsense_api_key="k",
+            opnsense_api_secret="s",
+            opnsense_ban_alias="sentinel_blocked_ips",
+            opnsense_lan_interface="lan",
+        ):
+            with patch.object(OPNsenseAPIClient, "delete_from_alias", AsyncMock(return_value=(True, "ok"))) as mock_del_alias, \
+                 patch.object(OPNsenseAPIClient, "search_rules", AsyncMock(return_value=(True, [{"uuid": "u-pblock", "description": "SENTINEL-PORT-BLOCK:192.168.1.100:22:tcp"}], ""))), \
+                 patch.object(OPNsenseAPIClient, "delete_rule", AsyncMock(return_value=(True, ""))) as mock_del_rule, \
+                 patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock(return_value=(True, ""))), \
+                 patch.object(OPNsenseAPIClient, "add_rule", AsyncMock(return_value=(True, "u-should-not-create", ""))) as mock_add_rule:
+
+                ok, desc = await allow_router_port(client_ip, 0, proto="all", reason="From TG alert")
+                assert ok is True
+                assert "OPNsense" in desc
+                mock_del_alias.assert_awaited_once_with("sentinel_blocked_ips", client_ip)
+                mock_del_rule.assert_awaited_once_with("u-pblock")
+                mock_add_rule.assert_not_called()
+
+            assert await execute_read_one("SELECT 1 FROM temp_bans WHERE server_ip='router' AND dst_ip=?", (client_ip,)) is None
+            assert await execute_read_one("SELECT 1 FROM temp_port_bans WHERE server_ip='router' AND client_ip=?", (client_ip,)) is None
+            assert await is_router_port_allowed(client_ip, 0, "all") is True
+            assert await is_router_port_allowed(client_ip, 22, "tcp") is True
+            assert await is_router_port_allowed(client_ip, 137, "udp") is True
+
+            # Subsequent threat events for this client are suppressed by router_allowed_ports without banning/alerting
+            with patch("modules.router.monitor.router_handlers.ban_router_ip", AsyncMock()) as mock_ban, \
+                 patch("modules.router.monitor.router_handlers.send_alert_to_admins", AsyncMock()) as mock_alert:
+                await _process_router_event(
+                    "Filterlog",
+                    {
+                        "src_ip": client_ip,
+                        "src_port": 55555,
+                        "dst_host": "192.168.1.1",
+                        "dst_port": 22,
+                        "proto": "TCP",
+                        "is_threat": True,
+                        "should_autoban": True,
+                    },
+                )
+                mock_ban.assert_not_called()
+                mock_alert.assert_not_called()
+
+            with patch.object(OPNsenseAPIClient, "search_rules", AsyncMock(return_value=(True, [], ""))):
+                ok_dis, _ = await disallow_router_port(client_ip, 0, proto="all")
+                assert ok_dis is True
+                assert await is_router_port_allowed(client_ip, 0, "all") is False
+    finally:
+        await execute_write("DELETE FROM temp_bans WHERE server_ip = 'router' AND dst_ip = ?", (client_ip,))
+        await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+        await execute_write("DELETE FROM router_allowed_ports WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+
+
+@pytest.mark.asyncio
+async def test_opnsense_setup_logging_rules_cleans_legacy_allow_rules():
+    from core.config import settings
+    from modules.router.backends.opnsense import OPNsenseRouterBackend
+
+    backend = OPNsenseRouterBackend()
+    fake_api = MagicMock()
+    fake_api.is_configured = True
+    fake_api.ensure_ban_alias_and_rule = AsyncMock(return_value=(True, "ok"))
+    fake_api.search_rules = AsyncMock(
+        return_value=(
+            True,
+            [
+                {"uuid": "u-leg-1", "description": "SENTINEL-PORT-ALLOW:192.168.1.100:0:all"},
+                {"uuid": "u-leg-2", "description": "SENTINEL-PORT-ALLOW:192.168.1.2:138:udp"},
+                {"uuid": "u-leg-3", "description": "SENTINEL-PORT-ALLOW:192.168.1.3:137:udp"},
+                {"uuid": "u-keep-block", "description": "SENTINEL-PORT-BLOCK:192.168.1.5:22:tcp"},
+                {"uuid": "u-keep-user", "description": "Route LAN_VPN_Clients via VPN_GW"},
+            ],
+            "",
+        )
+    )
+    fake_api.delete_rule = AsyncMock(return_value=(True, ""))
+    fake_api.apply_filter = AsyncMock(return_value=(True, ""))
+
+    with settings.override(
+        router_monitor_enable=True,
+        router_type="opnsense",
+        router_monitor_mode="syslog_udp",
+        opnsense_api_key="k",
+        opnsense_api_secret="s",
+    ):
+        with patch.object(backend, "_get_api", return_value=fake_api):
+            ok = await backend.setup_logging_rules()
+            assert ok is True
+
+    deleted_uuids = [c.args[0] for c in fake_api.delete_rule.call_args_list]
+    assert deleted_uuids == ["u-leg-1", "u-leg-2", "u-leg-3"]
+    fake_api.apply_filter.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_opnsense_ui_labels_and_netbios_broadcast_guard():
+    from core.config import settings
+    from core.messages.i18n import translator
+    from core.messages.router import (
+        get_router_allow_port_menu_text,
+        get_router_client_details_card,
+        get_router_text,
+    )
+    from modules.router.monitor.router_handlers import _process_router_event
+
+    orig_lang = translator.get_lang()
+    try:
+        with settings.override(router_type="opnsense"):
+            translator.set_lang("ru")
+            assert "Игнорировать" in get_router_text("btn_allow_all_alert")
+            assert "Игнорировать порты/алерты устройства в боте" in get_router_text("btn_allow_all_ports")
+            assert "OPNsense" in get_router_allow_port_menu_text("192.168.1.100")
+            card_ru = get_router_client_details_card(
+                "client",
+                "192.168.1.100",
+                "aa:bb:cc:dd:ee:ff",
+                True,
+                None,
+                [],
+                [{"port": 0, "protocol": "all"}],
+            )
+            assert "Исключения IPS" in card_ru
+            assert "игнорируются в боте" in card_ru
+
+            translator.set_lang("en")
+            assert "Ignore" in get_router_text("btn_allow_all_alert")
+            assert "Ignore Device Ports/Alerts in Bot" in get_router_text("btn_allow_all_ports")
+            assert "OPNsense" in get_router_allow_port_menu_text("192.168.1.100")
+    finally:
+        translator.set_lang(orig_lang)
+
+    # Even if an older native core flags UDP 137/138 or subnet broadcast as exploit_port, Python guard suppresses it
+    with settings.override(
+        router_monitor_enable=True,
+        router_auto_ban=True,
+        router_sensitive_ports="22,8006,2222,3389",
+    ):
+        with patch("modules.router.monitor.router_handlers.ban_router_ip", AsyncMock()) as mock_ban, \
+             patch("modules.router.monitor.router_handlers.send_alert_to_admins", AsyncMock()) as mock_alert:
+            for dst, port, proto in (
+                ("192.168.1.255", 137, "UDP"),
+                ("192.168.10.1", 137, "UDP"),
+                ("192.168.1.255", 138, "UDP"),
+                ("192.168.1.255", 22, "TCP"),
+            ):
+                await _process_router_event(
+                    "Filterlog",
+                    {
+                        "src_ip": "192.168.1.100",
+                        "src_port": 137,
+                        "dst_host": dst,
+                        "dst_port": port,
+                        "proto": proto,
+                        "is_threat": True,
+                        "should_autoban": True,
+                        "threat_type": "exploit_port",
+                    },
+                )
+            mock_ban.assert_not_called()
+            mock_alert.assert_not_called()
+
+        # If admin explicitly configures 137 in ROUTER_SENSITIVE_PORTS, unicast 137/UDP is still evaluated
+        from core import sentinel_core_bridge
+        from modules.router.monitor import router_handlers
+
+        sentinel_core_bridge.reset_alert_throttle("router_autoban")
+        router_handlers._recent_autobans.pop("192.168.1.101", None)
+        with settings.override(router_sensitive_ports="22,8006,2222,3389,137"):
+            with patch("modules.router.monitor.router_handlers.ban_router_ip", AsyncMock(return_value=(True, "ok"))) as mock_ban, \
+                 patch("modules.router.monitor.router_handlers.send_alert_to_admins", AsyncMock()) as mock_alert:
+                await _process_router_event(
+                    "Filterlog",
+                    {
+                        "src_ip": "192.168.1.101",
+                        "src_port": 137,
+                        "dst_host": "192.168.10.1",
+                        "dst_port": 137,
+                        "proto": "UDP",
+                        "is_threat": True,
+                        "should_autoban": True,
+                        "threat_type": "exploit_port",
+                    },
+                )
+                mock_ban.assert_awaited_once()
+                mock_alert.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_opnsense_alert_block_and_unblock_specific_port():
+    from core.config import settings
+    from core.db import execute_read_one, execute_write
+    from modules.router.backends.opnsense_api import OPNsenseAPIClient
+    from modules.router.handlers import cb_router_block_port_alert_action, cb_router_unblock_port_alert_action
+
+    client_ip = "192.168.1.102"
+    await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+
+    cb_mock = AsyncMock()
+    cb_mock.message = AsyncMock()
+    cb_mock.message.chat.id = 12345
+    cb_mock.message.message_id = 55
+    cb_mock.message.text = "Alert: 192.168.1.102:60276 -> 198.51.100.50:22"
+
+    try:
+        with settings.override(
+            router_monitor_enable=True,
+            router_type="opnsense",
+            opnsense_api_key="k",
+            opnsense_api_secret="s",
+            opnsense_lan_interface="lan",
+        ):
+            with patch.object(OPNsenseAPIClient, "search_rules", AsyncMock(side_effect=[
+                (True, [], ""),
+                (True, [{"uuid": "u-blk-22", "description": "SENTINEL-PORT-BLOCK:192.168.1.102:22:tcp"}], ""),
+            ])), \
+                 patch.object(OPNsenseAPIClient, "add_rule", AsyncMock(return_value=(True, "u-blk-22", ""))) as mock_add, \
+                 patch.object(OPNsenseAPIClient, "delete_rule", AsyncMock(return_value=(True, ""))) as mock_del, \
+                 patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock(return_value=(True, ""))), \
+                 patch.object(OPNsenseAPIClient, "kill_states", AsyncMock(return_value=(True, ""))), \
+                 patch("modules.router.handlers.edit_rich_message", AsyncMock()) as mock_edit:
+
+                cb_mock.data = f"r_bl_alert:{client_ip}:22:tcp"
+                await cb_router_block_port_alert_action(cb_mock)
+
+                added_rule = mock_add.call_args[0][0]
+                assert added_rule["action"] == "block"
+                assert added_rule["quick"] == "1"
+                assert added_rule["source_net"] == client_ip
+                assert added_rule["destination_port"] == "22"
+                assert added_rule["description"] == f"SENTINEL-PORT-BLOCK:{client_ip}:22:tcp"
+                assert await execute_read_one(
+                    "SELECT 1 FROM temp_port_bans WHERE server_ip='router' AND client_ip=? AND port=22 AND protocol='tcp'",
+                    (client_ip,),
+                ) is not None
+
+                cb_mock.message.text = mock_edit.call_args.kwargs["text"]
+                cb_mock.data = f"r_ub_alert:{client_ip}:22:tcp"
+                await cb_router_unblock_port_alert_action(cb_mock)
+
+                mock_del.assert_awaited_once_with("u-blk-22")
+                assert await execute_read_one(
+                    "SELECT 1 FROM temp_port_bans WHERE server_ip='router' AND client_ip=? AND port=22 AND protocol='tcp'",
+                    (client_ip,),
+                ) is None
+    finally:
+        await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
 
 
 @pytest.mark.asyncio

@@ -666,6 +666,64 @@ async def test_router_allow_callbacks():
 
 
 @pytest.mark.asyncio
+async def test_router_block_and_unblock_port_alert_callbacks():
+    from modules.router.handlers import (
+        cb_router_block_port_alert_action,
+        cb_router_unblock_port_alert_action,
+    )
+    from core.config import settings
+    from core.db import add_router_allowed_port, execute_read_one, execute_write, is_router_port_allowed
+
+    client_ip = "192.168.1.102"
+    await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+    await add_router_allowed_port(client_ip, 22, protocol="tcp", reason="Old allow")
+
+    cb_mock = AsyncMock()
+    cb_mock.message = AsyncMock()
+    cb_mock.message.chat.id = 12345
+    cb_mock.message.message_id = 77
+    cb_mock.message.text = "Router Port Alert"
+
+    try:
+        with settings.override(router_monitor_enable=True, router_type="openwrt"):
+            with patch("modules.router.router.run_router_ssh_cmd", AsyncMock(return_value=(True, "OK", ""))), \
+                 patch("modules.router.handlers.edit_rich_message", AsyncMock()) as mock_edit:
+                cb_mock.data = f"r_bl_alert:{client_ip}:22:tcp"
+                await cb_router_block_port_alert_action(cb_mock)
+
+                row = await execute_read_one(
+                    "SELECT * FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ? AND port = 22 AND protocol = 'tcp'",
+                    (client_ip,),
+                )
+                assert row is not None
+                assert await is_router_port_allowed(client_ip, 22, "tcp") is False
+
+                edit_kwargs = mock_edit.call_args.kwargs
+                assert "22/tcp" in edit_kwargs["text"]
+                kb_btns = [b.callback_data for r in edit_kwargs["reply_markup"].inline_keyboard for b in r if b.callback_data]
+                assert f"r_ub_alert:{client_ip}:22:tcp" in kb_btns
+                assert f"router_block:{client_ip}" in kb_btns
+
+                cb_mock.message.text = edit_kwargs["text"]
+                cb_mock.data = f"r_ub_alert:{client_ip}:22:tcp"
+                await cb_router_unblock_port_alert_action(cb_mock)
+
+                row_after = await execute_read_one(
+                    "SELECT * FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ? AND port = 22 AND protocol = 'tcp'",
+                    (client_ip,),
+                )
+                assert row_after is None
+                restored_kwargs = mock_edit.call_args.kwargs
+                assert "22/tcp" not in restored_kwargs["text"]
+                restored_cbs = [b.callback_data for r in restored_kwargs["reply_markup"].inline_keyboard for b in r if b.callback_data]
+                assert f"r_bl_alert:{client_ip}:22:tcp" in restored_cbs
+                assert f"r_al_alert:{client_ip}:22:tcp" in restored_cbs
+    finally:
+        await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+        await execute_write("DELETE FROM router_allowed_ports WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+
+
+@pytest.mark.asyncio
 async def test_unban_router_ip_bounded_command():
     from modules.router.router import unban_router_ip
     from core.config import settings

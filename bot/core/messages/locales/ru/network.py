@@ -63,15 +63,21 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Осн
                                  '| **🎯 Назначение** | `{dst_host}:{dst_port}` |\n'
                                  '\n'
                                  '*Sentinel Security Guard • Время: {timestamp}*',
-            'btn_unblock_ip_router': '🟢 Разблокировать IP на роутере',
-            'btn_block_ip_router': '🛑 Заблокировать IP на роутере',
+            'btn_unblock_ip_router': '🟢 Разблокировать IP',
+            'btn_block_ip_router': '🛑 Заблокировать IP',
+            'btn_block_port_alert': '🔒 Блок порт {port}',
+            'btn_unblock_port_alert': '🟢 Снять блок {port}/{proto}',
             'btn_allow_port_alert': '🟢 Разрешить {port}',
+            'btn_allow_port_alert_opnsense': '🛡 Игнор {port} в IPS',
             'btn_allow_all_alert': '🌐 Разрешить все порты',
+            'btn_allow_all_alert_opnsense': '🛡 Игнорировать порты/алерты в боте',
             'btn_ban_all_full': '🛑 Заблокировать полностью',
             'btn_unban_all_full': '🟢 Разблокировать полностью',
             'btn_ban_port_menu': '🔒 Заблокировать порт/сервис',
             'btn_allow_port_menu': '🟢 Разрешить порт/сервис',
+            'btn_allow_port_menu_opnsense': '🛡 Исключения IPS (порты)',
             'btn_allow_all_ports': '🌐 Разрешить все порты (Доверенный)',
+            'btn_allow_all_ports_opnsense': '🛡 Игнорировать порты/алерты устройства в боте',
             'btn_manage_bans': '🔎 Управление блокировками ({count})',
             'btn_manage_rules': '🔎 Управление правилами ({count})',
             'btn_back_to_clients': '🔙 Назад к списку клиентов',
@@ -83,6 +89,7 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Осн
             'btn_custom_port': '✏️ Ввести порт вручную...',
             'btn_unban_port_action': '❌ Снять блок {port}/{proto}',
             'btn_disallow_port_action': '❌ Запретить {port}/{proto}',
+            'btn_disallow_port_action_opnsense': '❌ Убрать исключение {port}/{proto}',
             'btn_unban_all_action': '🟢 Снять полную блокировку',
             'dur_1_hour': '1 час',
             'dur_1_day': '1 день',
@@ -100,11 +107,21 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Осн
                                          '\n'
                                          'Выберите сервис или порт для постоянного разрешения (трафик не будет '
                                          'блокироваться и вызывать алерты):',
+            'prompt_allow_port_service_opnsense': '🛡 <b>Исключения Router IPS для устройства {ip}</b>\n'
+                                                  '\n'
+                                                  'Выберите порт или режим игнорирования в боте (снимает блокировки '
+                                                  'бота и подавляет алерты, <b>не изменяя</b> маршрутизацию/PBR и '
+                                                  'запреты OPNsense):',
             'prompt_custom_allow_port_input': '🟢 <b>Разрешение порта для устройства {ip}</b>\n'
                                               '\n'
                                               'Введите номер порта (1-65535) или порт/протокол (например: '
                                               '<code>8080</code>, <code>8080/tcp</code>, <code>53/udp</code> или '
                                               '<code>0</code> для всех портов):',
+            'prompt_custom_allow_port_input_opnsense': '🛡 <b>Исключение IPS по порту для устройства {ip}</b>\n'
+                                                       '\n'
+                                                       'Введите номер порта (1-65535) или порт/протокол (например: '
+                                                       '<code>8080</code>, <code>8080/tcp</code>, <code>53/udp</code> '
+                                                       'или <code>0</code> для игнорирования всех портов/алертов в боте):',
             'active_bans_header': '🔎 <b>Активные правила для устройства {ip}:</b>\n\n',
             'active_ban_ip_item': ' • <b>Полная блокировка IP</b> (Истекает: {expire})\n',
             'active_ban_port_item': ' • <b>Порт {port}/{proto}</b> (Истекает: {expire})\n',
@@ -117,11 +134,16 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Осн
             'action_unbanning_port_ssh': 'Снимаю блокировку порта {port}/{proto} по SSH...',
             'action_banning_port_ssh': 'Добавляю правила блокировки порта по SSH...',
             'action_allowing_port_ssh': 'Добавляю правила разрешения порта по SSH...',
+            'action_allowing_port_opnsense': 'Сохраняю исключение IPS в боте...',
             'action_disallowing_port_ssh': 'Удаляю правила разрешения порта по SSH...',
+            'action_disallowing_port_opnsense': 'Удаляю исключение IPS...',
             'port_blocked_success': 'Порт {port}/{proto} успешно заблокирован!',
+            'port_blocked_alert_success': '🔒 Порт {port}/{proto} заблокирован для {ip} (1 ч)!',
             'port_unblocked_success': 'Блокировка порта {port}/{proto} снята!',
             'port_allowed_success': '🟢 Порт {port}/{proto} успешно разрешен для {ip}!',
+            'port_allowed_success_opnsense': '🛡 Исключение IPS ({port}/{proto}) включено для {ip} (правила OPNsense не изменены)!',
             'port_disallowed_success': 'Разрешение для порта {port}/{proto} снято!',
+            'port_disallowed_success_opnsense': 'Исключение IPS для {port}/{proto} удалено!',
             'ip_blocked_successfully': '🛑 IP {ip} успешно заблокирован на роутере!',
             'ip_block_failed': '❌ Ошибка блокировки: {desc}',
             'ip_block_error': 'Ошибка при блокировке: {e}',
@@ -141,8 +163,11 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Осн
             'col_net_status': 'Статус сети',
             'col_ban_status': 'Статус блокировки',
             'col_allowed_ports': 'Разрешенные порты',
+            'col_allowed_ports_opnsense': 'Исключения IPS',
             'allowed_ports_all': '🌐 Все порты (Доверенный)',
+            'allowed_ports_all_opnsense': '🛡 Все порты/алерты игнорируются в боте',
             'allowed_ports_none': 'По умолчанию',
+            'allowed_ports_none_opnsense': 'Нет (проверяются все порты)',
             'status_active': '🟢 Активен',
             'status_offline': '⚪ Офлайн',
             'ban_status_full': '🛑 Заблокирован полностью',
@@ -155,6 +180,8 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Осн
             'reason_manual_tg': 'Вручную из TG',
             'reason_from_alert_tg': 'Из алерта TG',
             'port_allowed_footer': '\n\n🟢 <b>Порт {port}/{proto} разрешен для клиента {ip}!</b>',
+            'port_allowed_footer_opnsense': '\n\n🛡 <b>Исключение IPS ({port}/{proto}) включено для {ip} (PBR и правила OPNsense не изменены)!</b>',
+            'port_blocked_footer': '\n\n🔒 <b>Порт {port}/{proto} заблокирован для клиента {ip} (на 1 ч)!</b>',
             'btn_copy_ip': '📋 Скопировать IP',
             'alert_port_reason': 'Порт {port} ({proto})',
             'err_monitor_disabled_cfg': 'Мониторинг роутера отключен в конфиге',
@@ -190,12 +217,12 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Осн
             'desc_allow_all_ipt_comment': 'Все порты разрешены (iptables с комментом)',
             'desc_allow_all_ipt': 'Все порты разрешены (iptables)',
             'desc_allow_all_generic': 'Все порты разрешены',
-            'desc_allow_all_opnsense': 'Все порты разрешены (OPNsense Filter API)',
+            'desc_allow_all_opnsense': 'Все порты/алерты устройства игнорируются в Router IPS (правила OPNsense не изменены)',
             'desc_allow_port_nft': 'Порт {port}/{proto} разрешен (nftables)',
             'desc_allow_port_ipt_comment': 'Порт {port}/{proto} разрешен (iptables с комментом)',
             'desc_allow_port_ipt': 'Порт {port}/{proto} разрешен (iptables)',
             'desc_allow_port_generic': 'Порт {port}/{proto} разрешен',
-            'desc_allow_port_opnsense': 'Порт {port}/{proto} разрешен (OPNsense Filter API)',
+            'desc_allow_port_opnsense': 'Порт {port}/{proto} игнорируется в Router IPS (правила OPNsense не изменены)',
             'desc_disallow_db_only': 'Разрешение удалено из базы данных',
             'desc_disallow_failed': 'Не удалось снять разрешение порта на роутере',
             'desc_disallow_success': 'Разрешение порта успешно снято'},

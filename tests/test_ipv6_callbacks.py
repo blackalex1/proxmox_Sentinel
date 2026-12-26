@@ -6,10 +6,12 @@ async def test_router_ipv6_callbacks():
     from modules.router.handlers import (
         cb_router_allow_port_action,
         cb_router_allow_alert_action,
+        cb_router_block_port_alert_action,
         cb_router_disallow_port_action,
         cb_router_ban_all_action,
         cb_router_ban_port_action,
         cb_router_unban_port_action,
+        cb_router_unblock_port_alert_action,
         handle_router_block_ip,
         handle_router_unblock_ip,
     )
@@ -73,6 +75,19 @@ async def test_router_ipv6_callbacks():
             cb_mock.data = "router_unblock:2001:db8::cafe"
             await handle_router_unblock_ip(cb_mock)
             mock_sys_unban.assert_called_once_with("2001:db8::cafe")
+
+        # 8. Быстрая блокировка и разблокировка порта из алерта с IPv6
+        with patch("modules.router.handlers.ban_router_port", AsyncMock(return_value=(True, "OK"))) as mock_alert_ban_p:
+            cb_mock.data = "r_bl_alert:2001:db8::cafe:8006:tcp"
+            assert len(cb_mock.data.encode("utf-8")) <= 64
+            await cb_router_block_port_alert_action(cb_mock)
+            mock_alert_ban_p.assert_called_once_with("2001:db8::cafe", 8006, proto="tcp", reason="Из алерта TG")
+
+        with patch("modules.router.handlers.unban_router_port", AsyncMock(return_value=(True, "OK"))) as mock_alert_unban_p:
+            cb_mock.data = "r_ub_alert:2001:db8::cafe:8006:tcp"
+            assert len(cb_mock.data.encode("utf-8")) <= 64
+            await cb_router_unblock_port_alert_action(cb_mock)
+            mock_alert_unban_p.assert_called_once_with("2001:db8::cafe", 8006, proto="tcp")
 
         # Очистка
         from modules.router.router import disallow_router_port

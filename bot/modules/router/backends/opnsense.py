@@ -1,3 +1,4 @@
+import inspect
 import ipaddress
 import logging
 import os
@@ -212,49 +213,71 @@ class OPNsenseRouterBackend:
         return True, get_router_text("desc_unban_port_success")
 
     async def allow_port(self, ip: str, port: int, proto: str, *, ssh_cmd: Optional[SSHRunner] = None) -> Tuple[bool, str]:
-        api = self._get_api()
-        if not api.is_configured:
-            return False, get_router_text("err_opnsense_api_required")
-
+        # On OPNsense, never create pass quick rules on sequence=1: they intercept traffic before
+        # Policy-Based Routing (VPN/Multi-WAN gateways) and bypass admin block rules.
+        # Alert/autoban suppression is handled in the bot's router_allowed_ports database.
         is_all = (port == 0 or proto == "all")
-        tag = _rule_tag("SENTINEL-PORT-ALLOW", ip, port, proto)
-        await self._delete_rules_by_description(api, tag)
-
-        rule_payload: Dict[str, Any] = {
-            "enabled": "1",
-            "sequence": "1",
-            "action": "pass",
-            "quick": "1",
-            "log": "0",
-            "interface": self._lan_iface,
-            "ipprotocol": _ip_protocol_flag(ip),
-            "protocol": "any" if is_all else proto.lower(),
-            "source_net": ip,
-            "destination_net": "any",
-            "description": tag,
-        }
-        if not is_all:
-            rule_payload["destination_port"] = str(port)
-
-        ok, _, err = await api.add_rule(rule_payload)
-        if not ok:
-            return False, get_router_text("desc_opnsense_err", desc=err)
-        apply_ok, apply_err = await api.apply_filter()
-        if not apply_ok:
-            return False, get_router_text("desc_opnsense_err", desc=apply_err)
-
-        msg = get_router_text("desc_allow_all_opnsense") if is_all else get_router_text("desc_allow_port_opnsense", port=port, proto=proto)
+        msg = (
+            get_router_text("desc_allow_all_opnsense")
+            if is_all
+            else get_router_text("desc_allow_port_opnsense", port=port, proto=proto)
+        )
         return True, msg
 
     async def disallow_port(self, ip: str, port: int, proto: str, *, ssh_cmd: Optional[SSHRunner] = None) -> Tuple[bool, str]:
         api = self._get_api()
-        if not api.is_configured:
-            return False, get_router_text("err_opnsense_api_required")
-        tag = _rule_tag("SENTINEL-PORT-ALLOW", ip, port, proto)
-        ok, err = await self._delete_rules_by_description(api, tag)
-        if not ok:
-            return False, err or get_router_text("desc_disallow_failed")
+        if api.is_configured:
+            tag = _rule_tag("SENTINEL-PORT-ALLOW", ip, port, proto)
+            ok, err = await self._delete_rules_by_description(api, tag)
+            if not ok:
+                return False, err or get_router_text("desc_disallow_failed")
         return True, get_router_text("desc_disallow_success")
+
+    async def cleanup_legacy_port_allow_rules(
+        self,
+        *,
+        api: Optional[OPNsenseAPIClient] = None,
+    ) -> Tuple[int, str]:
+        """Removes legacy SENTINEL-PORT-ALLOW:* filter rules that can override PBR and block policies."""
+        client = api if api is not None else self._get_api()
+        if not getattr(client, "is_configured", False):
+            return 0, ""
+
+        search_call = client.search_rules("SENTINEL-PORT-ALLOW:")
+        search_res = await search_call if inspect.isawaitable(search_call) else search_call
+        if not isinstance(search_res, tuple) or len(search_res) != 3:
+            return 0, ""
+        ok, rows, err = search_res
+        if not ok:
+            return 0, err or "search_rules failed"
+
+        matching_uuids = [
+            str(r["uuid"])
+            for r in (rows or [])
+            if isinstance(r, dict)
+            and r.get("uuid")
+            and str(r.get("description") or "").strip().startswith("SENTINEL-PORT-ALLOW:")
+        ]
+        if not matching_uuids:
+            return 0, ""
+
+        deleted = 0
+        for uuid in matching_uuids:
+            del_call = client.delete_rule(uuid)
+            del_res = await del_call if inspect.isawaitable(del_call) else del_call
+            if isinstance(del_res, tuple) and len(del_res) >= 2 and not del_res[0]:
+                if deleted > 0:
+                    apply_call = client.apply_filter()
+                    if inspect.isawaitable(apply_call):
+                        await apply_call
+                return deleted, str(del_res[1] or f"delete_rule failed for {uuid}")
+            deleted += 1
+
+        apply_call = client.apply_filter()
+        apply_res = await apply_call if inspect.isawaitable(apply_call) else apply_call
+        if isinstance(apply_res, tuple) and len(apply_res) >= 2 and not apply_res[0]:
+            return deleted, str(apply_res[1] or "apply_filter failed")
+        return deleted, ""
 
     async def get_clients(self, *, ssh_cmd: Optional[SSHRunner] = None) -> List[Dict]:
         runner = ssh_cmd or _default_ssh_cmd()
@@ -429,6 +452,11 @@ class OPNsenseRouterBackend:
             api_ok, err = await api.ensure_ban_alias_and_rule(self._alias_name, interface=self._lan_iface)
             if not api_ok:
                 logging.warning("[OPNsense] Ban alias check warning: %s", err)
+            cleaned_cnt, clean_err = await self.cleanup_legacy_port_allow_rules(api=api)
+            if clean_err:
+                logging.warning("[OPNsense] Legacy port-allow cleanup warning: %s", clean_err)
+            elif cleaned_cnt > 0:
+                logging.info("[OPNsense] Removed %d legacy SENTINEL-PORT-ALLOW rule(s).", cleaned_cnt)
 
         mode = (getattr(settings, "router_monitor_mode", "") or "").strip().lower()
         if mode == "syslog_udp":

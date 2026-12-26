@@ -62,15 +62,21 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Primar
                                  '| **🎯 Target** | `{dst_host}:{dst_port}` |\n'
                                  '\n'
                                  '*Sentinel Security Guard • Time: {timestamp}*',
-            'btn_unblock_ip_router': '🟢 Unblock IP on router',
-            'btn_block_ip_router': '🛑 Block IP on router',
+            'btn_unblock_ip_router': '🟢 Unblock IP',
+            'btn_block_ip_router': '🛑 Block IP',
+            'btn_block_port_alert': '🔒 Block Port {port}',
+            'btn_unblock_port_alert': '🟢 Unblock {port}/{proto}',
             'btn_allow_port_alert': '🟢 Allow {port}',
+            'btn_allow_port_alert_opnsense': '🛡 Ignore {port} in IPS',
             'btn_allow_all_alert': '🌐 Allow All Ports',
+            'btn_allow_all_alert_opnsense': '🛡 Ignore Ports/Alerts in Bot',
             'btn_ban_all_full': '🛑 Block Completely',
             'btn_unban_all_full': '🟢 Unblock Completely',
             'btn_ban_port_menu': '🔒 Block Port/Service',
             'btn_allow_port_menu': '🟢 Allow Port/Service',
+            'btn_allow_port_menu_opnsense': '🛡 IPS Exclusions (Ports)',
             'btn_allow_all_ports': '🌐 Allow All Ports (Trusted)',
+            'btn_allow_all_ports_opnsense': '🛡 Ignore Device Ports/Alerts in Bot',
             'btn_manage_bans': '🔎 Manage Restrictions ({count})',
             'btn_manage_rules': '🔎 Manage Rules ({count})',
             'btn_back_to_clients': '🔙 Back to Clients List',
@@ -82,6 +88,7 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Primar
             'btn_custom_port': '✏️ Enter Port Manually...',
             'btn_unban_port_action': '❌ Remove block {port}/{proto}',
             'btn_disallow_port_action': '❌ Revoke {port}/{proto}',
+            'btn_disallow_port_action_opnsense': '❌ Remove Exclusion {port}/{proto}',
             'btn_unban_all_action': '🟢 Remove full block',
             'dur_1_hour': '1 hour',
             'dur_1_day': '1 day',
@@ -98,11 +105,21 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Primar
                                          '\n'
                                          'Select a service or port to permanently whitelist (traffic will not be '
                                          'blocked or trigger alerts):',
+            'prompt_allow_port_service_opnsense': '🛡 <b>Router IPS Exclusions for Device {ip}</b>\n'
+                                                  '\n'
+                                                  'Select a port or mode to ignore in the bot (lifts bot blocks and '
+                                                  'suppresses alerts <b>without modifying</b> OPNsense routing/PBR '
+                                                  'or block rules):',
             'prompt_custom_allow_port_input': '🟢 <b>Allow Port for Device {ip}</b>\n'
                                               '\n'
                                               'Enter port number (1-65535) or port/proto (e.g. <code>8080</code>, '
                                               '<code>8080/tcp</code>, <code>53/udp</code> or <code>0</code> for all '
                                               'ports):',
+            'prompt_custom_allow_port_input_opnsense': '🛡 <b>IPS Port Exclusion for Device {ip}</b>\n'
+                                                       '\n'
+                                                       'Enter port number (1-65535) or port/proto (e.g. '
+                                                       '<code>8080</code>, <code>8080/tcp</code>, <code>53/udp</code> '
+                                                       'or <code>0</code> to ignore all ports/alerts in the bot):',
             'active_bans_header': '🔎 <b>Active rules for device {ip}:</b>\n\n',
             'active_ban_ip_item': ' • <b>Full IP Block</b> (Expires: {expire})\n',
             'active_ban_port_item': ' • <b>Port {port}/{proto}</b> (Expires: {expire})\n',
@@ -115,11 +132,16 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Primar
             'action_unbanning_port_ssh': 'Removing port {port}/{proto} block via SSH...',
             'action_banning_port_ssh': 'Adding port block rules via SSH...',
             'action_allowing_port_ssh': 'Adding port allow rules via SSH...',
+            'action_allowing_port_opnsense': 'Saving bot IPS exclusion...',
             'action_disallowing_port_ssh': 'Removing port allow rules via SSH...',
+            'action_disallowing_port_opnsense': 'Removing IPS exclusion...',
             'port_blocked_success': 'Port {port}/{proto} successfully blocked!',
+            'port_blocked_alert_success': '🔒 Port {port}/{proto} blocked for {ip} (1h)!',
             'port_unblocked_success': 'Port {port}/{proto} block removed!',
             'port_allowed_success': '🟢 Port {port}/{proto} allowed for {ip}!',
+            'port_allowed_success_opnsense': '🛡 IPS exclusion ({port}/{proto}) enabled for {ip} (OPNsense rules unchanged)!',
             'port_disallowed_success': 'Permission for port {port}/{proto} revoked!',
+            'port_disallowed_success_opnsense': 'IPS exclusion for {port}/{proto} removed!',
             'ip_blocked_successfully': '🛑 IP {ip} successfully blocked on router!',
             'ip_block_failed': '❌ Block error: {desc}',
             'ip_block_error': 'Error during block: {e}',
@@ -138,8 +160,11 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Primar
             'col_net_status': 'Network Status',
             'col_ban_status': 'Restriction Status',
             'col_allowed_ports': 'Allowed Ports',
+            'col_allowed_ports_opnsense': 'IPS Exclusions',
             'allowed_ports_all': '🌐 All Ports (Trusted)',
+            'allowed_ports_all_opnsense': '🛡 All Ports/Alerts Ignored in Bot',
             'allowed_ports_none': 'Default',
+            'allowed_ports_none_opnsense': 'None (all ports monitored)',
             'status_active': '🟢 Active',
             'status_offline': '⚪ Offline',
             'ban_status_full': '🛑 Fully Blocked',
@@ -152,6 +177,8 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Primar
             'reason_manual_tg': 'Manual from TG',
             'reason_from_alert_tg': 'From TG alert',
             'port_allowed_footer': '\n\n🟢 <b>Port {port}/{proto} allowed for client {ip}!</b>',
+            'port_allowed_footer_opnsense': '\n\n🛡 <b>IPS exclusion ({port}/{proto}) enabled for {ip} (OPNsense PBR & rules unchanged)!</b>',
+            'port_blocked_footer': '\n\n🔒 <b>Port {port}/{proto} blocked for client {ip} (1h)!</b>',
             'btn_copy_ip': '📋 Copy IP',
             'alert_port_reason': 'Port {port} ({proto})',
             'err_monitor_disabled_cfg': 'Router monitoring is disabled in config',
@@ -187,12 +214,12 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Primar
             'desc_allow_all_ipt_comment': 'All ports allowed (iptables with comment)',
             'desc_allow_all_ipt': 'All ports allowed (iptables)',
             'desc_allow_all_generic': 'All ports allowed',
-            'desc_allow_all_opnsense': 'All ports allowed (OPNsense Filter API)',
+            'desc_allow_all_opnsense': 'All ports/alerts ignored in Router IPS (OPNsense rules unchanged)',
             'desc_allow_port_nft': 'Port {port}/{proto} allowed (nftables)',
             'desc_allow_port_ipt_comment': 'Port {port}/{proto} allowed (iptables with comment)',
             'desc_allow_port_ipt': 'Port {port}/{proto} allowed (iptables)',
             'desc_allow_port_generic': 'Port {port}/{proto} allowed',
-            'desc_allow_port_opnsense': 'Port {port}/{proto} allowed (OPNsense Filter API)',
+            'desc_allow_port_opnsense': 'Port {port}/{proto} ignored in Router IPS (OPNsense rules unchanged)',
             'desc_disallow_db_only': 'Allow rule removed from database',
             'desc_disallow_failed': 'Failed to revoke port permission on router',
             'desc_disallow_success': 'Port permission successfully revoked'},

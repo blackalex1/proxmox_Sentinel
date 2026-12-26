@@ -15,7 +15,7 @@ from .router import (
     allow_router_port,
     disallow_router_port
 )
-from core.db import execute_read_all, execute_read_one, get_router_allowed_ports
+from core.db import execute_read_all, execute_read_one, get_router_allowed_ports, remove_router_allowed_port
 from core.messages.i18n import get_all_locale_values
 from core.messages.keyboards import get_button_text
 from core.navigation import build_inline_nav_rows
@@ -31,7 +31,7 @@ from core.messages.router import (
     get_router_active_bans_text,
     get_router_text,
 )
-from core.rich import build_inline_button
+from core.rich import build_copy_inline_button, build_inline_button
 from core.sender import edit_rich_message, send_rich_message, safe_callback_answer, safe_edit_text
 
 router = Router()
@@ -468,6 +468,123 @@ async def cb_router_allow_alert_action(callback: CallbackQuery):
                 pass
     else:
         await safe_callback_answer(callback, get_router_text("ip_block_failed", desc=desc), show_alert=True)
+
+
+@router.callback_query(F.data.startswith("r_bl_alert:"))
+async def cb_router_block_port_alert_action(callback: CallbackQuery):
+    raw = callback.data.removeprefix("r_bl_alert:")
+    try:
+        ip, port_str, proto = raw.rsplit(":", 2)
+        port = int(port_str)
+    except ValueError:
+        await safe_callback_answer(callback, get_router_text("invalid_data_format"), show_alert=True)
+        return
+
+    proto_norm = proto.lower()
+    success, desc = await ban_router_port(ip, port, proto=proto_norm, reason=get_router_text("reason_from_alert_tg"))
+    if not success:
+        await safe_callback_answer(callback, get_router_text("ip_block_failed", desc=desc), show_alert=True)
+        return
+
+    await remove_router_allowed_port(ip, port, protocol=proto_norm)
+    await safe_callback_answer(
+        callback,
+        get_router_text("port_blocked_alert_success", port=port, proto=proto_norm, ip=ip),
+        show_alert=True,
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            build_inline_button(
+                get_router_text("btn_unblock_port_alert", port=port, proto=proto_norm),
+                callback_data=f"r_ub_alert:{ip}:{port}:{proto_norm}",
+                emoji_key="green",
+                style="success",
+            )
+        ],
+        [
+            build_inline_button(
+                get_router_text("btn_block_ip_router"),
+                callback_data=f"router_block:{ip}",
+                style="danger",
+            ),
+            build_copy_inline_button(
+                get_router_text("btn_copy_ip"),
+                ip,
+                fallback_callback=f"copy:ip:{ip}",
+            ),
+        ],
+    ])
+    text = callback.message.text if callback.message else None
+    if text:
+        already_marked = any(
+            re.sub(r"<[^>]+>", "", tmpl.format(port=port, proto=proto_norm, ip=ip)).strip() in text
+            for tmpl in get_all_locale_values("router", "port_blocked_footer")
+        )
+        new_text = text if already_marked else text + get_router_text("port_blocked_footer", port=port, proto=proto_norm, ip=ip)
+        try:
+            await edit_rich_message(
+                chat_id=callback.message.chat.id,
+                message_id=callback.message.message_id,
+                text=new_text,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logging.error("failed_to_edit_message_on_ban", e)
+    elif callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=kb)
+        except Exception as e:
+            logging.error("failed_to_change_keyboard_on_ban", e)
+
+
+@router.callback_query(F.data.startswith("r_ub_alert:"))
+async def cb_router_unblock_port_alert_action(callback: CallbackQuery):
+    raw = callback.data.removeprefix("r_ub_alert:")
+    try:
+        ip, port_str, proto = raw.rsplit(":", 2)
+        port = int(port_str)
+    except ValueError:
+        await safe_callback_answer(callback, get_router_text("invalid_data_format"), show_alert=True)
+        return
+
+    proto_norm = proto.lower()
+    success, desc = await unban_router_port(ip, port, proto=proto_norm)
+    if not success:
+        await safe_callback_answer(callback, get_router_text("ip_unblock_failed", desc=desc), show_alert=True)
+        return
+
+    await safe_callback_answer(
+        callback,
+        get_router_text("port_unblocked_success", port=port, proto=proto_norm),
+        show_alert=True,
+    )
+    from .monitor.router_handlers import _build_router_alert_keyboard
+
+    kb = _build_router_alert_keyboard(ip, port, proto_norm, blocked=False)
+    text = callback.message.text if callback.message else None
+    if text:
+        new_text = text
+        for tmpl in get_all_locale_values("router", "port_blocked_footer"):
+            formatted = tmpl.format(port=port, proto=proto_norm, ip=ip)
+            new_text = new_text.replace(formatted, "")
+            plain_marker = re.sub(r"<[^>]+>", "", formatted)
+            new_text = new_text.replace(plain_marker, "")
+        try:
+            await edit_rich_message(
+                chat_id=callback.message.chat.id,
+                message_id=callback.message.message_id,
+                text=new_text,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logging.error("failed_to_edit_message_on_unban", e)
+    elif callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=kb)
+        except Exception as e:
+            logging.error("failed_to_change_keyboard_on_unban", e)
 
 
 # --- Управление активными правилами устройства ---

@@ -1,4 +1,5 @@
 import datetime
+import ipaddress
 import logging
 from aiogram.types import InlineKeyboardMarkup
 from core.config import settings
@@ -37,6 +38,7 @@ def _build_router_alert_keyboard(
 ) -> InlineKeyboardMarkup:
     """Формирует семантическую inline-клавиатуру (Variant 1) для алертов безопасности роутера."""
     proto_norm = proto.lower()
+    has_port = int(dst_port or 0) > 0
     primary_btn = (
         build_inline_button(
             get_router_text("btn_unblock_ip_router"),
@@ -51,31 +53,83 @@ def _build_router_alert_keyboard(
             style="danger",
         )
     )
-    buttons = [
-        [
-            primary_btn,
+    copy_btn = build_copy_inline_button(
+        get_router_text("btn_copy_ip"),
+        src_ip,
+        fallback_callback=f"copy:ip:{src_ip}",
+    )
+    allow_all_btn = build_inline_button(
+        get_router_text("btn_allow_all_alert"),
+        callback_data=f"r_al_alert:{src_ip}:0:all",
+        style="primary",
+        emoji_key="globe",
+    )
+
+    if blocked:
+        buttons = []
+        row1 = [primary_btn]
+        if has_port:
+            row1.append(
+                build_inline_button(
+                    get_router_text("btn_allow_port_alert", port=dst_port),
+                    callback_data=f"r_al_alert:{src_ip}:{dst_port}:{proto_norm}",
+                    style="primary",
+                    emoji_key="green",
+                )
+            )
+        buttons.append(row1)
+        buttons.append([allow_all_btn])
+        buttons.append([copy_btn])
+        return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+    buttons = []
+    row1 = [primary_btn]
+    if has_port:
+        row1.append(
+            build_inline_button(
+                get_router_text("btn_block_port_alert", port=dst_port),
+                callback_data=f"r_bl_alert:{src_ip}:{dst_port}:{proto_norm}",
+                style="danger",
+                emoji_key="lock",
+            )
+        )
+    buttons.append(row1)
+
+    row2 = []
+    if has_port:
+        row2.append(
             build_inline_button(
                 get_router_text("btn_allow_port_alert", port=dst_port),
                 callback_data=f"r_al_alert:{src_ip}:{dst_port}:{proto_norm}",
-                style="primary" if blocked else "success",
+                style="success",
                 emoji_key="green",
-            ),
-        ],
-        [
-            build_inline_button(
-                get_router_text("btn_allow_all_alert"),
-                callback_data=f"r_al_alert:{src_ip}:0:all",
-                style="primary",
-                emoji_key="globe",
-            ),
-            build_copy_inline_button(
-                get_router_text("btn_copy_ip"),
-                src_ip,
-                fallback_callback=f"copy:ip:{src_ip}",
-            ),
-        ],
-    ]
+            )
+        )
+    row2.append(copy_btn)
+    buttons.append(row2)
+    buttons.append([allow_all_btn])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+_DEFAULT_IGNORED_NETBIOS_UDP_PORTS = frozenset({137, 138})
+
+
+def _is_broadcast_or_multicast_ip(ip_str: str) -> bool:
+    """Returns True for broadcast, multicast, or unspecified destination IPs."""
+    trimmed = str(ip_str or "").strip().strip("[]")
+    if not trimmed:
+        return False
+    if trimmed in ("255.255.255.255", "0.0.0.0", "::"):
+        return True
+    try:
+        addr = ipaddress.ip_address(trimmed.split("%", 1)[0])
+    except ValueError:
+        return False
+    if addr.is_unspecified or addr.is_multicast:
+        return True
+    if addr.version == 4 and addr.packed[-1] == 255 and (addr.is_private or addr.is_link_local):
+        return True
+    return False
 
 
 async def _process_router_event(event_type: str, event: dict):
@@ -93,6 +147,14 @@ async def _process_router_event(event_type: str, event: dict):
 
     if not is_threat:
         return
+
+    if _is_broadcast_or_multicast_ip(dst_host):
+        return
+
+    proto_upper = str(proto or "").strip().upper()
+    if proto_upper == "UDP" and int(dst_port) in _DEFAULT_IGNORED_NETBIOS_UDP_PORTS:
+        if int(dst_port) not in settings.get_router_sensitive_ports():
+            return
 
     # Защита от параллельного запуска нескольких банов/проверок одного IP между воркерами через await
     if src_ip in _active_banning_ips:
