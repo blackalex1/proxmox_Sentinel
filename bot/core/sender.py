@@ -104,6 +104,14 @@ async def _dispatch_edit_rich(rich_message: Any, chat_id: Union[int, str], messa
     return await bot(EditMessageText(chat_id=chat_id, message_id=message_id, rich_message=rich_message, **kwargs))
 
 
+def _validate_rich_target_ids(chat_id: Any, message_id: Any = 0, *, require_message_id: bool = False) -> None:
+    """Отклоняет не-строковые/не-целочисленные ID (например, MagicMock/AsyncMock), не давая outbox принимать мусор."""
+    if isinstance(chat_id, bool) or not isinstance(chat_id, (int, str)):
+        raise TypeError(f"Invalid chat_id type: {type(chat_id).__name__}")
+    if require_message_id and (isinstance(message_id, bool) or not isinstance(message_id, int)):
+        raise TypeError(f"Invalid message_id type: {type(message_id).__name__}")
+
+
 async def send_rich_message(
     chat_id: Union[int, str],
     text: Any,
@@ -112,6 +120,7 @@ async def send_rich_message(
     ephemeral_params: Any = None
 ) -> Optional[Any]:
     """Отправка сообщения: напрямую через SendRichMessage при HAS_RICH_API, иначе через bot.send_message."""
+    _validate_rich_target_ids(chat_id)
     cid = 0
     try:
         cid = int(chat_id)
@@ -188,6 +197,7 @@ async def edit_rich_message(
     reply_markup: Any = None
 ) -> Optional[Any]:
     """Редактирование сообщения напрямую через rich EditMessageText или HTML bot.edit_message_text."""
+    _validate_rich_target_ids(chat_id, message_id, require_message_id=True)
     cid = 0
     try:
         cid = int(chat_id)
