@@ -323,6 +323,25 @@ def make_progress_bar(pct: float, length: int = 10) -> str:
     return "■" * filled_length + "□" * (length - filled_length)
 
 
+def make_sleek_bar(pct: float, length: int = 8) -> str:
+    """Генерирует гладкую текстовую шкалу прогресса из символов ▰ и ▱ (вне monospace <code>)."""
+    pct = max(0.0, min(100.0, float(pct or 0.0)))
+    filled_length = int(round(length * pct / 100))
+    if pct > 0.0 and filled_length == 0:
+        filled_length = 1
+    return "▰" * filled_length + "▱" * (length - filled_length)
+
+
+def get_load_emoji(pct: float) -> str:
+    """Возвращает цветовой индикатор нагрузки (🟢/🟡/🔴) по проценту использования."""
+    val = float(pct or 0.0)
+    if val >= 90.0:
+        return "🔴"
+    if val >= 70.0:
+        return "🟡"
+    return "🟢"
+
+
 def parse_geoip_parts(geoip_info) -> tuple[str, str]:
     """Разбирает строку/словарь GeoIP в кортеж (location_str, isp_str)."""
     if not geoip_info:

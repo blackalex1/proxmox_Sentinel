@@ -622,5 +622,191 @@ async def test_spectre_handlers_setup_slave(monkeypatch):
         assert "node-mock-123" in mock_status_msg.edit_text.call_args[0][0]
 
 
+@pytest.mark.asyncio
+async def test_spectre_panel_status_variant_a_and_callbacks(monkeypatch):
+    from aiogram.types import (
+        CopyTextButton,
+        InlineKeyboardMarkup,
+        InputRichBlockButtons,
+        InputRichBlockDetails,
+        InputRichBlockFooter,
+        InputRichBlockSectionHeading,
+        InputRichBlockTable,
+        InputRichMessage,
+        RichTextButton,
+        WebAppInfo,
+    )
+    from core.messages.spectre import build_panel_status_rich_message
+    from handlers.spectre.system import cb_status, cb_status_refresh, cb_top_spectre
+
+    panel = SpectrePanelInstance(
+        "[PVE-Main] LXC 104 (Panel)",
+        "http://192.168.1.104:8443",
+        "token",
+        "secret",
+        "lxc",
+        "104",
+    )
+    spectre_manager.set_panels({"lxc_104": panel})
+
+    # Direct builder check: https webapp creates WebAppInfo button, http does not
+    rich_https = build_panel_status_rich_message(
+        panel_key="lxc_104",
+        panel_name=panel.name,
+        cpu=1.5,
+        mem_curr=0.5,
+        mem_tot=10.0,
+        mem_pct=5.0,
+        uptime=3665,
+        total_inbounds=3,
+        total_clients=5,
+        active_clients=4,
+        online_clients=2,
+        blocked_clients=1,
+        swap_curr=0.0,
+        swap_tot=0.0,
+        net_down=1024 * 1024,
+        net_up=2048 * 1024,
+        server_info={
+            "xray": {"state": "running", "version": "25.1"},
+            "hysteria": {"state": "running", "version": "2.6"},
+            "singbox": {"state": "stopped", "version": "1.11"},
+            "disk": {"current": 5 * 1024**3, "total": 20 * 1024**3, "percent": 25.0},
+            "bbr": {"enabled": True},
+        },
+        panel_url=panel.url,
+        webapp_url="https://panel.example.com:8443/secret/",
+        updated_ts=1770000000,
+    )
+    assert isinstance(rich_https, InputRichMessage)
+    assert any(isinstance(b, InputRichBlockSectionHeading) for b in rich_https.blocks)
+    tables = [b for b in rich_https.blocks if isinstance(b, InputRichBlockTable)]
+    assert len(tables) == 1 and tables[0].is_compact is True
+    details = [b for b in rich_https.blocks if isinstance(b, InputRichBlockDetails)]
+    assert len(details) == 1 and details[0].is_open is False
+    assert any(isinstance(b, InputRichBlockFooter) for b in rich_https.blocks)
+
+    rich_http = build_panel_status_rich_message(
+        panel_key="lxc_104",
+        panel_name=panel.name,
+        cpu=1.5,
+        mem_curr=0.5,
+        mem_tot=10.0,
+        mem_pct=5.0,
+        uptime=3665,
+        total_inbounds=3,
+        total_clients=5,
+        active_clients=4,
+        online_clients=2,
+        blocked_clients=1,
+        panel_url=panel.url,
+        webapp_url="http://192.168.1.104:8443/secret/",
+    )
+    btn_blocks_https = [b for b in rich_https.blocks if isinstance(b, InputRichBlockButtons)]
+    btn_blocks_http = [b for b in rich_http.blocks if isinstance(b, InputRichBlockButtons)]
+    assert any(isinstance(getattr(btn, "web_app", None), WebAppInfo) for blk in btn_blocks_https for btn in blk.buttons)
+    assert not any(getattr(btn, "web_app", None) is not None for blk in btn_blocks_http for btn in blk.buttons)
+    assert any(isinstance(n, RichTextButton) and n.button.copy_text == CopyTextButton(text=panel.url) for row in details[0].blocks[0].cells for c in row for n in (c.text if isinstance(c.text, list) else [c.text]))
+
+    async def mock_request(self, method, path, **kwargs):
+        if path == "/api/security/system-status":
+            return True, {
+                "success": True,
+                "stats": {
+                    "cpu": 2.4,
+                    "mem": {"current": 512 * 1024**2, "total": 4 * 1024**3},
+                    "swap": {"current": 0, "total": 1024**3, "percent": 0.0},
+                    "uptime": 7200,
+                    "netIO": {"down": 1024**2, "up": 2 * 1024**2},
+                },
+                "counts": {
+                    "total_inbounds": 2,
+                    "total_clients": 4,
+                    "active_clients": 3,
+                    "online_clients": 1,
+                    "blocked_clients": 1,
+                },
+            }
+        if path == "/api/server/status":
+            return True, {
+                "success": True,
+                "obj": {
+                    "xray": {"state": "running", "version": "25.1"},
+                    "bbr": {"enabled": True},
+                },
+            }
+        if path == "/api/settings":
+            return True, {"ssl_domain": "panel.example.com"}
+        if path == "/api/security/top-traffic":
+            return True, {"success": True, "users": [{"email": "alice", "total": 2 * 1024**3}]}
+        return False, {}
+
+    monkeypatch.setattr(SpectrePanelInstance, "request", mock_request)
+
+    # 1. /spectre_status command edits placeholder in-place with Rich Variant A
+    status_msg = AsyncMock()
+    status_msg.message_id = 501
+    msg = AsyncMock()
+    msg.chat.id = 42
+    msg.answer = AsyncMock(return_value=status_msg)
+    mock_edit_rich = AsyncMock()
+    mock_send_rich = AsyncMock()
+    with patch("handlers.spectre.system.edit_rich_message", mock_edit_rich), \
+         patch("handlers.spectre.system.send_rich_message", mock_send_rich):
+        await cmd_status_spectre(msg)
+
+    mock_edit_rich.assert_awaited_once()
+    assert isinstance(mock_edit_rich.call_args.kwargs["text"], InputRichMessage)
+    mock_send_rich.assert_not_awaited()
+
+    # Fallback on Rich edit error falls back to HTML table + InlineKeyboardMarkup
+    fallback_edit = AsyncMock(side_effect=[RuntimeError("Rich unsupported"), None])
+    with patch("handlers.spectre.system.edit_rich_message", fallback_edit):
+        cb = AsyncMock()
+        cb.data = "spectre_status:lxc_104"
+        cb.message.chat.id = 42
+        cb.message.message_id = 501
+        cb.message.delete = AsyncMock()
+        cb.answer = AsyncMock()
+        await cb_status(cb)
+
+    assert fallback_edit.await_count == 2
+    assert isinstance(fallback_edit.call_args_list[1].kwargs["reply_markup"], InlineKeyboardMarkup)
+    assert "[□□" not in fallback_edit.call_args_list[1].kwargs["text"]
+    cb.message.delete.assert_not_awaited()
+    cb.answer.assert_awaited_once()
+
+    # 2. Refresh button edits in-place and shows toast
+    refresh_edit = AsyncMock()
+    with patch("handlers.spectre.system.edit_rich_message", refresh_edit):
+        cb_ref = AsyncMock()
+        cb_ref.data = "spectre_status_refresh:lxc_104"
+        cb_ref.message.chat.id = 42
+        cb_ref.message.message_id = 501
+        cb_ref.answer = AsyncMock()
+        await cb_status_refresh(cb_ref)
+
+    refresh_edit.assert_awaited_once()
+    assert isinstance(refresh_edit.call_args.kwargs["text"], InputRichMessage)
+    cb_ref.answer.assert_awaited_once()
+    assert cb_ref.answer.call_args.args[0] == "Статус обновлён"
+
+    # 3. Top Traffic callback from status card
+    top_edit = AsyncMock()
+    with patch("handlers.spectre.system.edit_rich_message", top_edit):
+        cb_top = AsyncMock()
+        cb_top.data = "spectre_top:lxc_104:month"
+        cb_top.message.chat.id = 42
+        cb_top.message.message_id = 501
+        cb_top.answer = AsyncMock()
+        await cb_top_spectre(cb_top)
+
+    top_edit.assert_awaited_once()
+    assert "alice" in top_edit.call_args.kwargs["text"]
+    top_kb = top_edit.call_args.kwargs["reply_markup"]
+    assert any(b.callback_data == "spectre_status:lxc_104" for row in top_kb.inline_keyboard for b in row)
+    cb_top.answer.assert_awaited_once()
+
+
 
 

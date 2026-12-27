@@ -39,7 +39,12 @@ def test_html_table_parsing_basic():
     assert isinstance(table_block, InputRichBlockTable)
     assert table_block.is_bordered is True
     assert table_block.is_striped is True
+    assert table_block.is_compact is True
     assert len(table_block.cells) == 2
+
+    non_compact = _parse_html_table("<table><tr><td>compact cell</td></tr></table>")
+    assert non_compact is not None
+    assert non_compact.is_compact is not True
     
     # Check Header Row
     header_row = table_block.cells[0]

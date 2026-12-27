@@ -89,11 +89,15 @@ try:
         CopyTextButton,
         InputRichBlockBlockQuotation,
         InputRichBlockFooter,
+        RichTextDateTime,
+        RichTextMarked,
     )
 except (ImportError, AttributeError):
     CopyTextButton = None
     InputRichBlockBlockQuotation = None
     InputRichBlockFooter = None
+    RichTextDateTime = None
+    RichTextMarked = None
 
 
 BUTTON_EMOJIS: Dict[str, tuple[str, str]] = {
@@ -171,6 +175,21 @@ def _resolve_emoji(
         fb, cid = BUTTON_EMOJIS[emoji_key]
         return (fallback_emoji or fb), (custom_emoji_id or cid)
     return fallback_emoji, custom_emoji_id
+
+
+def build_rich_custom_emoji(
+    emoji_key: Optional[str] = None,
+    *,
+    fallback_emoji: str = "",
+    custom_emoji_id: Optional[str] = None,
+    use_custom_emoji: Optional[bool] = None,
+) -> Any:
+    """Возвращает RichTextCustomEmoji при доступности или стандартный fallback-эмодзи."""
+    fb_char, cid = _resolve_emoji(emoji_key, fallback_emoji, custom_emoji_id)
+    use_custom = is_custom_emoji_enabled() if use_custom_emoji is None else bool(use_custom_emoji)
+    if use_custom and cid and RichTextCustomEmoji is not None:
+        return RichTextCustomEmoji(custom_emoji_id=cid, alternative_text=fb_char or " ")
+    return fb_char
 
 
 def _collapse_rich_text_list(items: List[Any]) -> Any:
@@ -607,8 +626,11 @@ def _parse_html_table(table_html: str) -> Optional[Any]:
         return None
         
     table_cells = []
-    is_bordered = "bordered" in table_html.lower() or "border=" in table_html.lower()
-    is_striped = "striped" in table_html.lower()
+    tag_match = re.match(r'<table\b([^>]*)>', table_html.strip(), flags=re.IGNORECASE)
+    table_attrs = (tag_match.group(1) if tag_match else table_html).lower()
+    is_bordered = "bordered" in table_attrs or "border=" in table_attrs
+    is_striped = "striped" in table_attrs
+    is_compact = "compact" in table_attrs
     
     for r_html in rows:
         cells_match = re.findall(r'<t([dh])\b([^>]*)>(.*?)</t\1>', r_html, flags=re.DOTALL | re.IGNORECASE)
@@ -645,11 +667,14 @@ def _parse_html_table(table_html: str) -> Optional[Any]:
             table_cells.append(row_cells)
             
     if table_cells:
-        return InputRichBlockTable(
-            is_bordered=is_bordered,
-            is_striped=is_striped,
-            cells=table_cells
-        )
+        tbl_kwargs: Dict[str, Any] = {
+            "is_bordered": is_bordered,
+            "is_striped": is_striped,
+            "cells": table_cells,
+        }
+        if is_compact and "is_compact" in getattr(InputRichBlockTable, "model_fields", {}):
+            tbl_kwargs["is_compact"] = True
+        return InputRichBlockTable(**tbl_kwargs)
     return None
 
 

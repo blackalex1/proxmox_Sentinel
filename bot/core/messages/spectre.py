@@ -3,9 +3,10 @@
 
 import html
 import datetime
-from typing import Any, Dict, List
+import time
+from typing import Any, Dict, List, Optional
 from core.messages.i18n import _, get_all_locale_values
-from core.sys_utils import format_bytes, make_progress_bar, parse_geoip_parts
+from core.sys_utils import format_bytes, get_load_emoji, make_sleek_bar, parse_geoip_parts
 
 
 def get_spectre_text(key: str, **kwargs) -> str:
@@ -119,23 +120,422 @@ def get_spectre_2fa_alert(panel_name, username, client_ip, time_str, geoip_info=
         geo_row=geo_row,
     )
 
-def get_panel_status_message(panel_name, cpu, mem_curr, mem_tot, mem_pct, uptime, total_inbounds, total_clients, active_clients, online_clients, blocked_clients):
-    cpu_bar = make_progress_bar(cpu)
-    mem_bar = make_progress_bar(mem_pct)
-    
-    days = uptime // 86400
-    hours = (uptime % 86400) // 3600
-    minutes = (uptime % 3600) // 60
-    uptime_str = _("spectre", "uptime_format", days=days, hours=hours, minutes=minutes)
+def _format_uptime(uptime: Any) -> str:
+    """Форматирует аптайм (секунды) в локализованную строку."""
+    total_sec = max(0, int(uptime or 0))
+    days = total_sec // 86400
+    hours = (total_sec % 86400) // 3600
+    minutes = (total_sec % 3600) // 60
+    return _("spectre", "uptime_format", days=days, hours=hours, minutes=minutes)
+
+
+def _rich_cell(
+    text: Any,
+    *,
+    align: str = "left",
+    is_header: Optional[bool] = None,
+    colspan: Optional[int] = None,
+) -> Any:
+    """Создаёт RichBlockTableCell с выравниванием по центру строки."""
+    from core.rich import RichBlockTableCell
+
+    kwargs: Dict[str, Any] = {"text": text, "align": align, "valign": "middle"}
+    if is_header is not None:
+        kwargs["is_header"] = is_header
+    if colspan is not None:
+        kwargs["colspan"] = colspan
+    return RichBlockTableCell(**kwargs)
+
+
+def _build_status_details_block(
+    server_info: Optional[Dict[str, Any]],
+    panel_url: Optional[str],
+    *,
+    use_custom_emoji: Optional[bool] = None,
+) -> Optional[Any]:
+    """Формирует сворачиваемый блок подробностей о ядрах VPN, диске, BBR и эндпоинте панели."""
+    from core.rich import (
+        CopyTextButton,
+        InputRichBlockDetails,
+        InputRichBlockTable,
+        RichMessageButton,
+        RichTextBold,
+        RichTextButton,
+        RichTextCode,
+        build_rich_custom_emoji,
+    )
+
+    detail_rows: List[List[Any]] = []
+    if isinstance(server_info, dict) and server_info:
+        for key, label in (("xray", "Xray"), ("hysteria", "Hysteria 2"), ("singbox", "Sing-box")):
+            core_data = server_info.get(key)
+            if not isinstance(core_data, dict):
+                continue
+            state = str(core_data.get("state") or "stopped").lower()
+            is_running = state == "running"
+            dot = build_rich_custom_emoji("green" if is_running else "red", use_custom_emoji=use_custom_emoji)
+            state_txt = _("spectre", "status_core_running" if is_running else "status_core_stopped")
+            version = str(core_data.get("version") or "").strip()
+            ver_suffix = f" ({version})" if version and version.lower() not in ("unknown", "неизвестно") else ""
+            detail_rows.append([
+                _rich_cell(RichTextBold(text=label)),
+                _rich_cell([dot, f" {state_txt}{ver_suffix}"]),
+            ])
+
+        disk = server_info.get("disk")
+        if isinstance(disk, dict) and (disk.get("total") or 0) > 0:
+            disk_curr = float(disk.get("current", 0)) / (1024**3)
+            disk_tot = float(disk.get("total", 0)) / (1024**3)
+            disk_pct = float(disk.get("percent", 0.0) or ((disk_curr / disk_tot) * 100.0 if disk_tot else 0.0))
+            detail_rows.append([
+                _rich_cell(["💾 ", RichTextBold(text=_("spectre", "status_row_disk"))]),
+                _rich_cell([f"{get_load_emoji(disk_pct)} ", RichTextCode(text=f"{disk_pct:.1f}%"), f"   {disk_curr:.2f} / {disk_tot:.2f} GB"]),
+            ])
+
+        bbr = server_info.get("bbr")
+        if isinstance(bbr, dict):
+            enabled = bool(bbr.get("enabled", False))
+            bbr_icon = build_rich_custom_emoji("check" if enabled else "info", use_custom_emoji=use_custom_emoji)
+            bbr_txt = _("spectre", "status_bbr_on" if enabled else "status_bbr_off")
+            detail_rows.append([
+                _rich_cell(RichTextBold(text=_("spectre", "status_row_bbr"))),
+                _rich_cell([bbr_icon, f" {bbr_txt}"]),
+            ])
+
+    if panel_url:
+        ep_nodes: List[Any] = [RichTextCode(text=panel_url)]
+        if CopyTextButton is not None and RichMessageButton is not None and RichTextButton is not None:
+            ep_nodes.extend([
+                "  ",
+                RichTextButton(
+                    button=RichMessageButton(
+                        text=_("spectre", "status_copy_btn"),
+                        style="link",
+                        copy_text=CopyTextButton(text=str(panel_url)),
+                    )
+                ),
+            ])
+        detail_rows.append([
+            _rich_cell(RichTextBold(text=_("spectre", "status_row_endpoint"))),
+            _rich_cell(ep_nodes),
+        ])
+
+    if not detail_rows or InputRichBlockDetails is None:
+        return None
+
+    tbl_kwargs: Dict[str, Any] = {"is_bordered": True, "cells": detail_rows}
+    if "is_compact" in getattr(InputRichBlockTable, "model_fields", {}):
+        tbl_kwargs["is_compact"] = True
+
+    gear_icon = build_rich_custom_emoji("gear", use_custom_emoji=use_custom_emoji)
+    return InputRichBlockDetails(
+        summary=[gear_icon, " ", RichTextBold(text=_("spectre", "status_details_summary"))],
+        is_open=False,
+        blocks=[InputRichBlockTable(**tbl_kwargs)],
+    )
+
+
+def get_panel_status_message(
+    panel_name,
+    cpu,
+    mem_curr,
+    mem_tot,
+    mem_pct,
+    uptime,
+    total_inbounds,
+    total_clients,
+    active_clients,
+    online_clients,
+    blocked_clients,
+    *,
+    swap_curr: float = 0.0,
+    swap_tot: float = 0.0,
+    swap_pct: float = 0.0,
+    net_down: Optional[float] = None,
+    net_up: Optional[float] = None,
+):
+    cpu_val = float(cpu or 0.0)
+    mem_pct_val = float(mem_pct or 0.0)
+    cpu_dot = get_load_emoji(cpu_val)
+    mem_dot = get_load_emoji(mem_pct_val)
+    cpu_bar = make_sleek_bar(cpu_val)
+    uptime_str = _format_uptime(uptime)
+
+    extra_lines: List[str] = []
+    if swap_tot > 0 or swap_curr > 0:
+        swap_pct_val = float(swap_pct or ((swap_curr / swap_tot) * 100.0 if swap_tot else 0.0))
+        extra_lines.append(
+            f'  <tr>\n'
+            f'    <td align="left"><b>💽 {html.escape(_("spectre", "status_row_swap"))}</b></td>\n'
+            f'    <td align="left">{get_load_emoji(swap_pct_val)} <code>{swap_pct_val:.1f}%</code>  {swap_curr:.2f} / {swap_tot:.2f} GB</td>\n'
+            f'  </tr>'
+        )
+    if net_down is not None and net_up is not None:
+        extra_lines.append(
+            f'  <tr>\n'
+            f'    <td align="left"><b>🌐 {html.escape(_("spectre", "status_row_net"))}</b></td>\n'
+            f'    <td align="left">↓ <code>{html.escape(format_bytes(net_down))}</code> · ↑ <code>{html.escape(format_bytes(net_up))}</code></td>\n'
+            f'  </tr>'
+        )
+    extra_rows = ("\n".join(extra_lines) + "\n") if extra_lines else ""
 
     return _(
         "spectre", "panel_status_message",
-        panel_name=html.escape(str(panel_name)), cpu_bar=cpu_bar, cpu=cpu,
-        mem_bar=mem_bar, mem_curr=mem_curr, mem_tot=mem_tot,
+        panel_name=html.escape(str(panel_name)),
+        cpu_dot=cpu_dot, cpu_bar=cpu_bar, cpu=cpu_val,
+        mem_dot=mem_dot, mem_pct=mem_pct_val, mem_curr=float(mem_curr or 0.0), mem_tot=float(mem_tot or 0.0),
+        extra_rows=extra_rows,
         uptime_str=uptime_str, total_inbounds=total_inbounds,
         total_clients=total_clients, active_clients=active_clients,
-        online_clients=online_clients, blocked_clients=blocked_clients
+        online_clients=online_clients, blocked_clients=blocked_clients,
     )
+
+
+def build_panel_status_fallback_keyboard(
+    panel_key: str,
+    *,
+    total_clients: int = 0,
+    webapp_url: Optional[str] = None,
+):
+    """Формирует компактную fallback-клавиатуру для карточки статуса панели."""
+    from aiogram.types import InlineKeyboardMarkup, WebAppInfo
+    from core.rich import build_inline_button
+
+    row1 = [
+        build_inline_button(_("spectre", "status_btn_refresh"), callback_data=f"spectre_status_refresh:{panel_key}", emoji_key="refresh", style="primary"),
+        build_inline_button(_("spectre", "status_btn_clients", count=total_clients), callback_data=f"spectre_clients:{panel_key}:0", emoji_key="green"),
+    ]
+    row2 = [
+        build_inline_button(_("spectre", "status_btn_top"), callback_data=f"spectre_top:{panel_key}:today", emoji_key="chart"),
+        build_inline_button(_("spectre", "status_btn_audit"), callback_data=f"spectre_audit:{panel_key}", emoji_key="info"),
+        build_inline_button(_("spectre", "status_btn_backup"), callback_data=f"spectre_backup:{panel_key}", emoji_key="shield"),
+    ]
+    rows: List[List[Any]] = [row1, row2]
+    if webapp_url and webapp_url.startswith("https://"):
+        rows.append([build_inline_button(_("spectre", "status_btn_webapp"), web_app=WebAppInfo(url=webapp_url), style="success")])
+    rows.append([
+        build_inline_button(_("spectre", "status_btn_panel_back"), callback_data=f"spectre_menu:{panel_key}"),
+        build_inline_button(_("spectre", "status_btn_main_menu"), callback_data="main_menu", style="primary"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_panel_status_rich_message(
+    panel_key: str,
+    panel_name: str,
+    cpu: float,
+    mem_curr: float,
+    mem_tot: float,
+    mem_pct: float,
+    uptime: Any,
+    total_inbounds: int,
+    total_clients: int,
+    active_clients: int,
+    online_clients: int,
+    blocked_clients: int,
+    *,
+    swap_curr: float = 0.0,
+    swap_tot: float = 0.0,
+    swap_pct: float = 0.0,
+    net_down: float = 0.0,
+    net_up: float = 0.0,
+    server_info: Optional[Dict[str, Any]] = None,
+    panel_url: Optional[str] = None,
+    webapp_url: Optional[str] = None,
+    updated_ts: Optional[int] = None,
+    use_custom_emoji: Optional[bool] = None,
+) -> Optional[Any]:
+    """Строит Rich-карточку Server Status панели Sentinel Panel (Вариант A)."""
+    from core.messages.keyboards import get_button_text
+    from core.navigation import build_rich_breadcrumbs, is_rich_dashboard_supported
+    from core.rich import (
+        InputRichBlockButtons,
+        InputRichBlockFooter,
+        InputRichBlockSectionHeading,
+        InputRichBlockTable,
+        InputRichMessage,
+        RichMessageButton,
+        RichTextBold,
+        RichTextButton,
+        RichTextCode,
+        RichTextDateTime,
+        build_rich_button,
+        build_rich_custom_emoji,
+    )
+
+    if not is_rich_dashboard_supported() or InputRichBlockTable is None:
+        return None
+
+    from aiogram.types import WebAppInfo
+
+    now_ts = int(updated_ts if updated_ts is not None else time.time())
+    cpu_val = float(cpu or 0.0)
+    mem_pct_val = float(mem_pct or 0.0)
+    swap_pct_val = float(swap_pct or ((swap_curr / swap_tot) * 100.0 if swap_tot else 0.0))
+
+    header_nodes: List[Any] = [
+        build_rich_custom_emoji("green", use_custom_emoji=use_custom_emoji),
+        " ",
+        RichTextBold(text=_("spectre", "status_online_badge")),
+        f"  ·  {_('spectre', 'status_updated_label')} ",
+    ]
+    if RichTextDateTime is not None:
+        header_nodes.append(
+            RichTextDateTime(text=_("spectre", "status_just_now"), unix_time=now_ts, date_time_format="t")
+        )
+    else:
+        header_nodes.append(datetime.datetime.fromtimestamp(now_ts).strftime("%H:%M"))
+
+    swap_nodes: List[Any]
+    if swap_tot > 0:
+        swap_nodes = [
+            f"{get_load_emoji(swap_pct_val)} ",
+            RichTextCode(text=f"{swap_pct_val:.1f}%"),
+            f"   {swap_curr:.2f} / {swap_tot:.2f} GB",
+        ]
+    else:
+        swap_nodes = ["⚪ ", RichTextCode(text=_("spectre", "status_swap_off"))]
+
+    client_nodes: List[Any] = [
+        RichTextBold(text=str(total_clients)),
+        f" {_('spectre', 'status_clients_word_total')} · 🟢 ",
+        RichTextBold(text=str(active_clients)),
+        f" {_('spectre', 'status_clients_word_active')} · ⚡ ",
+        RichTextBold(text=str(online_clients)),
+        f" {_('spectre', 'status_clients_word_online')} · 🔴 ",
+        RichTextBold(text=str(blocked_clients)),
+        f" {_('spectre', 'status_clients_word_blocked')}  ",
+        RichTextButton(
+            button=build_rich_button(
+                _("spectre", "status_open_clients_inline"),
+                callback_data=f"spectre_clients:{panel_key}:0",
+                style="link",
+                use_custom_emoji=use_custom_emoji,
+            )
+        ),
+    ]
+
+    table_rows = [
+        [_rich_cell(header_nodes, align="left", is_header=True, colspan=2)],
+        [
+            _rich_cell([build_rich_custom_emoji("bolt", use_custom_emoji=use_custom_emoji), " ", RichTextBold(text="CPU")]),
+            _rich_cell([f"{get_load_emoji(cpu_val)} ", RichTextCode(text=f"{cpu_val:.1f}%"), f"   {make_sleek_bar(cpu_val)}"]),
+        ],
+        [
+            _rich_cell([build_rich_custom_emoji("server", use_custom_emoji=use_custom_emoji), " ", RichTextBold(text="RAM")]),
+            _rich_cell([f"{get_load_emoji(mem_pct_val)} ", RichTextCode(text=f"{mem_pct_val:.1f}%"), f"   {float(mem_curr or 0.0):.2f} / {float(mem_tot or 0.0):.2f} GB"]),
+        ],
+        [
+            _rich_cell(["💽 ", RichTextBold(text=_("spectre", "status_row_swap"))]),
+            _rich_cell(swap_nodes),
+        ],
+        [
+            _rich_cell(["🌐 ", RichTextBold(text=_("spectre", "status_row_net"))]),
+            _rich_cell(["↓ ", RichTextCode(text=format_bytes(net_down)), "  ·  ↑ ", RichTextCode(text=format_bytes(net_up))]),
+        ],
+        [
+            _rich_cell(["⏱ ", RichTextBold(text="Uptime")]),
+            _rich_cell([RichTextCode(text=_format_uptime(uptime))]),
+        ],
+        [
+            _rich_cell([build_rich_custom_emoji("link", use_custom_emoji=use_custom_emoji), " ", RichTextBold(text=_("spectre", "status_row_inbounds"))]),
+            _rich_cell([RichTextBold(text=str(total_inbounds)), f" {_('spectre', 'status_inbounds_suffix')}"]),
+        ],
+        [
+            _rich_cell(["👥 ", RichTextBold(text=_("spectre", "status_row_clients"))]),
+            _rich_cell(client_nodes),
+        ],
+    ]
+
+    blocks: List[Any] = []
+    crumbs = build_rich_breadcrumbs([
+        (get_button_text("nav_crumb_menu"), "main_menu"),
+        (_("spectre", "status_panels_crumb"), "spectre_list"),
+        (str(panel_name), f"spectre_menu:{panel_key}"),
+        (_("spectre", "status_crumb"), None),
+    ])
+    if crumbs is not None:
+        blocks.append(crumbs)
+
+    blocks.append(
+        InputRichBlockSectionHeading(
+            text=[
+                build_rich_custom_emoji("chart", use_custom_emoji=use_custom_emoji),
+                " ",
+                RichTextBold(text=f"Server Status · {panel_name}"),
+            ],
+            size=4,
+        )
+    )
+
+    tbl_kwargs: Dict[str, Any] = {"is_bordered": True, "is_striped": True, "cells": table_rows}
+    if "is_compact" in getattr(InputRichBlockTable, "model_fields", {}):
+        tbl_kwargs["is_compact"] = True
+    blocks.append(InputRichBlockTable(**tbl_kwargs))
+
+    details_block = _build_status_details_block(server_info, panel_url, use_custom_emoji=use_custom_emoji)
+    if details_block is not None:
+        blocks.append(details_block)
+
+    row1_btns = [
+        build_rich_button(
+            _("spectre", "status_btn_refresh"),
+            callback_data=f"spectre_status_refresh:{panel_key}",
+            emoji_key="refresh",
+            style="primary",
+            use_custom_emoji=use_custom_emoji,
+        ),
+        build_rich_button(
+            _("spectre", "status_btn_clients", count=total_clients),
+            callback_data=f"spectre_clients:{panel_key}:0",
+            emoji_key="green",
+            use_custom_emoji=use_custom_emoji,
+        ),
+        build_rich_button(
+            _("spectre", "status_btn_top"),
+            callback_data=f"spectre_top:{panel_key}:today",
+            emoji_key="chart",
+            use_custom_emoji=use_custom_emoji,
+        ),
+    ]
+
+    row2_btns: List[Any] = []
+    if webapp_url and webapp_url.startswith("https://"):
+        row2_btns.append(
+            RichMessageButton(
+                text=_("spectre", "status_btn_webapp"),
+                web_app=WebAppInfo(url=webapp_url),
+                style="success",
+            )
+        )
+    row2_btns.extend([
+        build_rich_button(
+            _("spectre", "status_btn_audit"),
+            callback_data=f"spectre_audit:{panel_key}",
+            emoji_key="info",
+            use_custom_emoji=use_custom_emoji,
+        ),
+        build_rich_button(
+            _("spectre", "status_btn_backup"),
+            callback_data=f"spectre_backup:{panel_key}",
+            emoji_key="shield",
+            use_custom_emoji=use_custom_emoji,
+        ),
+    ])
+
+    row3_btns = [
+        RichMessageButton(text=_("spectre", "status_btn_panel_back"), callback_data=f"spectre_menu:{panel_key}"),
+        RichMessageButton(text=_("spectre", "status_btn_main_menu"), callback_data="main_menu", style="primary"),
+    ]
+
+    blocks.append(InputRichBlockButtons(align="center", buttons=row1_btns))
+    blocks.append(InputRichBlockButtons(align="center", buttons=row2_btns))
+    blocks.append(InputRichBlockButtons(align="center", buttons=row3_btns))
+
+    if InputRichBlockFooter is not None:
+        blocks.append(InputRichBlockFooter(text=_("spectre", "status_footer")))
+
+    return InputRichMessage(blocks=blocks)
 
 def get_top_traffic_table(results, period):
     period_label = _("spectre", "top_traffic_today") if period == "today" else _("spectre", "top_traffic_month")

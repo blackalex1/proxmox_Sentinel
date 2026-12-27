@@ -144,30 +144,69 @@ translation = {
     "panel_status_message": (
         '<table bordered striped compact>\n'
         '  <tr>\n'
-        '    <th colspan="2" align="center"><b>📊 Server Status: {panel_name}</b></th>\n'
+        '    <th colspan="2" align="center"><b>📊 Server Status · {panel_name}</b></th>\n'
         '  </tr>\n'
         '  <tr>\n'
-        '    <td align="left"><b>🖥️ CPU</b></td>\n'
-        '    <td align="left"><code>[{cpu_bar}] {cpu:.1f}%</code></td>\n'
+        '    <td align="left"><b>⚡ CPU</b></td>\n'
+        '    <td align="left">{cpu_dot} <code>{cpu:.1f}%</code>  {cpu_bar}</td>\n'
         '  </tr>\n'
         '  <tr>\n'
-        '    <td align="left"><b>💾 RAM</b></td>\n'
-        '    <td align="left"><code>[{mem_bar}] {mem_curr:.2f} / {mem_tot:.2f} GB</code></td>\n'
+        '    <td align="left"><b>🖥 RAM</b></td>\n'
+        '    <td align="left">{mem_dot} <code>{mem_pct:.1f}%</code>  {mem_curr:.2f} / {mem_tot:.2f} GB</td>\n'
         '  </tr>\n'
+        '{extra_rows}'
         '  <tr>\n'
-        '    <td align="left"><b>⏱️ Uptime</b></td>\n'
+        '    <td align="left"><b>⏱ Uptime</b></td>\n'
         '    <td align="left"><code>{uptime_str}</code></td>\n'
         '  </tr>\n'
         '  <tr>\n'
-        '    <td align="left"><b>🖧 Inbounds</b></td>\n'
-        '    <td align="left"><code>{total_inbounds}</code></td>\n'
+        '    <td align="left"><b>🔗 Инбаунды</b></td>\n'
+        '    <td align="left"><b>{total_inbounds}</b> активных</td>\n'
         '  </tr>\n'
         '  <tr>\n'
-        '    <td align="left"><b>👥 Clients</b></td>\n'
-        '    <td align="left"><code>{total_clients}</code> (🟢 {active_clients} / 🔵 {online_clients} / 🔴 {blocked_clients})</td>\n'
+        '    <td align="left"><b>👥 Клиенты</b></td>\n'
+        '    <td align="left"><b>{total_clients}</b> всего · 🟢 {active_clients} активны · ⚡ {online_clients} онлайн · 🔴 {blocked_clients} блок</td>\n'
         '  </tr>\n'
         '</table>'
     ),
+    "status_crumb": "Статус",
+    "status_panels_crumb": "Sentinel Panel",
+    "status_online_badge": "Online",
+    "status_updated_label": "обновлено",
+    "status_just_now": "только что",
+    "status_row_swap": "Swap",
+    "status_swap_off": "Выкл",
+    "status_row_net": "Сеть I/O",
+    "status_row_inbounds": "Инбаунды",
+    "status_inbounds_suffix": "активных",
+    "status_row_clients": "Клиенты",
+    "status_clients_word_total": "всего",
+    "status_clients_word_active": "активны",
+    "status_clients_word_online": "онлайн",
+    "status_clients_word_blocked": "блок",
+    "status_open_clients_inline": "Открыть →",
+    "status_details_summary": "Ядра VPN, BBR и подключение панели",
+    "status_core_running": "running",
+    "status_core_stopped": "stopped",
+    "status_row_disk": "Диск",
+    "status_row_bbr": "TCP BBR",
+    "status_bbr_on": "Включён",
+    "status_bbr_off": "Выключен",
+    "status_row_endpoint": "Эндпоинт",
+    "status_copy_btn": "Копировать",
+    "status_btn_refresh": "Обновить",
+    "status_btn_clients": "Клиенты ({count})",
+    "status_btn_top": "Топ трафика",
+    "status_btn_webapp": "📱 WebApp",
+    "status_btn_audit": "Аудит",
+    "status_btn_backup": "Бэкап",
+    "status_btn_panel_back": "◀️ К панели",
+    "status_btn_main_menu": "🏠 В меню",
+    "status_footer": "Sentinel Panel • Метрики обновляются in-place без переотправки",
+    "status_refreshed_toast": "Статус обновлён",
+    "top_btn_today": "📅 Сегодня",
+    "top_btn_month": "🗓️ За месяц",
+    "top_btn_back_status": "◀️ К статусу",
     
     # Traffic table
     "top_traffic_title": "🏆 Топ потребителей трафика ({period_label})",
