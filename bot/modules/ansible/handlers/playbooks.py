@@ -15,12 +15,15 @@ from core.sender import edit_rich_message, safe_callback_answer, safe_edit_text,
 from core.task_registry import spawn_background_task
 from modules.ansible.keyboards import (
     build_ansible_host_select_rich_message,
+    build_ansible_main_rich_message,
     build_ansible_reboot_rich_message,
+    collect_ansible_playbooks,
     get_ansible_dynamic_host_keyboard,
     get_ansible_main_keyboard,
     get_ansible_reboot_keyboard,
     get_ansible_select_all_targets,
     load_ansible_host_inventory,
+    resolve_ansible_playbook_file,
     resolve_ansible_toggle_target,
 )
 from modules.ansible.inventory import generate_ansible_hosts_ini
@@ -35,37 +38,117 @@ from core.messages.ansible import (
 
 router = Router(name="ansible_router")
 
+_ORIG_GET_ANSIBLE_MAIN_KEYBOARD = get_ansible_main_keyboard
+
+
 class AnsibleState(StatesGroup):
     waiting_for_host = State()
     waiting_for_reboot = State()
 
-@router.callback_query(F.data == "ansible_main")
-async def process_ansible_main(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    playbooks_dir = settings.get_ansible_playbooks_dir()
 
-    # Импортируем и вызываем автоматическое наполнение hosts.ini без блокировки event loop
-    await asyncio.to_thread(generate_ansible_hosts_ini, playbooks_dir)
+async def _try_deliver_rich_message(
+    message: Optional[types.Message],
+    rich_msg: Optional[object],
+    *,
+    log_label: str,
+) -> tuple[bool, bool]:
+    """Пытается отправить или обновить Rich-сообщение с учётом медиа/документов.
 
-    if not playbooks_dir or not os.path.exists(playbooks_dir):
-        missing_msg = get_ansible_missing_dir_text(playbooks_dir or "")
-        await safe_edit_text(
-            callback.message,
-            missing_msg,
-            reply_markup=get_ansible_main_keyboard(),
-            recreate_on_no_text=True,
-        )
-        await callback.answer()
+    Возвращает (delivered, not_modified).
+    """
+    if message is None or rich_msg is None:
+        return False, False
+
+    has_non_text_media = bool(
+        getattr(message, "document", None)
+        or getattr(message, "photo", None)
+        or getattr(message, "video", None)
+    )
+    try:
+        if has_non_text_media:
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            await send_rich_message(message.chat.id, rich_msg)
+            return True, False
+
+        try:
+            await edit_rich_message(message.chat.id, message.message_id, rich_msg)
+        except Exception as edit_err:
+            if "there is no text in the message to edit" in str(edit_err).lower():
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+                await send_rich_message(message.chat.id, rich_msg)
+            else:
+                raise
+        return True, False
+    except Exception as rich_err:
+        if "message is not modified" in str(rich_err).lower():
+            return True, True
+        logging.warning("%s failed, falling back to inline markup: %s", log_label, rich_err)
+        return False, False
+
+
+async def _render_ansible_main(message: Optional[types.Message], *, page: int = 0) -> None:
+    """Отрисовывает главное меню Ansible Playbooks (Rich Dashboard с таблицей + fallback)."""
+    if message is None:
         return
 
-    menu_msg = get_ansible_playbooks_menu_text()
+    playbooks_dir = settings.get_ansible_playbooks_dir()
+    await asyncio.to_thread(generate_ansible_hosts_ini, playbooks_dir)
+    dir_exists = bool(playbooks_dir and os.path.exists(playbooks_dir))
+
+    if get_ansible_main_keyboard is _ORIG_GET_ANSIBLE_MAIN_KEYBOARD:
+        playbooks = await asyncio.to_thread(collect_ansible_playbooks, playbooks_dir) if dir_exists else []
+        if dir_exists:
+            inventory, _ = await asyncio.to_thread(load_ansible_host_inventory, False, playbooks_dir)
+        else:
+            inventory = {"groups": {}, "hosts": []}
+        rich_msg = build_ansible_main_rich_message(
+            playbooks,
+            dir_exists=dir_exists,
+            playbooks_dir=playbooks_dir or "",
+            hosts_count=len(inventory.get("hosts") or []),
+            groups_count=len(inventory.get("groups") or {}),
+            page=page,
+        )
+        delivered, _not_modified = await _try_deliver_rich_message(
+            message,
+            rich_msg,
+            log_label="Rich ansible main dashboard",
+        )
+        if delivered:
+            return
+
+    fallback_text = get_ansible_playbooks_menu_text() if dir_exists else get_ansible_missing_dir_text(playbooks_dir or "")
     await safe_edit_text(
-        callback.message,
-        menu_msg,
+        message,
+        fallback_text,
         reply_markup=get_ansible_main_keyboard(),
         recreate_on_no_text=True,
     )
-    await callback.answer()
+
+
+@router.callback_query(F.data == "ansible_main")
+async def process_ansible_main(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await _render_ansible_main(callback.message, page=0)
+    await safe_callback_answer(callback)
+
+
+@router.callback_query(F.data.startswith("ansible_pb_page:"))
+async def process_ansible_pb_page(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    raw_page = callback.data.removeprefix("ansible_pb_page:")
+    try:
+        page = max(0, int(raw_page))
+    except ValueError:
+        page = 0
+    await _render_ansible_main(callback.message, page=page)
+    await safe_callback_answer(callback)
 
 async def _render_host_selection(
     message: Optional[types.Message],
@@ -100,39 +183,17 @@ async def _render_host_selection(
             inventory=inventory,
             host_to_ip=host_to_ip,
         )
+        delivered, not_modified = await _try_deliver_rich_message(
+            message,
+            rich_msg,
+            log_label="Rich host selector",
+        )
+        if delivered:
+            if not not_modified and use_rich is not True:
+                await state.update_data(use_rich_host_selector=True)
+            return
         if rich_msg is not None:
-            has_non_text_media = bool(
-                getattr(message, "document", None)
-                or getattr(message, "photo", None)
-                or getattr(message, "video", None)
-            )
-            try:
-                if has_non_text_media:
-                    try:
-                        await message.delete()
-                    except Exception:
-                        pass
-                    await send_rich_message(message.chat.id, rich_msg)
-                else:
-                    try:
-                        await edit_rich_message(message.chat.id, message.message_id, rich_msg)
-                    except Exception as edit_err:
-                        if "there is no text in the message to edit" in str(edit_err).lower():
-                            try:
-                                await message.delete()
-                            except Exception:
-                                pass
-                            await send_rich_message(message.chat.id, rich_msg)
-                        else:
-                            raise
-                if use_rich is not True:
-                    await state.update_data(use_rich_host_selector=True)
-                return
-            except Exception as rich_err:
-                if "message is not modified" in str(rich_err).lower():
-                    return
-                logging.warning("Rich host selector delivery failed, falling back to inline markup: %s", rich_err)
-                await state.update_data(use_rich_host_selector=False)
+            await state.update_data(use_rich_host_selector=False)
 
     ask_msg = get_ansible_ask_host_text(filename, selected_hosts=selected_hosts)
     host_kb = get_ansible_dynamic_host_keyboard(
@@ -155,7 +216,7 @@ async def ask_for_host(callback: CallbackQuery, state: FSMContext):
     playbooks_dir = settings.get_ansible_playbooks_dir()
 
     files = glob.glob(os.path.join(playbooks_dir, "*.yml")) + glob.glob(os.path.join(playbooks_dir, "*.yaml"))
-    playbook_path = next((f for f in files if os.path.basename(f)[:50] == clean_name and os.path.basename(f) != "reboot_server.yml"), None)
+    playbook_path = resolve_ansible_playbook_file(clean_name, files)
 
     if not playbook_path or not os.path.exists(playbook_path):
         await safe_callback_answer(callback, get_ansible_text("playbook_not_found"), show_alert=True)

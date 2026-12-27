@@ -1,10 +1,12 @@
 import asyncio
-import html
-from aiogram import Router, types, F
+import logging
+from aiogram import Router, F
 from aiogram.types import CallbackQuery
 from modules.proxmox.api import proxmox, proxmox_manager
 from modules.proxmox.keyboards import get_vm_control_keyboard
 from core.messages.proxmox import (
+    build_proxmox_host_status_rich_message,
+    build_proxmox_vm_status_rich_message,
     get_proxmox_btn_text,
     get_proxmox_error_text,
     get_proxmox_host_reboot_confirm_text,
@@ -12,9 +14,47 @@ from core.messages.proxmox import (
     get_proxmox_toast_text,
     get_proxmox_vm_status_text,
 )
-from core.sender import safe_callback_answer, safe_edit_text
+from core.sender import edit_rich_message, safe_callback_answer, safe_edit_text
 
 router = Router(name="proxmox_vms_router")
+
+_ORIG_GET_VM_CONTROL_KEYBOARD = get_vm_control_keyboard
+
+
+def _resolve_wl_key(host_id: str, vmid: str, vm_type: str) -> str:
+    if vm_type == "host" or str(vmid) == "0":
+        return proxmox_manager.storage_host_key(host_id)
+    if vm_type == "lxc":
+        return proxmox_manager.lxc_node_key(host_id, int(vmid)) if str(vmid).isdigit() else f"lxc_{vmid}"
+    return proxmox_manager.vm_node_key(host_id, int(vmid)) if str(vmid).isdigit() else f"vm_{vmid}"
+
+
+async def _try_edit_rich_status_card(
+    callback: CallbackQuery,
+    rich_msg: object,
+    *,
+    answer_callback: bool,
+    actual_toast_key: str,
+    log_tag: str,
+) -> bool:
+    """Пытается обновить карточку Rich Variant A; возвращает False при необходимости fallback."""
+    if rich_msg is None or callback.message is None:
+        return False
+    try:
+        res = await edit_rich_message(
+            chat_id=callback.message.chat.id,
+            message_id=callback.message.message_id,
+            text=rich_msg,
+        )
+        if answer_callback:
+            if res is not None:
+                await safe_callback_answer(callback)
+            else:
+                await safe_callback_answer(callback, get_proxmox_toast_text(actual_toast_key))
+        return True
+    except Exception as rich_err:
+        logging.warning("%s: %s", log_tag, rich_err)
+        return False
 
 
 async def _render_vm_status(
@@ -26,13 +66,33 @@ async def _render_vm_status(
 ) -> None:
     client, real_node = proxmox_manager.parse_node_ref(node_ref)
     api_client = client or proxmox
+    host_id = client.host_id if client else "local"
     display_node = f"{api_client.display_name} / {real_node}" if proxmox_manager.has_multiple_hosts() else real_node
+    is_host = vm_type == 'host' or str(vmid) == '0'
+    wl_key = _resolve_wl_key(host_id, vmid, vm_type)
 
-    if vm_type == 'host' or str(vmid) == '0':
+    if is_host:
         status_data = await asyncio.to_thread(api_client.get_node_status, real_node)
         status_data = status_data or {}
-        text = get_proxmox_host_status_text(display_node, status_data)
 
+        if get_vm_control_keyboard is _ORIG_GET_VM_CONTROL_KEYBOARD:
+            rich_msg = build_proxmox_host_status_rich_message(
+                node_ref,
+                display_node,
+                status_data,
+                wl_node_key=wl_key,
+                vmid=vmid,
+            )
+            if await _try_edit_rich_status_card(
+                callback,
+                rich_msg,
+                answer_callback=answer_callback,
+                actual_toast_key="host_data_actual",
+                log_tag="proxmox_rich_host_status_fallback",
+            ):
+                return
+
+        text = get_proxmox_host_status_text(display_node, status_data)
         _, modified = await safe_edit_text(
             callback.message,
             text,
@@ -47,10 +107,27 @@ async def _render_vm_status(
 
     status_data = await asyncio.to_thread(api_client.get_vm_status, real_node, vmid, is_lxc=(vm_type == 'lxc'))
     status_data = status_data or {}
-
     is_running = status_data.get('status') == 'running'
-    text = get_proxmox_vm_status_text(vmid, vm_type, status_data)
 
+    if get_vm_control_keyboard is _ORIG_GET_VM_CONTROL_KEYBOARD:
+        rich_msg = build_proxmox_vm_status_rich_message(
+            node_ref,
+            display_node,
+            vmid,
+            vm_type,
+            status_data,
+            wl_key=wl_key,
+        )
+        if await _try_edit_rich_status_card(
+            callback,
+            rich_msg,
+            answer_callback=answer_callback,
+            actual_toast_key="vm_data_actual",
+            log_tag="proxmox_rich_vm_status_fallback",
+        ):
+            return
+
+    text = get_proxmox_vm_status_text(vmid, vm_type, status_data)
     _, modified = await safe_edit_text(
         callback.message,
         text,

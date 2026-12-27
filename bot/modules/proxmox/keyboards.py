@@ -1,29 +1,168 @@
 import asyncio
+import hashlib
+from typing import Any, Dict, List, Optional, Tuple
 from aiogram.types import InlineKeyboardMarkup
 from modules.proxmox.api import proxmox, proxmox_manager
 from core.messages.proxmox import get_proxmox_btn_text
+from core.navigation import build_inline_nav_rows
 from core.rich import build_inline_button
+
+_TAB_TO_CODE = {"all": "a", "run": "r", "lxc": "l", "qemu": "q"}
+_CODE_TO_TAB = {v: k for k, v in _TAB_TO_CODE.items()}
+_NODE_REF_TOKENS: Dict[str, str] = {}
+_MAX_NODE_REF_TOKENS = 128
+
+
+def _is_real_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _extract_host_addr(raw_host: Optional[str]) -> str:
+    """Извлекает хост/IP без порта для компактного отображения."""
+    raw = str(raw_host or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("[") and "]" in raw:
+        return raw[1:].split("]", 1)[0]
+    if raw.count(":") == 1:
+        return raw.split(":", 1)[0]
+    return raw
+
+
+def encode_proxmox_vms_cb(node_ref: str, tab: str = "all", page: int = 0) -> str:
+    """Кодирует callback_data для фильтрации и пагинации списка ВМ (<= 64 байт UTF-8)."""
+    tab_code = _TAB_TO_CODE.get(tab, "a")
+    eff_page = max(0, int(page))
+    candidate = f"pvms:{tab_code}:{eff_page}:{node_ref}"
+    if len(candidate.encode("utf-8")) <= 64:
+        return candidate
+
+    token = hashlib.sha256(str(node_ref).encode("utf-8")).hexdigest()[:12]
+    if len(_NODE_REF_TOKENS) >= _MAX_NODE_REF_TOKENS and token not in _NODE_REF_TOKENS:
+        _NODE_REF_TOKENS.pop(next(iter(_NODE_REF_TOKENS)), None)
+    _NODE_REF_TOKENS[token] = node_ref
+    return f"pvms:{tab_code}:{eff_page}:#{token}"
+
+
+def decode_proxmox_vms_cb(data: str) -> Optional[Tuple[str, str, int]]:
+    """Декодирует callback_data вида `pvms:<tab>:<page>:<node_ref|#token>`."""
+    if not isinstance(data, str) or not data.startswith("pvms:"):
+        return None
+    payload = data.removeprefix("pvms:")
+    parts = payload.split(":", 2)
+    if len(parts) != 3:
+        return None
+    tab_code, page_str, raw_ref = parts
+    tab = _CODE_TO_TAB.get(tab_code)
+    if tab is None:
+        return None
+    try:
+        page = max(0, int(page_str))
+    except ValueError:
+        page = 0
+
+    if raw_ref.startswith("#"):
+        resolved = _NODE_REF_TOKENS.get(raw_ref[1:])
+        if not resolved:
+            return None
+        return resolved, tab, page
+
+    if not raw_ref:
+        return None
+    return raw_ref, tab, page
+
+
+def _build_node_entry(client: Any, node: Dict[str, Any], multi: bool) -> Dict[str, Any]:
+    """Нормализует данные ноды Proxmox для Rich Dashboard и fallback-клавиатуры."""
+    if client is not None:
+        host_id = client.host_id
+        host_label = client.display_name
+        host_addr = _extract_host_addr(getattr(client, "host", ""))
+    else:
+        primary = proxmox_manager.get_primary_client()
+        host_id = primary.host_id if primary else "local"
+        host_label = primary.display_name if primary else "Proxmox VE"
+        host_addr = _extract_host_addr(getattr(primary, "host", "")) if primary else ""
+
+    node_name = str(node.get("node") or "unknown")
+    is_online = node.get("status") == "online"
+    node_ref = proxmox_manager.make_node_ref(host_id, node_name)
+
+    cpu_raw = node.get("cpu")
+    mem_raw = node.get("mem")
+    maxmem_raw = node.get("maxmem")
+    uptime_raw = node.get("uptime")
+
+    cpu_pct = max(0.0, float(cpu_raw) * 100.0) if _is_real_number(cpu_raw) else None
+    has_mem = _is_real_number(maxmem_raw) and float(maxmem_raw) > 0
+    mem_gb = max(0.0, float(mem_raw) / (1024**3)) if (has_mem and _is_real_number(mem_raw)) else None
+    maxmem_gb = float(maxmem_raw) / (1024**3) if has_mem else None
+    mem_pct = ((float(mem_raw) / float(maxmem_raw)) * 100.0) if (has_mem and _is_real_number(mem_raw)) else None
+    uptime = int(uptime_raw) if _is_real_number(uptime_raw) else None
+
+    return {
+        "host_id": host_id,
+        "host_label": host_label,
+        "host_addr": host_addr,
+        "node_name": node_name,
+        "node_ref": node_ref,
+        "multi": multi,
+        "is_online": is_online,
+        "cpu_pct": cpu_pct,
+        "mem_gb": mem_gb,
+        "maxmem_gb": maxmem_gb,
+        "mem_pct": mem_pct,
+        "uptime": uptime,
+    }
+
+
+async def collect_proxmox_nodes_async() -> List[Dict[str, Any]]:
+    """Параллельно опрашивает ноды со всех Proxmox-хостов и возвращает нормализованный список."""
+    clients = proxmox_manager.iter_clients()
+    multi = proxmox_manager.has_multiple_hosts()
+    results = await asyncio.gather(
+        *(asyncio.to_thread(c.get_nodes) for c in clients),
+        return_exceptions=True,
+    )
+    entries: List[Dict[str, Any]] = []
+    for client, res in zip(clients, results):
+        if isinstance(res, list):
+            for node in res:
+                if isinstance(node, dict) and node.get("node"):
+                    entries.append(_build_node_entry(client, node, multi))
+    return entries
+
+
+async def collect_node_vms_async(node_ref: str) -> Tuple[Any, str, str, List[Dict[str, Any]]]:
+    """Возвращает (client, real_node, display_node, vms) для выбранной ноды Proxmox."""
+    client, real_node = proxmox_manager.parse_node_ref(node_ref)
+    display_node = (
+        f"{client.display_name} / {real_node}"
+        if (client and proxmox_manager.has_multiple_hosts())
+        else real_node
+    )
+    api_client = client or proxmox
+    vms = await asyncio.to_thread(api_client.get_vms, real_node)
+    return client, real_node, display_node, list(vms or [])
 
 
 def _build_node_keyboard(nodes_or_pairs) -> InlineKeyboardMarkup:
     buttons = []
     multi = proxmox_manager.has_multiple_hosts()
     for item in (nodes_or_pairs or []):
-        if isinstance(item, tuple) and len(item) == 2:
-            client, node = item
-            host_id = client.host_id
-            host_label = client.display_name
+        if isinstance(item, dict) and "node_ref" in item:
+            entry = item
+        elif isinstance(item, tuple) and len(item) == 2:
+            entry = _build_node_entry(item[0], item[1], multi)
         else:
-            node = item
-            primary = proxmox_manager.get_primary_client()
-            host_id = primary.host_id if primary else "local"
-            host_label = primary.display_name if primary else "Proxmox VE"
-        node_name = node['node']
-        is_online = node.get('status') == "online"
-        status = "🟢" if is_online else "🔴"
-        label = f"{status} [{host_label}] {node_name}" if multi else f"{status} {node_name}"
-        node_ref = proxmox_manager.make_node_ref(host_id, node_name)
-        buttons.append([build_inline_button(label, callback_data=f"node_{node_ref}")])
+            entry = _build_node_entry(None, item, multi)
+        status = "🟢" if entry["is_online"] else "🔴"
+        label = (
+            f"{status} [{entry['host_label']}] {entry['node_name']}"
+            if entry["multi"]
+            else f"{status} {entry['node_name']}"
+        )
+        buttons.append([build_inline_button(label, callback_data=f"node_{entry['node_ref']}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -38,17 +177,8 @@ def get_node_keyboard() -> InlineKeyboardMarkup:
 
 async def get_node_keyboard_async() -> InlineKeyboardMarkup:
     """Асинхронная главная клавиатура: параллельный опрос нод со всех Proxmox-хостов."""
-    clients = proxmox_manager.iter_clients()
-    results = await asyncio.gather(
-        *(asyncio.to_thread(c.get_nodes) for c in clients),
-        return_exceptions=True,
-    )
-    pairs = []
-    for client, res in zip(clients, results):
-        if isinstance(res, list):
-            for node in res:
-                pairs.append((client, node))
-    return _build_node_keyboard(pairs)
+    entries = await collect_proxmox_nodes_async()
+    return _build_node_keyboard(entries)
 
 
 def _build_vms_keyboard(node_ref: str, vms) -> InlineKeyboardMarkup:
@@ -60,7 +190,7 @@ def _build_vms_keyboard(node_ref: str, vms) -> InlineKeyboardMarkup:
         style="primary",
     )])
 
-    for vm in sorted((vms or []), key=lambda x: x.get('vmid', 0)):
+    for vm in sorted((vms or []), key=lambda x: int(x.get("vmid", 0) or 0)):
         status = "🟢" if vm.get('status') == "running" else "🔴"
         vmid = vm.get('vmid')
         name = vm.get('name', 'Unknown')
@@ -72,7 +202,13 @@ def _build_vms_keyboard(node_ref: str, vms) -> InlineKeyboardMarkup:
             callback_data=f"vm_{node_ref}_{vmid}_{vm_type}",
         )])
 
-    buttons.append([build_inline_button(get_proxmox_btn_text("back_to_nodes"), callback_data="back_to_nodes")])
+    buttons.extend(
+        build_inline_nav_rows(
+            refresh_cb=f"node_{node_ref}",
+            back_cb="back_to_nodes",
+            back_text=get_proxmox_btn_text("back_to_nodes_short"),
+        )
+    )
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 

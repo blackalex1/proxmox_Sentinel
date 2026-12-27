@@ -6,8 +6,8 @@ from aiogram import F
 from aiogram.types import CallbackQuery
 
 from core.config import settings
-from core.sender import safe_edit_text
-from modules.ansible.keyboards import get_ansible_setup_keyboard
+from core.sender import edit_rich_message, safe_edit_text
+from modules.ansible.keyboards import build_ansible_setup_rich_message, get_ansible_setup_keyboard
 from modules.ansible.keys import check_and_generate_ansible_keys
 from .playbooks import router
 from .setup_common import (
@@ -75,6 +75,9 @@ from core.messages.ansible import (
     get_ansible_setup_status_text,
     get_ansible_text,
 )
+
+_ORIG_GET_ANSIBLE_SETUP_KEYBOARD = get_ansible_setup_keyboard
+
 
 @router.callback_query(F.data.in_({"ansible_setup_menu", "ansible_setup_env"}))
 async def process_ansible_setup_menu(callback: CallbackQuery):
@@ -144,8 +147,28 @@ async def process_ansible_setup_menu(callback: CallbackQuery):
     lxc_results.sort(key=lambda x: (x[0].get('host_id', 'local'), int(x[0]['vmid'])))
     vps_results.sort(key=lambda x: x[0].get('ip', ''))
 
-    # Формируем статус-текст
+    # Формируем Rich Dashboard и fallback статус-текст
     fallback_pve_ip = (settings.proxmox_host or "127.0.0.1").split(':')[0]
+
+    if get_ansible_setup_keyboard is _ORIG_GET_ANSIBLE_SETUP_KEYBOARD and status_msg is not None:
+        rich_msg = build_ansible_setup_rich_message(
+            host_results=host_results,
+            lxc_results=lxc_results,
+            vps_results=vps_results,
+            multi_pve=multi_pve,
+            fallback_pve_ip=fallback_pve_ip,
+        )
+        if rich_msg is not None:
+            try:
+                await edit_rich_message(
+                    chat_id=status_msg.chat.id,
+                    message_id=status_msg.message_id,
+                    text=rich_msg,
+                )
+                return
+            except Exception as rich_err:
+                logging.warning("Rich ansible setup menu failed, falling back to inline markup: %s", rich_err)
+
     status_text = get_ansible_setup_status_text(
         host_results=host_results,
         lxc_results=lxc_results,
@@ -153,7 +176,7 @@ async def process_ansible_setup_menu(callback: CallbackQuery):
         multi_pve=multi_pve,
         fallback_pve_ip=fallback_pve_ip,
     )
-        
+
     menu_text = get_ansible_setup_menu_text(status_text)
     await safe_edit_text(
         status_msg,

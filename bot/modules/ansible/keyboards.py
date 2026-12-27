@@ -1,10 +1,12 @@
 import glob
 import hashlib
 import os
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from core.config import settings
 from core.messages.ansible import (
+    build_ansible_main_rich_message,
+    build_ansible_setup_rich_message,
     get_ansible_host_rich_heading_text,
     get_ansible_rich_report_heading_text,
     get_ansible_rich_report_summary_text,
@@ -45,19 +47,123 @@ from .inventory import generate_ansible_hosts_ini, get_existing_ip_mappings
 from .parser import parse_ansible_inventory
 
 
+_PLAYBOOK_RUN_TOKENS: Dict[str, str] = {}
+_MAX_PLAYBOOK_RUN_TOKENS = 128
+
+
+def encode_ansible_run_cb(filename: str) -> str:
+    """Кодирует callback запуска/выбора плейбука с учётом лимита Telegram в 64 байта UTF-8."""
+    clean_name = filename[:50]
+    direct = f"ansible_run_{clean_name}"
+    if len(direct.encode("utf-8")) <= 64:
+        return direct
+    token = "#" + hashlib.sha256(filename.encode("utf-8")).hexdigest()[:12]
+    if len(_PLAYBOOK_RUN_TOKENS) >= _MAX_PLAYBOOK_RUN_TOKENS and token not in _PLAYBOOK_RUN_TOKENS:
+        _PLAYBOOK_RUN_TOKENS.pop(next(iter(_PLAYBOOK_RUN_TOKENS)), None)
+    _PLAYBOOK_RUN_TOKENS[token] = filename
+    return f"ansible_run_{token}"
+
+
+def resolve_ansible_playbook_file(clean_name: str, files: List[str]) -> Optional[str]:
+    """Находит путь к файлу плейбука по прямому префиксу имени или хэш-токену."""
+    if clean_name.startswith("#"):
+        resolved_name = _PLAYBOOK_RUN_TOKENS.get(clean_name)
+        if resolved_name:
+            for f in files:
+                if os.path.basename(f) == resolved_name:
+                    return f
+        for f in files:
+            fname = os.path.basename(f)
+            if fname == "reboot_server.yml" or fname.startswith("_"):
+                continue
+            token = "#" + hashlib.sha256(fname.encode("utf-8")).hexdigest()[:12]
+            if token == clean_name:
+                return f
+        return None
+
+    return next(
+        (
+            f
+            for f in files
+            if os.path.basename(f)[:50] == clean_name and os.path.basename(f) != "reboot_server.yml"
+        ),
+        None,
+    )
+
+
+def _extract_playbook_meta(file_path: str) -> Dict[str, Any]:
+    """Безопасно извлекает метаданные плейбука (name, hosts, число задач) из YAML."""
+    play_name = ""
+    hosts_expr = ""
+    tasks_count = 0
+    try:
+        with open(file_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        try:
+            import yaml
+
+            parsed = yaml.safe_load(content)
+        except Exception:
+            parsed = None
+
+        if isinstance(parsed, list):
+            for play in parsed:
+                if not isinstance(play, dict):
+                    continue
+                if not play_name and play.get("name"):
+                    play_name = str(play["name"]).strip()
+                if not hosts_expr and play.get("hosts"):
+                    raw_hosts = play["hosts"]
+                    hosts_expr = ", ".join(str(x) for x in raw_hosts) if isinstance(raw_hosts, list) else str(raw_hosts).strip()
+                tasks = play.get("tasks")
+                if isinstance(tasks, list):
+                    tasks_count += len(tasks)
+    except Exception:
+        pass
+    return {
+        "play_name": play_name,
+        "hosts_expr": hosts_expr,
+        "tasks_count": tasks_count,
+    }
+
+
+def collect_ansible_playbooks(playbooks_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Возвращает отсортированный список доступных плейбуков Ansible с метаданными."""
+    target_dir = playbooks_dir or settings.get_ansible_playbooks_dir()
+    if not target_dir or not os.path.exists(target_dir) or not os.path.isdir(target_dir):
+        return []
+
+    files = sorted(
+        glob.glob(os.path.join(target_dir, "*.yml")) + glob.glob(os.path.join(target_dir, "*.yaml")),
+        key=lambda p: os.path.basename(p).lower(),
+    )
+    items: List[Dict[str, Any]] = []
+    for f in files:
+        filename = os.path.basename(f)
+        if filename == "reboot_server.yml" or filename.startswith("_"):
+            continue
+        meta = _extract_playbook_meta(f)
+        items.append({
+            "filename": filename,
+            "clean_name": filename[:50],
+            "callback_data": encode_ansible_run_cb(filename),
+            **meta,
+        })
+    return items
+
+
 def get_ansible_main_keyboard() -> InlineKeyboardMarkup:
     buttons = []
-    playbooks_dir = settings.get_ansible_playbooks_dir()
+    for pb in collect_ansible_playbooks():
+        buttons.append([
+            build_inline_button(
+                f"▶️ {pb['filename']}",
+                callback_data=pb["callback_data"],
+                emoji_key="play",
+                style="primary",
+            )
+        ])
 
-    if os.path.exists(playbooks_dir) and os.path.isdir(playbooks_dir):
-        files = glob.glob(os.path.join(playbooks_dir, "*.yml")) + glob.glob(os.path.join(playbooks_dir, "*.yaml"))
-        for f in files:
-            filename = os.path.basename(f)
-            if filename == "reboot_server.yml" or filename.startswith("_"):
-                continue
-            clean_name = filename[:50]
-            buttons.append([build_inline_button(f"▶️ {filename}", callback_data=f"ansible_run_{clean_name}", emoji_key="play", style="primary")])
-    
     buttons.append([build_inline_button(get_ansible_text("btn_setup_env"), callback_data="ansible_setup_env")])
     buttons.extend(
         build_inline_nav_rows(
