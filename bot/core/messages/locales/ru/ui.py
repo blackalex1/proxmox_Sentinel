@@ -167,6 +167,7 @@ translations = {'history': {'title_main': '📋 <b>История VPN-подкл
                'nav_crumb_help': 'ℹ️ Справка',
                'nav_btn_menu_short': '🏠 В меню',
                'nav_btn_back_short': '◀️ Назад',
+               'nav_btn_forward_short': 'Вперёд ▶️',
                'nav_btn_refresh_short': 'Обновить',
                'nav_refreshed_toast': '🔄 Меню обновлено',
                'not_configured': 'Не настроен',

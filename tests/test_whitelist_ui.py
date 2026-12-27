@@ -109,6 +109,16 @@ def test_whitelist_main_rich_dashboard_tabs_and_pagination():
     assert "wl_trusted_vmids" in cbs_all
     assert "main_menu" in cbs_all
 
+    # Pagination labels must resolve without untranslated namespace prefixes
+    pag_blocks = [b for b in msg_all.blocks if isinstance(b, InputRichBlockButtons) and any(btn.callback_data == "wl_list:all:1" for btn in b.buttons)]
+    assert len(pag_blocks) == 1
+    assert [btn.text for btn in pag_blocks[0].buttons] == ["◀️ Назад", "1 / 2", "Вперёд ▶️"]
+    for b in msg_all.blocks:
+        if isinstance(b, InputRichBlockButtons):
+            for btn in b.buttons:
+                assert "keyboards:" not in str(btn.text)
+                assert "whitelist:" not in str(btn.text)
+
     # tab=active shows only the 4 nodes that have rules (global + 101, 104, 107)
     msg_active = build_whitelist_main_rich_message(nodes, tab="active", page=0, trusted_count=2)
     active_tables = [b for b in msg_active.blocks if isinstance(b, InputRichBlockTable)]
