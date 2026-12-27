@@ -1,7 +1,9 @@
 import asyncio
+import hashlib
 import html
 import logging
-from typing import Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 from aiogram import Router, types, F
 from aiogram.filters.command import Command
 from aiogram.types import InlineKeyboardMarkup, CallbackQuery
@@ -13,16 +15,33 @@ from core.firewall_common import validate_ip_or_port_rule
 from core.spectre_client import spectre_manager
 from core.messages.keyboards import get_button_text
 from core.messages.whitelist import (
+    build_whitelist_all_fallback_keyboard,
+    build_whitelist_all_rich_message,
+    build_whitelist_main_rich_message,
+    flatten_whitelist_rules,
     get_whitelist_rule_added_text,
     get_whitelist_text,
     get_whitelist_view_all_table,
     get_whitelist_view_table,
+    make_whitelist_rule_token,
 )
 from core.navigation import build_inline_nav_markup, build_inline_nav_rows
 from core.rich import build_inline_button
-from core.sender import edit_rich_message, safe_callback_answer, safe_edit_text
+from core.sender import edit_rich_message, safe_callback_answer, safe_edit_text, send_rich_message
 
 router = Router(name="core_whitelist_router")
+
+_UNDO_MAX_ENTRIES = 50
+_RECENT_DELETED_WHITELIST_RULES: Dict[str, Tuple[str, str, str]] = {}
+
+
+def _remember_deleted_rule(node: str, item_type: str, item: str) -> str:
+    token = hashlib.sha256(f"{node}\0{item_type}\0{item}".encode("utf-8")).hexdigest()[:12]
+    if len(_RECENT_DELETED_WHITELIST_RULES) >= _UNDO_MAX_ENTRIES:
+        oldest_key = next(iter(_RECENT_DELETED_WHITELIST_RULES))
+        _RECENT_DELETED_WHITELIST_RULES.pop(oldest_key, None)
+    _RECENT_DELETED_WHITELIST_RULES[token] = (node, item_type, item)
+    return token
 
 
 def _build_whitelist_node_keyboard(node: str) -> InlineKeyboardMarkup:
@@ -71,6 +90,19 @@ class WhitelistState(StatesGroup):
     waiting_for_ip_port = State()
     waiting_for_process = State()
 
+def _clean_unit_display_name(raw_name: Any, vmid: int) -> str:
+    """Убирает дублирующийся префикс 'LXC <vmid> (...)' из отображаемого имени юнита."""
+    name_str = str(raw_name or "").strip()
+    if not name_str:
+        return ""
+    m = re.match(rf'^(\[[^\]]+\]\s*)?(?:LXC|VM)\s+{int(vmid)}\s*\((.+)\)$', name_str, flags=re.IGNORECASE)
+    if m:
+        host_part = (m.group(1) or "").strip()
+        inner = m.group(2).strip()
+        return f"{host_part} {inner}".strip()
+    return name_str
+
+
 def _format_proxmox_unit_label(hid: str, vmid: int, unit_type: str) -> str:
     from modules.proxmox.api import proxmox_manager
     from modules.proxmox.monitor.state import lxc_name_cache
@@ -80,13 +112,14 @@ def _format_proxmox_unit_label(hid: str, vmid: int, unit_type: str) -> str:
     default_name = f"VM {vmid}" if is_qemu else f"LXC {vmid}"
     locale_key = "vm_node" if is_qemu else "lxc_node"
     try:
-        c_name = proxmox_manager.resolve_lxc_display_name(
+        raw_name = proxmox_manager.resolve_lxc_display_name(
             hid,
             vmid,
             default=default_name,
             prefer_spectre=(not is_qemu),
             name_cache=lxc_name_cache,
         )
+        c_name = _clean_unit_display_name(raw_name, vmid) or default_name
         base = get_whitelist_text(locale_key, vmid=vmid, name=c_name)
         if proxmox_manager.has_multiple_hosts() and client and not str(c_name).startswith("["):
             return f"[{client.display_name}] {base}"
@@ -118,168 +151,450 @@ def get_node_label(node: str) -> str:
         return get_whitelist_text("vps_node", ip=ip)
     return node
 
-async def get_node_selection_keyboard() -> InlineKeyboardMarkup:
+
+async def _collect_whitelist_nodes() -> List[Dict[str, Any]]:
+    """Собирает дедуплицированный список узлов для Rich Dashboard и fallback-клавиатуры."""
     from modules.proxmox.api import proxmox_manager
     from modules.proxmox.monitor.state import lxc_name_cache, vm_type_cache
+
+    whitelists = await get_node_whitelists()
+
+    def _make_entry(
+        key: str,
+        *,
+        group: str,
+        kind: str,
+        label: str,
+        table_label: Optional[str] = None,
+        emoji_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        wl = whitelists.get(key) or {}
+        ip_cnt = len(wl.get("ip_ports") or [])
+        proc_cnt = len(wl.get("processes") or [])
+        return {
+            "key": key,
+            "group": group,
+            "kind": kind,
+            "label": label,
+            "table_label": table_label or label,
+            "emoji_key": emoji_key,
+            "ip_count": ip_cnt,
+            "proc_count": proc_cnt,
+            "rules_count": ip_cnt + proc_cnt,
+        }
+
+    entries: List[Dict[str, Any]] = [
+        _make_entry("global", group="system", kind="global", label=get_whitelist_text("global_node")),
+        _make_entry("router", group="system", kind="router", label=get_whitelist_text("router_node")),
+    ]
+    active_nodes = {"global", "router"}
 
     clients = proxmox_manager.iter_clients()
     multi = len(clients) > 1
 
-    buttons = [
-        [build_inline_button(get_whitelist_text("global_node"), callback_data="wl_view:global", emoji_key="globe")],
-        [build_inline_button(get_whitelist_text("router_node"), callback_data="wl_view:router")],
-    ]
-
-    # Получаем все правила из БД, чтобы отобразить даже выключенные/офлайн ноды
-    whitelists = await get_node_whitelists()
-    nodes_with_rules = set()
-    for k, v in whitelists.items():
-        if v.get("ip_ports") or v.get("processes"):
-            nodes_with_rules.add(k)
-
-    active_nodes = {'global', 'router'}
     if clients:
         for client in clients:
             h_key = proxmox_manager.storage_host_key(client.host_id)
             active_nodes.add(h_key)
             h_text = f"{get_whitelist_text('pve_node')} ({client.display_name})" if multi else get_whitelist_text("pve_node")
-            buttons.append([build_inline_button(h_text, callback_data=f"wl_view:{h_key}", emoji_key="server")])
+            entries.append(
+                _make_entry(h_key, group="system", kind="pve", label=h_text, emoji_key="server")
+            )
     else:
-        active_nodes.add('local')
-        buttons.append([build_inline_button(get_whitelist_text("pve_node"), callback_data="wl_view:local", emoji_key="server")])
+        active_nodes.add("local")
+        entries.append(
+            _make_entry("local", group="system", kind="pve", label=get_whitelist_text("pve_node"), emoji_key="server")
+        )
 
-    # Добавляем обнаруженные панели Spectre / VPS
-    for p_key, p in spectre_manager.iter_panel_items():
-        if p.source_type == 'lxc':
-            hid = p.pve_host_id or "local"
-            node_key = proxmox_manager.lxc_node_key(hid, int(p.identifier))
-            active_nodes.add(node_key)
-            lbl = get_whitelist_text("lxc_node", vmid=p.identifier, name=p.name)
-            if multi and not str(p.name).startswith("["):
-                client = proxmox_manager.get_client(hid)
-                h_lbl = client.display_name if client else hid
-                lbl = f"[{h_lbl}] {lbl}"
-            buttons.append([build_inline_button(lbl, callback_data=f"wl_view:{node_key}")])
-        elif p.source_type == 'vps':
+    spectre_lxc_by_key: Dict[str, Tuple[str, Any]] = {}
+    for _, p in spectre_manager.iter_panel_items():
+        if p.source_type == "vps":
             node_key = f"vps_{p.identifier}"
             active_nodes.add(node_key)
-            buttons.append([build_inline_button(get_whitelist_text("vps_node", ip=p.identifier), callback_data=f"wl_view:{node_key}", emoji_key="globe")])
+            entries.append(
+                _make_entry(
+                    node_key,
+                    group="system",
+                    kind="vps",
+                    label=get_whitelist_text("vps_node", ip=p.identifier),
+                    emoji_key="globe",
+                )
+            )
+        elif p.source_type == "lxc" and str(p.identifier).isdigit():
+            hid = p.pve_host_id or "local"
+            node_key = proxmox_manager.lxc_node_key(hid, int(p.identifier))
+            spectre_lxc_by_key[node_key] = (hid, p)
 
-    # Добавляем все LXC-контейнеры и QEMU ВМ со всех настроенных хостов Proxmox
-    for client in clients:
+    async def _fetch_client_vms(client):
         if not client.proxmox:
-            continue
+            return client, []
         try:
             all_vms = await asyncio.to_thread(client.get_all_vms)
             if not all_vms:
                 all_vms = list(await asyncio.to_thread(client.get_all_lxcs) or [])
                 all_vms.extend(await asyncio.to_thread(client.get_all_qemu_vms) or [])
-
-            for res in sorted((all_vms or []), key=lambda x: int(x.get('vmid', 0))):
-                vmid = int(res.get('vmid'))
-                vm_type = 'qemu' if res.get('type') == 'qemu' else 'lxc'
-                if vm_type == 'qemu':
-                    node_key = proxmox_manager.vm_node_key(client.host_id, vmid)
-                    default_lbl = f"VM {vmid}"
-                    type_tag = "VM"
-                else:
-                    node_key = proxmox_manager.lxc_node_key(client.host_id, vmid)
-                    default_lbl = f"LXC {vmid}"
-                    type_tag = "LXC"
-
-                if node_key not in active_nodes:
-                    active_nodes.add(node_key)
-                    c_name = res.get('name') or proxmox_manager.resolve_lxc_display_name(
-                        client.host_id,
-                        vmid,
-                        default=default_lbl,
-                        name_cache=lxc_name_cache,
-                    )
-                    status_emoji = "🟢" if res.get('status') == 'running' else "⚪️"
-                    type_icon = "🖥" if vm_type == 'qemu' else "📦"
-                    prefix = f"[{client.display_name}] " if multi and not str(c_name).startswith("[") else ""
-                    buttons.append([
-                        build_inline_button(
-                            f"{status_emoji} {prefix}{type_icon} {type_tag} {vmid} ({c_name})",
-                            callback_data=f"wl_view:{node_key}",
-                        )
-                    ])
+            return client, list(all_vms or [])
         except Exception as e:
-            logging.debug("Error fetching all LXCs/VMs for whitelist keyboard (%s): %s", client.host_id, e)
+            logging.debug("Error fetching all LXCs/VMs for whitelist menu (%s): %s", client.host_id, e)
+            return client, []
 
-    for cache_key, c_name in list(lxc_name_cache.items()):
+    vm_batches = await asyncio.gather(*(_fetch_client_vms(c) for c in clients)) if clients else []
+    for client, all_vms in vm_batches:
+        for res in sorted(all_vms, key=lambda x: int(x.get("vmid", 0))):
+            vmid = int(res.get("vmid"))
+            vm_type = "qemu" if res.get("type") == "qemu" else "lxc"
+            if vm_type == "qemu":
+                node_key = proxmox_manager.vm_node_key(client.host_id, vmid)
+                default_lbl = f"VM {vmid}"
+                type_icon, type_tag = "🖥️", "VM"
+            else:
+                node_key = proxmox_manager.lxc_node_key(client.host_id, vmid)
+                default_lbl = f"LXC {vmid}"
+                type_icon, type_tag = "📦", "LXC"
+
+            if node_key in active_nodes:
+                continue
+            active_nodes.add(node_key)
+
+            raw_name = res.get("name") or proxmox_manager.resolve_lxc_display_name(
+                client.host_id,
+                vmid,
+                default=default_lbl,
+                name_cache=lxc_name_cache,
+            )
+            c_name = _clean_unit_display_name(raw_name, vmid) or default_lbl
+            panel_badge = " 🛡️" if node_key in spectre_lxc_by_key and "panel" not in c_name.lower() else ""
+            status_emoji = "🟢" if res.get("status") == "running" else "⚪️"
+            prefix = f"[{client.display_name}] " if multi and not c_name.startswith("[") else ""
+            fallback_label = f"{status_emoji} {prefix}{type_icon} {type_tag} {vmid} ({c_name})"
+            short_table = f"{status_emoji} {prefix}{type_icon} {vmid} · {c_name}{panel_badge}"
+            entries.append(
+                _make_entry(
+                    node_key,
+                    group="workload",
+                    kind=vm_type,
+                    label=fallback_label,
+                    table_label=short_table,
+                )
+            )
+
+    for node_key, (hid, p) in spectre_lxc_by_key.items():
+        if node_key in active_nodes:
+            continue
+        active_nodes.add(node_key)
+        vmid = int(p.identifier)
+        clean_p = _clean_unit_display_name(p.name, vmid)
+        client = proxmox_manager.get_client(hid)
+        h_lbl = client.display_name if client else hid
+        prefix = f"[{h_lbl}] " if (multi and not clean_p.startswith("[")) else ""
+        lbl = f"📦 {prefix}LXC {vmid} ({clean_p})"
+        tbl_lbl = f"🛡️ {prefix}📦 {vmid} · {clean_p}"
+        entries.append(
+            _make_entry(node_key, group="workload", kind="lxc", label=lbl, table_label=tbl_lbl)
+        )
+
+    for cache_key, raw_name in list(lxc_name_cache.items()):
         try:
             hid, vmid = proxmox_manager.parse_trusted_ref(cache_key)
         except (TypeError, ValueError):
             continue
-        if vmid != 0:
-            unit_type = vm_type_cache.get(cache_key, "lxc")
-            if unit_type == "qemu":
-                node_key = proxmox_manager.vm_node_key(hid, vmid)
-                type_icon, type_tag = "🖥️", "VM"
-            else:
-                node_key = proxmox_manager.lxc_node_key(hid, vmid)
-                type_icon, type_tag = "📦", "LXC"
-            if node_key not in active_nodes:
-                active_nodes.add(node_key)
-                client = proxmox_manager.get_client(hid)
-                prefix = f"[{client.display_name}] " if (multi and client and not str(c_name).startswith("[")) else ""
-                buttons.append([
-                    build_inline_button(
-                        f"{type_icon} {prefix}{type_tag} {vmid} ({c_name})",
-                        callback_data=f"wl_view:{node_key}",
-                    )
-                ])
-
-    # Добавляем неактивные ноды, у которых есть правила в БД
-    for node in sorted(nodes_with_rules):
-        if node in active_nodes:
+        if vmid == 0:
             continue
-            
-        # Узел не в сети/неактивен, но имеет сохраненные правила в БД
-        label = get_node_label(node)
-        buttons.append([build_inline_button(get_whitelist_text("offline_label", label=label), callback_data=f"wl_view:{node}")])
-            
-    # Добавляем кнопку просмотра всех правил и навигацию
-    buttons.append([build_inline_button(get_whitelist_text("btn_trusted_containers"), callback_data="wl_trusted_vmids", emoji_key="server")])
-    buttons.append([build_inline_button(get_whitelist_text("btn_show_all"), callback_data="wl_view_all", emoji_key="chart")])
+        unit_type = vm_type_cache.get(cache_key, "lxc")
+        if unit_type == "qemu":
+            node_key = proxmox_manager.vm_node_key(hid, vmid)
+            type_icon, type_tag = "🖥️", "VM"
+        else:
+            node_key = proxmox_manager.lxc_node_key(hid, vmid)
+            type_icon, type_tag = "📦", "LXC"
+        if node_key in active_nodes:
+            continue
+        active_nodes.add(node_key)
+        c_name = _clean_unit_display_name(raw_name, vmid) or f"{type_tag} {vmid}"
+        client = proxmox_manager.get_client(hid)
+        prefix = f"[{client.display_name}] " if (multi and client and not c_name.startswith("[")) else ""
+        entries.append(
+            _make_entry(
+                node_key,
+                group="workload",
+                kind=unit_type,
+                label=f"{type_icon} {prefix}{type_tag} {vmid} ({c_name})",
+                table_label=f"{type_icon} {prefix}{vmid} · {c_name}",
+            )
+        )
+
+    for node in sorted(whitelists.keys()):
+        wl = whitelists.get(node) or {}
+        if not (wl.get("ip_ports") or wl.get("processes")) or node in active_nodes:
+            continue
+        active_nodes.add(node)
+        label = get_whitelist_text("offline_label", label=get_node_label(node))
+        entries.append(
+            _make_entry(node, group="offline", kind="offline", label=label, table_label=label)
+        )
+
+    return entries
+
+
+async def get_node_selection_keyboard() -> InlineKeyboardMarkup:
+    entries = await _collect_whitelist_nodes()
+    buttons = []
+    for entry in entries:
+        cb_data = f"wl_view:{entry['key']}"
+        if len(cb_data.encode("utf-8")) > 64:
+            continue
+        buttons.append([
+            build_inline_button(entry["label"], callback_data=cb_data, emoji_key=entry.get("emoji_key"))
+        ])
+
+    buttons.append([build_inline_button(get_whitelist_text("btn_trusted_containers"), callback_data="wl_trusted_vmids", emoji_key="globe")])
+    buttons.append([build_inline_button(get_whitelist_text("btn_show_all"), callback_data="wl_view_all")])
     buttons.extend(build_inline_nav_rows())
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def _render_whitelist_main(
+    chat_id: int,
+    *,
+    tab: str = "all",
+    page: int = 0,
+    edit_message_id: Optional[int] = None,
+) -> None:
+    """Отправляет или редактирует главное меню управления белыми списками (Rich Dashboard + fallback)."""
+    from modules.proxmox.monitor.trusted_vmids import get_trusted_vpn_refs_sync
+
+    nodes = await _collect_whitelist_nodes()
+    trusted_count = len(get_trusted_vpn_refs_sync())
+    rich_msg = build_whitelist_main_rich_message(
+        nodes,
+        tab=tab,
+        page=page,
+        trusted_count=trusted_count,
+    )
+    if rich_msg is not None:
+        try:
+            if edit_message_id is not None:
+                await edit_rich_message(chat_id=chat_id, message_id=edit_message_id, text=rich_msg)
+            else:
+                await send_rich_message(chat_id=chat_id, text=rich_msg)
+            return
+        except Exception as e:
+            logging.warning("whitelist_rich_main_fallback: %s", e)
+
+    kb = await get_node_selection_keyboard()
+    fallback_text = get_whitelist_text("manage_title")
+    if edit_message_id is not None:
+        await edit_rich_message(
+            chat_id=chat_id,
+            message_id=edit_message_id,
+            text=fallback_text,
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+    else:
+        await send_rich_message(
+            chat_id=chat_id,
+            text=fallback_text,
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+
+
+async def _render_whitelist_view_all(
+    chat_id: int,
+    message_id: int,
+    *,
+    page: int = 0,
+    undo_entry: Optional[Dict[str, str]] = None,
+) -> None:
+    """Рендерит экран всех правил с удалением (Rich + HTML fallback)."""
+    whitelists = await get_node_whitelists()
+    rich_msg = build_whitelist_all_rich_message(
+        whitelists,
+        get_node_label,
+        page=page,
+        undo_entry=undo_entry,
+    )
+    if rich_msg is not None:
+        try:
+            await edit_rich_message(chat_id=chat_id, message_id=message_id, text=rich_msg)
+            return
+        except Exception as e:
+            logging.warning("whitelist_rich_view_all_fallback: %s", e)
+
+    msg_text = get_whitelist_view_all_table(whitelists, get_node_label)
+    fallback_kb = build_whitelist_all_fallback_keyboard(
+        whitelists,
+        get_node_label,
+        page=page,
+        undo_entry=undo_entry,
+    )
+    await edit_rich_message(
+        chat_id=chat_id,
+        message_id=message_id,
+        text=msg_text,
+        parse_mode="HTML",
+        reply_markup=fallback_kb,
+    )
+
 
 @router.message(Command("whitelist"))
 async def cmd_whitelist(message: types.Message, state: FSMContext):
     await state.clear()
-    kb = await get_node_selection_keyboard()
-    await message.answer(get_whitelist_text("manage_title"), parse_mode="HTML", reply_markup=kb)
+    await _render_whitelist_main(message.chat.id, tab="all", page=0)
+
 
 @router.callback_query(F.data == "whitelist_main")
 async def cb_whitelist_main(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    kb = await get_node_selection_keyboard()
-    try:
-        await safe_edit_text(callback.message, get_whitelist_text("manage_title"), reply_markup=kb)
-    except Exception:
-        pass
+    if callback.message:
+        await _render_whitelist_main(
+            callback.message.chat.id,
+            tab="all",
+            page=0,
+            edit_message_id=callback.message.message_id,
+        )
     await safe_callback_answer(callback)
+
+
+@router.callback_query(F.data.startswith("wl_list:"))
+async def cb_whitelist_list_tab(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    parts = callback.data.split(":", 2)
+    tab = parts[1] if len(parts) > 1 else "all"
+    try:
+        page = int(parts[2]) if len(parts) > 2 else 0
+    except ValueError:
+        page = 0
+
+    if callback.message:
+        await _render_whitelist_main(
+            callback.message.chat.id,
+            tab=tab,
+            page=page,
+            edit_message_id=callback.message.message_id,
+        )
+    await safe_callback_answer(callback)
+
 
 @router.callback_query(F.data == "wl_view_all")
 async def cb_whitelist_view_all(callback: CallbackQuery):
-    whitelists = await get_node_whitelists()
-    msg_text = get_whitelist_view_all_table(whitelists, get_node_label)
-    
-    kb = build_inline_nav_markup(
-        back_cb="whitelist_main",
-        back_text=get_whitelist_text("btn_back_to_nodes"),
-    )
-    
-    await edit_rich_message(
-        chat_id=callback.message.chat.id,
-        message_id=callback.message.message_id,
-        text=msg_text,
-        parse_mode="HTML",
-        reply_markup=kb
-    )
+    if callback.message:
+        await _render_whitelist_view_all(
+            callback.message.chat.id,
+            callback.message.message_id,
+            page=0,
+        )
     await safe_callback_answer(callback)
+
+
+@router.callback_query(F.data.startswith("wl_all:"))
+async def cb_whitelist_all_page(callback: CallbackQuery):
+    try:
+        page = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        page = 0
+    if callback.message:
+        await _render_whitelist_view_all(
+            callback.message.chat.id,
+            callback.message.message_id,
+            page=page,
+        )
+    await safe_callback_answer(callback)
+
+
+@router.callback_query(F.data.startswith("wl_adel:"))
+async def cb_whitelist_all_delete(callback: CallbackQuery):
+    raw = callback.data.removeprefix("wl_adel:")
+    if ":" not in raw:
+        await safe_callback_answer(callback, get_whitelist_text("qwl_invalid_callback"), show_alert=True)
+        return
+    page_str, token = raw.split(":", 1)
+    try:
+        page = int(page_str)
+    except ValueError:
+        page = 0
+
+    deleted: Optional[Tuple[str, str, str]] = None
+    async with get_state_lock():
+        whitelists = await get_node_whitelists()
+        for node, wl in whitelists.items():
+            if not isinstance(wl, dict):
+                continue
+            for item_type in ("ip_ports", "processes"):
+                items = wl.get(item_type)
+                if not isinstance(items, list):
+                    continue
+                for candidate in list(items):
+                    if make_whitelist_rule_token(node, item_type, str(candidate)) == token:
+                        items.remove(candidate)
+                        deleted = (node, item_type, str(candidate))
+                        break
+                if deleted:
+                    break
+            if deleted:
+                break
+        if deleted:
+            await save_node_whitelists(whitelists)
+            await sync_whitelists_to_panels()
+
+    if deleted is None:
+        await safe_callback_answer(callback, get_whitelist_text("wl_all_not_found_toast"), show_alert=True)
+        if callback.message:
+            await _render_whitelist_view_all(callback.message.chat.id, callback.message.message_id, page=page)
+        return
+
+    node, item_type, item = deleted
+    undo_token = _remember_deleted_rule(node, item_type, item)
+    node_label = get_node_label(node)
+    await safe_callback_answer(
+        callback,
+        get_whitelist_text("wl_all_deleted_toast", item=item, node=node_label),
+    )
+    if callback.message:
+        await _render_whitelist_view_all(
+            callback.message.chat.id,
+            callback.message.message_id,
+            page=page,
+            undo_entry={"token": undo_token, "item": item},
+        )
+
+
+@router.callback_query(F.data.startswith("wl_aundo:"))
+async def cb_whitelist_all_undo(callback: CallbackQuery):
+    raw = callback.data.removeprefix("wl_aundo:")
+    if ":" not in raw:
+        await safe_callback_answer(callback, get_whitelist_text("qwl_invalid_callback"), show_alert=True)
+        return
+    page_str, undo_token = raw.split(":", 1)
+    try:
+        page = int(page_str)
+    except ValueError:
+        page = 0
+
+    entry = _RECENT_DELETED_WHITELIST_RULES.pop(undo_token, None)
+    if not entry:
+        await safe_callback_answer(callback, get_whitelist_text("wl_all_undo_expired_toast"), show_alert=True)
+        return
+
+    node, item_type, item = entry
+    async with get_state_lock():
+        whitelists = await get_node_whitelists()
+        if node not in whitelists or not isinstance(whitelists[node], dict):
+            whitelists[node] = {"ip_ports": [], "processes": []}
+        whitelists[node].setdefault(item_type, [])
+        if item not in whitelists[node][item_type]:
+            whitelists[node][item_type].append(item)
+            await save_node_whitelists(whitelists)
+            await sync_whitelists_to_panels()
+
+    await safe_callback_answer(callback, get_whitelist_text("wl_all_undo_success_toast", item=item))
+    if callback.message:
+        await _render_whitelist_view_all(
+            callback.message.chat.id,
+            callback.message.message_id,
+            page=page,
+        )
 
 async def _render_whitelist_node_view(message: Optional[types.Message], node: str) -> None:
     """Обновляет сообщение до карточки просмотра правил выбранного узла."""
