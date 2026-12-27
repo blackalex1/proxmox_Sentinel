@@ -730,6 +730,9 @@ async def test_opnsense_port_ban_duplicates_to_transit_interfaces_and_rolls_back
                 assert ok_ban is True
                 created_ifaces = [call.args[0]["interface"] for call in mock_add.call_args_list]
                 assert created_ifaces == ["lan", "opt1", "opt2"]
+                assert "direction" not in mock_add.call_args_list[0].args[0]
+                assert mock_add.call_args_list[1].args[0]["direction"] == "any"
+                assert mock_add.call_args_list[2].args[0]["direction"] == "any"
                 assert all(call.args[0]["sequence"] == "9" for call in mock_add.call_args_list)
                 assert all(call.args[0]["source_net"] == client_ip for call in mock_add.call_args_list)
                 mock_apply.assert_awaited_once()
@@ -891,4 +894,156 @@ async def test_opnsense_resolves_friendly_interface_labels_via_filter_api():
     finally:
         opnsense_api_mod._interface_map_cache.clear()
         await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+
+
+@pytest.mark.asyncio
+async def test_opnsense_reconcile_port_bans_migrates_stale_and_is_idempotent():
+    import datetime
+    from core.config import settings
+    from core.db import execute_write
+    from modules.proxmox.monitor.traffic.garbage import reconcile_router_port_bans
+    from modules.router.backends import opnsense_api as opnsense_api_mod
+    from modules.router.backends.opnsense_api import OPNsenseAPIClient
+
+    opnsense_api_mod._interface_map_cache.clear()
+    await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router'")
+    future_exp = (datetime.datetime.now() + datetime.timedelta(hours=1)).isoformat()
+    past_exp = (datetime.datetime.now() - datetime.timedelta(hours=1)).isoformat()
+
+    await execute_write(
+        "INSERT INTO temp_port_bans (server_ip, client_ip, port, protocol, expire_time, reason) VALUES (?, ?, ?, ?, ?, ?)",
+        ("router", "192.0.2.60", 22, "tcp", future_exp, "Active test"),
+    )
+    await execute_write(
+        "INSERT INTO temp_port_bans (server_ip, client_ip, port, protocol, expire_time, reason) VALUES (?, ?, ?, ?, ?, ?)",
+        ("router", "192.0.2.61", 23, "tcp", past_exp, "Expired test"),
+    )
+
+    filter_template_resp = {
+        "rule": {
+            "interface": {
+                "wan": {"value": "WAN", "selected": 0},
+                "lan": {"value": "LAN", "selected": 1},
+                "opt1": {"value": "TRANSIT_NET", "selected": 0},
+            }
+        }
+    }
+    stale_opnsense_rows = [
+        # Old sequence=5 rule on LAN -> must be replaced by seq=9 + duplicated to opt1 (direction=any)
+        {
+            "uuid": "u-old-seq5",
+            "enabled": "1",
+            "sequence": "5",
+            "action": "block",
+            "quick": "1",
+            "interface": "lan",
+            "direction": "in",
+            "protocol": "TCP",
+            "source_net": "192.0.2.60",
+            "destination_port": "22",
+            "description": "SENTINEL-PORT-BLOCK:192.0.2.60:22:tcp",
+        },
+        # Orphaned rule for expired ban -> must be deleted
+        {
+            "uuid": "u-orphan-exp",
+            "enabled": "1",
+            "sequence": "9",
+            "action": "block",
+            "quick": "1",
+            "interface": "lan",
+            "direction": "in",
+            "protocol": "TCP",
+            "source_net": "192.0.2.61",
+            "destination_port": "23",
+            "description": "SENTINEL-PORT-BLOCK:192.0.2.61:23:tcp",
+        },
+    ]
+    synced_opnsense_rows = [
+        {
+            "uuid": "u-new-lan",
+            "enabled": "1",
+            "sequence": "9",
+            "action": "block",
+            "quick": "1",
+            "interface": "lan",
+            "direction": "in",
+            "protocol": "TCP",
+            "source_net": "192.0.2.60",
+            "destination_port": "22",
+            "description": "SENTINEL-PORT-BLOCK:192.0.2.60:22:tcp",
+        },
+        {
+            "uuid": "u-new-opt1",
+            "enabled": "1",
+            "sequence": "9",
+            "action": "block",
+            "quick": "1",
+            "interface": "opt1",
+            "direction": "any",
+            "protocol": "TCP",
+            "source_net": "192.0.2.60",
+            "destination_port": "22",
+            "description": "SENTINEL-PORT-BLOCK:192.0.2.60:22:tcp",
+        },
+    ]
+
+    async def fake_request(self, method, path, *, json_body=None, params=None):
+        if method == "GET" and path == "/api/firewall/filter/get_rule":
+            return True, filter_template_resp, ""
+        raise AssertionError(f"Unexpected _request call: {method} {path}")
+
+    try:
+        with settings.override(
+            router_monitor_enable=True,
+            router_type="opnsense",
+            opnsense_api_url="https://127.0.0.1:8443",
+            opnsense_api_key="k",
+            opnsense_api_secret="s",
+            opnsense_lan_interface="lan",
+            opnsense_transit_interfaces=["TRANSIT_NET"],
+            opnsense_transit_direction="any",
+            opnsense_port_block_sequence="9",
+        ):
+            # 1. Reconcile migrates seq=5, deletes orphan, adds seq=9 on lan & opt1 (direction=any)
+            with (
+                patch.object(OPNsenseAPIClient, "_request", new=fake_request),
+                patch.object(OPNsenseAPIClient, "search_rules", AsyncMock(return_value=(True, stale_opnsense_rows, ""))),
+                patch.object(OPNsenseAPIClient, "delete_rule", AsyncMock(return_value=(True, ""))) as mock_del,
+                patch.object(OPNsenseAPIClient, "add_rule", AsyncMock(side_effect=[(True, "u-new-lan", ""), (True, "u-new-opt1", "")])) as mock_add,
+                patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock(return_value=(True, ""))) as mock_apply,
+                patch.object(OPNsenseAPIClient, "kill_states", AsyncMock(return_value=(True, ""))) as mock_kill,
+            ):
+                changed = await reconcile_router_port_bans()
+                assert changed == 4  # 2 deletes + 2 adds
+                assert {c.args[0] for c in mock_del.call_args_list} == {"u-old-seq5", "u-orphan-exp"}
+                assert len(mock_add.call_args_list) == 2
+                lan_payload = mock_add.call_args_list[0].args[0]
+                opt1_payload = mock_add.call_args_list[1].args[0]
+                assert lan_payload["interface"] == "lan"
+                assert lan_payload["sequence"] == "9"
+                assert "direction" not in lan_payload
+                assert opt1_payload["interface"] == "opt1"
+                assert opt1_payload["sequence"] == "9"
+                assert opt1_payload["direction"] == "any"
+                mock_apply.assert_awaited_once()
+                mock_kill.assert_awaited_once_with("192.0.2.60")
+
+            # 2. Second pass when OPNsense already matches is a complete no-op
+            with (
+                patch.object(OPNsenseAPIClient, "_request", new=fake_request),
+                patch.object(OPNsenseAPIClient, "search_rules", AsyncMock(return_value=(True, synced_opnsense_rows, ""))),
+                patch.object(OPNsenseAPIClient, "delete_rule", AsyncMock()) as mock_del2,
+                patch.object(OPNsenseAPIClient, "add_rule", AsyncMock()) as mock_add2,
+                patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock()) as mock_apply2,
+                patch.object(OPNsenseAPIClient, "kill_states", AsyncMock()) as mock_kill2,
+            ):
+                changed2 = await reconcile_router_port_bans()
+                assert changed2 == 0
+                mock_del2.assert_not_awaited()
+                mock_add2.assert_not_awaited()
+                mock_apply2.assert_not_awaited()
+                mock_kill2.assert_not_awaited()
+    finally:
+        opnsense_api_mod._interface_map_cache.clear()
+        await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router'")
 

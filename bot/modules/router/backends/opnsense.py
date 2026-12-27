@@ -3,7 +3,7 @@ import ipaddress
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from core.config import resolve_config_path, settings
 from core.messages.router import get_router_text
@@ -91,6 +91,81 @@ class OPNsenseRouterBackend:
     @property
     def _port_block_interfaces(self) -> List[str]:
         return settings.get_opnsense_port_block_interfaces()
+
+    @property
+    def _transit_direction(self) -> str:
+        return settings.get_opnsense_transit_direction()
+
+    @property
+    def _port_block_sequence(self) -> str:
+        return str((getattr(settings, "opnsense_port_block_sequence", "9") or "9").strip())
+
+    async def _resolve_port_block_plan(
+        self,
+        api: OPNsenseAPIClient,
+    ) -> Tuple[bool, List[str], Set[str], str]:
+        """Resolves ordered OPNsense target interfaces and identifies transit interfaces."""
+        raw_primary = [
+            part.strip()
+            for part in str(getattr(settings, "opnsense_lan_interface", "") or "lan").split(",")
+            if part.strip()
+        ] or ["lan"]
+        ok_p, primary_keys, err_p = await api.resolve_interface_keys(raw_primary)
+        if not ok_p:
+            return False, [], set(), err_p
+
+        all_configured = self._port_block_interfaces
+        if [p.strip().strip("[]").strip().lower() for p in all_configured] == [
+            p.strip().strip("[]").strip().lower() for p in raw_primary
+        ]:
+            return True, list(primary_keys), set(), ""
+
+        ok_all, all_keys, err_all = await api.resolve_interface_keys(all_configured)
+        if not ok_all:
+            return False, [], set(), err_all
+
+        primary_set = {k.lower() for k in primary_keys}
+        transit_set = {k.lower() for k in all_keys if k.lower() not in primary_set}
+        return True, all_keys, transit_set, ""
+
+    @staticmethod
+    def _build_port_block_rule_payload(
+        *,
+        iface: str,
+        is_transit: bool,
+        transit_direction: str,
+        seq: str,
+        ip_proto: str,
+        proto_low: str,
+        ip: str,
+        port: int,
+        tag: str,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "enabled": "1",
+            "sequence": seq,
+            "action": "block",
+            "quick": "1",
+            "interface": iface,
+            "ipprotocol": ip_proto,
+            "protocol": proto_low,
+            "source_net": ip,
+            "destination_net": "any",
+            "destination_port": str(port),
+            "description": tag,
+        }
+        if is_transit:
+            payload["direction"] = transit_direction
+        return payload
+
+    @staticmethod
+    async def _rollback_created_rules(api: OPNsenseAPIClient, created_uuids: Sequence[str]) -> None:
+        if not created_uuids:
+            return
+        for rb_uuid in created_uuids:
+            if rb_uuid:
+                await api.delete_rule(rb_uuid)
+        await api.apply_filter()
 
     @staticmethod
     def _has_ssh_credentials() -> bool:
@@ -183,54 +258,177 @@ class OPNsenseRouterBackend:
         if not api.is_configured:
             return False, get_router_text("err_opnsense_api_required")
 
-        ok_ifaces, interfaces, iface_err = await api.resolve_interface_keys(self._port_block_interfaces)
-        if not ok_ifaces:
+        ok_plan, interfaces, transit_keys, iface_err = await self._resolve_port_block_plan(api)
+        if not ok_plan:
             return False, get_router_text("desc_opnsense_err", desc=iface_err)
 
         tag = _rule_tag("SENTINEL-PORT-BLOCK", ip, port, proto)
         await self._delete_rules_by_description(api, tag)
 
-        seq = str((getattr(settings, "opnsense_port_block_sequence", "9") or "9").strip())
+        seq = self._port_block_sequence
+        transit_dir = self._transit_direction
         ip_proto = _ip_protocol_flag(ip)
         proto_low = proto.lower()
 
         created_uuids: List[str] = []
         for iface in interfaces:
-            ok, uuid, err = await api.add_rule(
-                {
-                    "enabled": "1",
-                    "sequence": seq,
-                    "action": "block",
-                    "quick": "1",
-                    "interface": iface,
-                    "ipprotocol": ip_proto,
-                    "protocol": proto_low,
-                    "source_net": ip,
-                    "destination_net": "any",
-                    "destination_port": str(port),
-                    "description": tag,
-                }
+            payload = self._build_port_block_rule_payload(
+                iface=iface,
+                is_transit=(iface.lower() in transit_keys),
+                transit_direction=transit_dir,
+                seq=seq,
+                ip_proto=ip_proto,
+                proto_low=proto_low,
+                ip=ip,
+                port=port,
+                tag=tag,
             )
+            ok, uuid, err = await api.add_rule(payload)
             if not ok:
-                for rb_uuid in created_uuids:
-                    if rb_uuid:
-                        await api.delete_rule(rb_uuid)
-                if created_uuids:
-                    await api.apply_filter()
+                await self._rollback_created_rules(api, created_uuids)
                 return False, get_router_text("desc_opnsense_err", desc=err)
             if uuid:
                 created_uuids.append(uuid)
 
         apply_ok, apply_err = await api.apply_filter()
         if not apply_ok:
-            for rb_uuid in created_uuids:
-                if rb_uuid:
-                    await api.delete_rule(rb_uuid)
-            if created_uuids:
-                await api.apply_filter()
+            await self._rollback_created_rules(api, created_uuids)
             return False, get_router_text("desc_opnsense_err", desc=apply_err)
         await self._kill_ip_states(api, ip, runner)
         return True, get_router_text("desc_ban_port_opnsense", port=port, proto=proto)
+
+    async def sync_port_bans(
+        self,
+        active_bans: Sequence[Any],
+        *,
+        ssh_cmd: Optional[SSHRunner] = None,
+    ) -> Tuple[int, str]:
+        """Synchronizes active DB port bans with OPNsense rules across primary and transit interfaces."""
+        api = self._get_api()
+        if not api.is_configured:
+            return 0, ""
+
+        ok_plan, interfaces, transit_keys, iface_err = await self._resolve_port_block_plan(api)
+        if not ok_plan:
+            return 0, iface_err
+
+        desired_by_tag: Dict[str, Tuple[str, int, str]] = {}
+        for item in active_bans:
+            if isinstance(item, dict):
+                raw_ip = str(item.get("client_ip") or "").strip()
+                raw_port = item.get("port")
+                raw_proto = str(item.get("protocol") or "tcp").strip().lower()
+            elif isinstance(item, (tuple, list)) and len(item) >= 3:
+                raw_ip = str(item[0] or "").strip()
+                raw_port = item[1]
+                raw_proto = str(item[2] or "tcp").strip().lower()
+            else:
+                continue
+            try:
+                norm_ip = str(ipaddress.ip_address(raw_ip))
+                port_num = int(raw_port)
+            except (TypeError, ValueError):
+                continue
+            if port_num < 1 or port_num > 65535 or raw_proto not in ("tcp", "udp"):
+                continue
+            tag = _rule_tag("SENTINEL-PORT-BLOCK", norm_ip, port_num, raw_proto)
+            desired_by_tag[tag] = (norm_ip, port_num, raw_proto)
+
+        ok_search, existing_rows, search_err = await api.search_rules("SENTINEL-PORT-BLOCK:")
+        if not ok_search:
+            return 0, search_err
+
+        seq = self._port_block_sequence
+        transit_dir = self._transit_direction
+
+        existing_by_tag: Dict[str, List[Dict[str, Any]]] = {}
+        delete_uuids: List[str] = []
+        for row in existing_rows or []:
+            if not isinstance(row, dict) or not row.get("uuid"):
+                continue
+            descr = str(row.get("description") or "").strip()
+            if not descr.startswith("SENTINEL-PORT-BLOCK:"):
+                continue
+            if descr not in desired_by_tag:
+                delete_uuids.append(str(row["uuid"]))
+            else:
+                existing_by_tag.setdefault(descr, []).append(row)
+
+        to_add: List[Tuple[str, int, str, str, str]] = []
+        for tag, (ip, port, proto) in desired_by_tag.items():
+            rows_for_tag = existing_by_tag.get(tag, [])
+            satisfied_ifaces: Set[str] = set()
+            expected_by_iface = {
+                iface.lower(): (transit_dir if iface.lower() in transit_keys else "in")
+                for iface in interfaces
+            }
+
+            for row in rows_for_tag:
+                row_uuid = str(row["uuid"])
+                row_iface = str(row.get("interface") or "").strip().lower()
+                expected_dir = expected_by_iface.get(row_iface)
+                if expected_dir is None or row_iface in satisfied_ifaces:
+                    delete_uuids.append(row_uuid)
+                    continue
+
+                row_enabled = str(row.get("enabled") if row.get("enabled") is not None else "1").strip().lower() in ("1", "true")
+                row_seq = str(row.get("sequence") or "").strip() == seq
+                row_action = str(row.get("action") or "").strip().lower() == "block"
+                row_quick = str(row.get("quick") if row.get("quick") is not None else "1").strip().lower() in ("1", "true")
+                row_dir = str(row.get("direction") or "in").strip().lower() == expected_dir
+                row_src = str(row.get("source_net") or ip).strip() == ip
+                row_dport = str(row.get("destination_port") or str(port)).strip() == str(port)
+                row_proto = str(row.get("protocol") or proto).strip().lower() == proto
+
+                if row_enabled and row_seq and row_action and row_quick and row_dir and row_src and row_dport and row_proto:
+                    satisfied_ifaces.add(row_iface)
+                else:
+                    delete_uuids.append(row_uuid)
+
+            for iface in interfaces:
+                if iface.lower() not in satisfied_ifaces:
+                    to_add.append((ip, port, proto, iface, tag))
+
+        if not delete_uuids and not to_add:
+            return 0, ""
+
+        for del_uuid in delete_uuids:
+            del_ok, del_err = await api.delete_rule(del_uuid)
+            if not del_ok:
+                return 0, del_err or f"delete_rule failed for {del_uuid}"
+
+        created_uuids: List[str] = []
+        affected_ips: Set[str] = set()
+        for ip, port, proto, iface, tag in to_add:
+            payload = self._build_port_block_rule_payload(
+                iface=iface,
+                is_transit=(iface.lower() in transit_keys),
+                transit_direction=transit_dir,
+                seq=seq,
+                ip_proto=_ip_protocol_flag(ip),
+                proto_low=proto,
+                ip=ip,
+                port=port,
+                tag=tag,
+            )
+            add_ok, add_uuid, add_err = await api.add_rule(payload)
+            if not add_ok:
+                await self._rollback_created_rules(api, created_uuids)
+                return 0, add_err or f"add_rule failed for {tag} ({iface})"
+            if add_uuid:
+                created_uuids.append(add_uuid)
+            affected_ips.add(ip)
+
+        apply_ok, apply_err = await api.apply_filter()
+        if not apply_ok:
+            await self._rollback_created_rules(api, created_uuids)
+            return 0, apply_err or "apply_filter failed"
+
+        runner = ssh_cmd or _default_ssh_cmd()
+        for ip in sorted(affected_ips):
+            await self._kill_ip_states(api, ip, runner)
+
+        return len(delete_uuids) + len(to_add), ""
 
     async def unban_port(self, ip: str, port: int, proto: str, *, ssh_cmd: Optional[SSHRunner] = None) -> Tuple[bool, str]:
         api = self._get_api()

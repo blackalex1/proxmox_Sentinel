@@ -140,6 +140,7 @@ class Settings(BaseSettings):
     opnsense_ban_alias: str = Field(default='sentinel_blocked_ips', validation_alias='OPNSENSE_BAN_ALIAS')
     opnsense_lan_interface: str = Field(default='lan', validation_alias='OPNSENSE_LAN_INTERFACE')
     opnsense_transit_interfaces: List[str] | str = Field(default_factory=list, validation_alias='OPNSENSE_TRANSIT_INTERFACES')
+    opnsense_transit_direction: str = Field(default='any', validation_alias='OPNSENSE_TRANSIT_DIRECTION')
     opnsense_port_block_sequence: str = Field(default='9', validation_alias='OPNSENSE_PORT_BLOCK_SEQUENCE')
     opnsense_ignored_actions: List[str] | str = Field(default='reject', validation_alias='OPNSENSE_IGNORED_ACTIONS')
     opnsense_syslog_host: str = Field(default='0.0.0.0', validation_alias='OPNSENSE_SYSLOG_HOST')
@@ -359,6 +360,11 @@ class Settings(BaseSettings):
             if iface not in result:
                 result.append(iface)
         return result or ["lan"]
+
+    def get_opnsense_transit_direction(self) -> str:
+        """Возвращает направление правил блокировки на транзитных интерфейсах OPNsense (any/in/out)."""
+        val = (getattr(self, "opnsense_transit_direction", "any") or "any").strip().lower()
+        return val if val in ("any", "in", "out") else "any"
 
     def get_opnsense_ignored_actions(self) -> List[str]:
         """Возвращает нормализованный список действий filterlog OPNsense, игнорируемых IPS."""

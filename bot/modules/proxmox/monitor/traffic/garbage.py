@@ -73,6 +73,30 @@ async def reconcile_router_bans():
     else:
         logging.info("router_reconciliation_reconciliation_completed_successfully_no_unknown")
 
+
+async def reconcile_router_port_bans() -> int:
+    """Синхронизирует активные блокировки портов из temp_port_bans с правилами бэкенда роутера."""
+    from modules.router.backends import get_router_backend
+
+    backend = get_router_backend()
+    sync_fn = getattr(backend, "sync_port_bans", None)
+    if not callable(sync_fn):
+        return 0
+
+    now_str = datetime.datetime.now().isoformat()
+    active_port_bans = await execute_read_all(
+        "SELECT client_ip, port, protocol FROM temp_port_bans "
+        "WHERE server_ip = 'router' AND (expire_time = 'never' OR expire_time > ?)",
+        (now_str,),
+    )
+    changed_count, err_msg = await sync_fn(active_port_bans or [], ssh_cmd=run_router_ssh_cmd)
+    if err_msg:
+        logging.warning("[Router Reconciliation] Port ban sync failed: %s", err_msg)
+    elif changed_count > 0:
+        logging.info("[Router Reconciliation] Synchronized %d router port-block rule change(s).", changed_count)
+    return changed_count
+
+
 async def monitor_expired_bans():
     """
     Периодический фоновый воркер, который проверяет БД на наличие истекших временных блокировок
@@ -84,6 +108,7 @@ async def monitor_expired_bans():
     if settings.router_monitor_enable:
         try:
             await reconcile_router_bans()
+            await reconcile_router_port_bans()
         except Exception as e:
             logging.error("garbage_collector_error_during_startup_router_rules", e)
 
