@@ -4,7 +4,7 @@ import json
 import logging
 import asyncio
 import threading
-from typing import Dict, List, Tuple, Optional, Set, Any
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 # Находим корневой каталог проекта
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -825,6 +825,125 @@ async def get_client_cumulative_traffic(username: str) -> tuple[int, int]:
     except Exception:
         pass
     return 0, 0
+
+
+async def prune_stale_bot_state(
+    *,
+    audit_keys: Optional[Sequence[str]] = None,
+    whitelist_nodes: Optional[Sequence[str]] = None,
+    router_clients: Optional[Sequence[str]] = None,
+    approved_pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    approved_ips: Optional[Sequence[str]] = None,
+    active_emails: Optional[set] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Удаляет устаревшие записи узлов, правил маршрутизатора и одобренных IP из БД."""
+    report: Dict[str, Any] = {
+        "audit_log_last_ids_removed": [],
+        "ips_node_whitelists_removed": [],
+        "router_allowed_ports_removed": 0,
+        "approved_ips_removed": 0,
+        "dry_run": dry_run,
+    }
+
+    async with _state_lock:
+        if audit_keys:
+            target_audit = {str(k).strip() for k in audit_keys if str(k).strip()}
+            state = await get_state("audit_log_last_ids", {})
+            if isinstance(state, dict):
+                matched = [k for k in state if k in target_audit]
+                if matched:
+                    report["audit_log_last_ids_removed"] = sorted(matched)
+                    if not dry_run:
+                        updated = {k: v for k, v in state.items() if k not in target_audit}
+                        await set_state("audit_log_last_ids", updated)
+
+        if whitelist_nodes:
+            target_nodes = {str(k).strip() for k in whitelist_nodes if str(k).strip()}
+            wl = await get_node_whitelists()
+            if isinstance(wl, dict):
+                matched_nodes = [k for k in wl if k in target_nodes]
+                if matched_nodes:
+                    report["ips_node_whitelists_removed"] = sorted(matched_nodes)
+                    if not dry_run:
+                        updated_wl = {k: v for k, v in wl.items() if k not in target_nodes}
+                        await save_node_whitelists(updated_wl)
+
+    if router_clients:
+        clean_clients = sorted({str(c).strip() for c in router_clients if str(c).strip()})
+        if clean_clients:
+            placeholders = ",".join("?" for _ in clean_clients)
+            row = await execute_read_one(
+                f"SELECT COUNT(*) AS cnt FROM router_allowed_ports WHERE server_ip = 'router' AND client_ip IN ({placeholders})",
+                tuple(clean_clients),
+            )
+            cnt = int(row.get("cnt") or 0) if row else 0
+            report["router_allowed_ports_removed"] += cnt
+            if cnt and not dry_run:
+                await execute_write(
+                    f"DELETE FROM router_allowed_ports WHERE server_ip = 'router' AND client_ip IN ({placeholders})",
+                    tuple(clean_clients),
+                )
+                await init_router_allowed_ports_cache()
+
+    if approved_pairs:
+        for username, ip in approved_pairs:
+            u = str(username or "").strip()
+            addr = str(ip or "").strip()
+            if not u or not addr:
+                continue
+            row = await execute_read_one(
+                "SELECT COUNT(*) AS cnt FROM approved_ips WHERE LOWER(username) = LOWER(?) AND ip = ?",
+                (u, addr),
+            )
+            cnt = int(row.get("cnt") or 0) if row else 0
+            report["approved_ips_removed"] += cnt
+            if cnt and not dry_run:
+                await execute_write(
+                    "DELETE FROM approved_ips WHERE LOWER(username) = LOWER(?) AND ip = ?",
+                    (u, addr),
+                )
+
+    if approved_ips:
+        clean_ips = sorted({str(ip).strip() for ip in approved_ips if str(ip).strip()})
+        if clean_ips:
+            placeholders = ",".join("?" for _ in clean_ips)
+            row = await execute_read_one(
+                f"SELECT COUNT(*) AS cnt FROM approved_ips WHERE ip IN ({placeholders})",
+                tuple(clean_ips),
+            )
+            cnt = int(row.get("cnt") or 0) if row else 0
+            report["approved_ips_removed"] += cnt
+            if cnt and not dry_run:
+                await execute_write(
+                    f"DELETE FROM approved_ips WHERE ip IN ({placeholders})",
+                    tuple(clean_ips),
+                )
+
+    if active_emails:
+        if dry_run:
+            active_lower = {e.lower() for e in active_emails}
+            rows = await execute_read_all("SELECT username FROM approved_ips")
+            report["approved_ips_removed"] += sum(
+                1 for r in (rows or []) if (r.get("username") if isinstance(r, dict) else r[0]).lower() not in active_lower
+            )
+        else:
+            rows = await execute_read_all("SELECT DISTINCT username FROM approved_ips")
+            active_lower = {e.lower() for e in active_emails}
+            orphaned = [
+                (r.get("username") if isinstance(r, dict) else r[0])
+                for r in (rows or [])
+            ]
+            orphaned_cnt = 0
+            for uname in orphaned:
+                if uname and uname.lower() not in active_lower:
+                    row = await execute_read_one("SELECT COUNT(*) AS cnt FROM approved_ips WHERE username = ?", (uname,))
+                    orphaned_cnt += int(row.get("cnt") or 0) if row else 0
+            await cleanup_orphaned_approved_ips(active_emails)
+            report["approved_ips_removed"] += orphaned_cnt
+
+    return report
+
 
 
 

@@ -673,3 +673,222 @@ async def test_monitor_router_opnsense_ssh_stream():
             assert len(created_cmds) == 1
             assert "tail -F -n 0 /var/log/filter/latest.log" in created_cmds[0]
             mock_handler.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_opnsense_port_ban_duplicates_to_transit_interfaces_and_rolls_back():
+    from core.config import Settings, settings
+    from core.db import execute_read_one, execute_write
+    from modules.router.backends.opnsense_api import OPNsenseAPIClient
+    from modules.router.router import ban_router_port, unban_router_port
+
+    s = Settings(
+        _env_file=None,
+        BOT_TOKEN="123456:ABCDEF",
+        OPNSENSE_LAN_INTERFACE="lan",
+        OPNSENSE_TRANSIT_INTERFACES="opt1, opt2, lan",
+        OPNSENSE_IGNORED_ACTIONS="reject, none",
+    )
+    assert s.get_opnsense_port_block_interfaces() == ["lan", "opt1", "opt2"]
+    assert s.get_opnsense_ignored_actions() == ["reject"]
+
+    client_ip = "192.0.2.42"
+    await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+
+    try:
+        with settings.override(
+            router_monitor_enable=True,
+            router_type="opnsense",
+            opnsense_api_key="k",
+            opnsense_api_secret="s",
+            opnsense_lan_interface="lan",
+            opnsense_transit_interfaces=["opt1", "opt2", "lan"],
+            opnsense_port_block_sequence="9",
+        ):
+            # 1. Port ban creates matching rules across LAN and transit interfaces, and unban removes all UUIDs
+            existing_rows = [
+                {"uuid": "u-lan", "description": f"SENTINEL-PORT-BLOCK:{client_ip}:22:tcp"},
+                {"uuid": "u-opt1", "description": f"SENTINEL-PORT-BLOCK:{client_ip}:22:tcp"},
+                {"uuid": "u-opt2", "description": f"SENTINEL-PORT-BLOCK:{client_ip}:22:tcp"},
+            ]
+            with (
+                patch.object(
+                    OPNsenseAPIClient,
+                    "search_rules",
+                    AsyncMock(side_effect=[(True, [], ""), (True, existing_rows, "")]),
+                ),
+                patch.object(
+                    OPNsenseAPIClient,
+                    "add_rule",
+                    AsyncMock(side_effect=[(True, "u-lan", ""), (True, "u-opt1", ""), (True, "u-opt2", "")]),
+                ) as mock_add,
+                patch.object(OPNsenseAPIClient, "delete_rule", AsyncMock(return_value=(True, ""))) as mock_del,
+                patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock(return_value=(True, ""))) as mock_apply,
+                patch.object(OPNsenseAPIClient, "kill_states", AsyncMock(return_value=(True, ""))) as mock_kill,
+            ):
+                ok_ban, _ = await ban_router_port(client_ip, 22, proto="tcp", delay=300, reason="Multi-iface")
+                assert ok_ban is True
+                created_ifaces = [call.args[0]["interface"] for call in mock_add.call_args_list]
+                assert created_ifaces == ["lan", "opt1", "opt2"]
+                assert all(call.args[0]["sequence"] == "9" for call in mock_add.call_args_list)
+                assert all(call.args[0]["source_net"] == client_ip for call in mock_add.call_args_list)
+                mock_apply.assert_awaited_once()
+                mock_kill.assert_awaited_once_with(client_ip)
+                assert await execute_read_one("SELECT 1 FROM temp_port_bans WHERE client_ip=? AND port=22", (client_ip,)) is not None
+
+                ok_unban, _ = await unban_router_port(client_ip, 22, proto="tcp")
+                assert ok_unban is True
+                deleted_uuids = [call.args[0] for call in mock_del.call_args_list]
+                assert deleted_uuids == ["u-lan", "u-opt1", "u-opt2"]
+
+            # 2. Failure on a transit interface rolls back already-created rules on LAN
+            with (
+                patch.object(OPNsenseAPIClient, "search_rules", AsyncMock(return_value=(True, [], ""))),
+                patch.object(
+                    OPNsenseAPIClient,
+                    "add_rule",
+                    AsyncMock(side_effect=[(True, "u-rb-lan", ""), (False, "", "invalid interface")]),
+                ),
+                patch.object(OPNsenseAPIClient, "delete_rule", AsyncMock(return_value=(True, ""))) as mock_rb_del,
+                patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock(return_value=(True, ""))) as mock_rb_apply,
+            ):
+                ok_fail, err_fail = await ban_router_port(client_ip, 8006, proto="tcp", delay=300)
+                assert ok_fail is False
+                assert "invalid interface" in err_fail
+                mock_rb_del.assert_awaited_once_with("u-rb-lan")
+                mock_rb_apply.assert_awaited_once()
+    finally:
+        await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+
+
+@pytest.mark.asyncio
+async def test_opnsense_ignore_reject_before_threat_detector_and_custom_actions():
+    from core.config import settings
+    from modules.router.monitor.opnsense_parser import extract_filterlog_meta
+    from modules.router.monitor.opnsense_worker import handle_router_filterlog_line
+
+    priv_reject_line = (
+        "<134>1 2026-12-25T21:00:00+03:00 gw.local filterlog 12345 - - "
+        "82,,,1000000103,igb1,match,reject,in,4,0x0,,64,12345,0,DF,6,tcp,60,"
+        "192.168.77.88,198.51.100.10,54321,22,0,S,123456,,64240,,mss;nop;wscale"
+    )
+    priv_block_line = priv_reject_line.replace(",reject,in,4,", ",block,in,4,")
+    priv_pass_line = priv_reject_line.replace(",reject,in,4,", ",pass,in,4,")
+    wan_reject_line = priv_reject_line.replace("192.168.77.88", "198.51.100.77")
+
+    meta = extract_filterlog_meta(priv_reject_line)
+    assert meta is not None
+    assert meta["action"] == "reject"
+    assert meta["direction"] == "in"
+    assert meta["interface"] == "igb1"
+    assert meta["src_ip"] == "192.168.77.88"
+
+    # 1. Default setting ignores OPNsense REJECT BEFORE RouterThreatDetector accumulates counters
+    assert settings.get_opnsense_ignored_actions() == ["reject"]
+    with settings.override(router_monitor_enable=True, router_type="opnsense"):
+        with (
+            patch("modules.router.monitor.opnsense_worker._process_router_event", AsyncMock()) as mock_proc,
+            patch(
+                "modules.router.monitor.opnsense_worker.parse_router_filterlog_line",
+                wraps=__import__("modules.router.monitor.opnsense_parser", fromlist=["parse_router_filterlog_line"]).parse_router_filterlog_line,
+            ) as spy_parse,
+        ):
+            for _ in range(6):
+                await handle_router_filterlog_line(priv_reject_line)
+            spy_parse.assert_not_called()
+            mock_proc.assert_not_awaited()
+
+            # A subsequent single permitted pass/in from same IP must NOT have autoban=True from ignored rejects
+            await handle_router_filterlog_line(priv_pass_line)
+            spy_parse.assert_called_once()
+            mock_proc.assert_awaited_once()
+            forwarded_event = mock_proc.call_args[0][1]
+            assert forwarded_event["src_ip"] == "192.168.77.88"
+            assert forwarded_event["should_autoban"] is False
+
+    # 2. Setting OPNSENSE_IGNORED_ACTIONS=reject,block skips both REJECT and BLOCK before parser/detector
+    with settings.override(router_monitor_enable=True, router_type="opnsense", opnsense_ignored_actions="reject, block"):
+        with (
+            patch("modules.router.monitor.opnsense_worker._process_router_event", AsyncMock()) as mock_proc,
+            patch("modules.router.monitor.opnsense_worker.parse_router_filterlog_line") as mock_parse,
+        ):
+            await handle_router_filterlog_line(priv_reject_line)
+            await handle_router_filterlog_line(priv_block_line)
+            mock_parse.assert_not_called()
+            mock_proc.assert_not_awaited()
+
+    # 3. Disabling ignore (OPNSENSE_IGNORED_ACTIONS=none) forwards internal reject, still skips external WAN reject
+    with settings.override(router_monitor_enable=True, router_type="opnsense", opnsense_ignored_actions="none"):
+        with patch("modules.router.monitor.opnsense_worker._process_router_event", AsyncMock()) as mock_proc:
+            await handle_router_filterlog_line(wan_reject_line)
+            mock_proc.assert_not_awaited()
+
+            await handle_router_filterlog_line(priv_reject_line)
+            mock_proc.assert_awaited_once()
+            assert mock_proc.call_args[0][1]["action"] == "reject"
+
+
+@pytest.mark.asyncio
+async def test_opnsense_resolves_friendly_interface_labels_via_filter_api():
+    from core.config import settings
+    from core.db import execute_write
+    from modules.router.backends import opnsense_api as opnsense_api_mod
+    from modules.router.backends.opnsense_api import OPNsenseAPIClient
+    from modules.router.router import ban_router_port
+
+    opnsense_api_mod._interface_map_cache.clear()
+    client_ip = "192.0.2.43"
+    await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+
+    filter_template_resp = {
+        "rule": {
+            "interface": {
+                "wan": {"value": "WAN", "selected": 0},
+                "lan": {"value": "LAN", "selected": 1},
+                "opt1": {"value": "VL10_APP", "selected": 0},
+                "opt2": {"value": "VL20_MGMT", "selected": 0},
+                "opt3": {"value": "VL30_TRANSIT", "selected": 0},
+            }
+        }
+    }
+
+    async def fake_request(self, method, path, *, json_body=None, params=None):
+        if method == "GET" and path == "/api/firewall/filter/get_rule":
+            return True, filter_template_resp, ""
+        raise AssertionError(f"Unexpected _request call: {method} {path}")
+
+    try:
+        with settings.override(
+            router_monitor_enable=True,
+            router_type="opnsense",
+            opnsense_api_url="https://127.0.0.1:8443",
+            opnsense_api_key="k",
+            opnsense_api_secret="s",
+            opnsense_lan_interface="lan",
+            opnsense_transit_interfaces=["[VL30_TRANSIT]"],
+            opnsense_port_block_sequence="9",
+        ):
+            with (
+                patch.object(OPNsenseAPIClient, "_request", new=fake_request),
+                patch.object(OPNsenseAPIClient, "search_rules", AsyncMock(return_value=(True, [], ""))) as mock_search,
+                patch.object(OPNsenseAPIClient, "add_rule", AsyncMock(side_effect=[(True, "u1", ""), (True, "u2", "")])) as mock_add,
+                patch.object(OPNsenseAPIClient, "apply_filter", AsyncMock(return_value=(True, ""))),
+                patch.object(OPNsenseAPIClient, "kill_states", AsyncMock(return_value=(True, ""))),
+            ):
+                ok_ban, _ = await ban_router_port(client_ip, 22, proto="tcp", delay=300)
+                assert ok_ban is True
+                assert [c.args[0]["interface"] for c in mock_add.call_args_list] == ["lan", "opt3"]
+
+                # Unknown interface fails before deleting existing rules
+                opnsense_api_mod._interface_map_cache.clear()
+                with settings.override(opnsense_transit_interfaces=["NON_EXISTENT_IF"]):
+                    mock_search.reset_mock()
+                    ok_err, err_msg = await ban_router_port(client_ip, 22, proto="tcp", delay=300)
+                    assert ok_err is False
+                    assert "NON_EXISTENT_IF" in err_msg
+                    assert "opt3 (VL30_TRANSIT)" in err_msg
+                    mock_search.assert_not_awaited()
+    finally:
+        opnsense_api_mod._interface_map_cache.clear()
+        await execute_write("DELETE FROM temp_port_bans WHERE server_ip = 'router' AND client_ip = ?", (client_ip,))
+

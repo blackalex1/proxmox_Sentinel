@@ -1,4 +1,5 @@
 import errno
+import inspect
 import os
 import socket
 
@@ -79,6 +80,15 @@ async def verify_opnsense_router(*, update_mode_env: bool = True) -> bool:
                     f"\033[1;33m⚠️ Не удалось проверить/создать alias '{alias_name}': {ensure_err}\033[0m",
                     f"\033[1;33m⚠️ Could not verify/create alias '{alias_name}': {ensure_err}\033[0m",
                 )
+            get_iface_map = getattr(api, "get_filter_interface_map", None)
+            if inspect.iscoroutinefunction(get_iface_map):
+                ok_map, iface_map, _ = await get_iface_map(force_refresh=True)
+                if ok_map and iface_map:
+                    pairs = ", ".join(f"{k}={v}" for k, v in iface_map.items())
+                    print_lang(
+                        f"\033[0;36mℹ Интерфейсы Filter API: {pairs}\033[0m",
+                        f"\033[0;36mℹ Filter API interfaces: {pairs}\033[0m",
+                    )
         else:
             print_lang(f"\033[0;31m❌ Ошибка OPNsense REST API: {err_api}\033[0m", f"\033[0;31m❌ OPNsense REST API error: {err_api}\033[0m")
             all_ok = False

@@ -16,6 +16,7 @@ from ..core.common import (
     WHITE,
     YELLOW,
     check_root,
+    cleanup_stale_bin_temp_files,
     install_interrupt_handler,
     log_banner,
     log_error,
@@ -107,6 +108,7 @@ class ControllerRunner:
             # Step 3: Sentinel-Core Binaries & Libraries
             log_step(3, total_steps, "Компоненты ядра Sentinel-Core")
             bin_dir = os.path.join(self.project_dir, "bot", "bin")
+            cleanup_stale_bin_temp_files(bin_dir)
             core_mgr = SentinelCoreManager(
                 bin_dir=bin_dir,
                 proxy_url=active_proxy,

@@ -4,7 +4,7 @@ import logging
 from core import sentinel_core_bridge
 from core.config import settings
 from modules.router.ssh import run_router_ssh_stream
-from .opnsense_parser import parse_router_filterlog_line
+from .opnsense_parser import extract_filterlog_meta, parse_router_filterlog_line
 from .router_handlers import _process_router_event
 from .rules import setup_router_logging_rules
 
@@ -23,22 +23,47 @@ def _is_private_or_local(ip_str: str) -> bool:
         return False
 
 
+def _should_skip_filterlog_event(action: str, direction: str, src_ip: str) -> bool:
+    """Returns True when a filterlog event should be ignored before behavioral evaluation."""
+    act = (action or "").strip().lower()
+    dir_val = (direction or "").strip().lower()
+
+    # Skip outbound post-NAT duplicates to avoid double counting and WAN IP misattribution.
+    if act == "pass" and dir_val == "out":
+        return True
+
+    # Skip admin-configured actions (default: reject) before RouterThreatDetector evaluates
+    # so denied retries against already-blocked ports cannot build threat counters or trigger autobans.
+    if act in settings.get_opnsense_ignored_actions():
+        return True
+
+    # Skip external Internet scanners hitting OPNsense's default WAN deny rules.
+    if act in ("block", "reject") and src_ip and not _is_private_or_local(src_ip):
+        return True
+
+    return False
+
+
 async def handle_router_filterlog_line(line: str) -> None:
     """Processes an OPNsense filterlog CSV line and routes relevant threats to Router IPS."""
     try:
+        meta = extract_filterlog_meta(line)
+        if meta is not None and _should_skip_filterlog_event(
+            meta.get("action", ""),
+            meta.get("direction", ""),
+            meta.get("src_ip", ""),
+        ):
+            return
+
         event = parse_router_filterlog_line(line)
         if not event:
             return
 
-        action = (event.get("action") or "").lower()
-        direction = (event.get("direction") or "").lower()
-
-        # Skip outbound post-NAT duplicates to avoid double counting and WAN IP misattribution.
-        if action == "pass" and direction == "out":
-            return
-
-        # Skip external Internet scanners hitting OPNsense's default WAN deny rules.
-        if action in ("block", "reject") and not _is_private_or_local(event["src_ip"]):
+        if _should_skip_filterlog_event(
+            event.get("action", ""),
+            event.get("direction", ""),
+            event.get("src_ip", ""),
+        ):
             return
 
         await _process_router_event("Filterlog", event)

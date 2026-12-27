@@ -1,10 +1,16 @@
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+import re
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 import aiohttp
 
 from core.config import settings
+
+_CANONICAL_IFACE_KEY_RE = re.compile(r"^(?:lan|wan|opt\d+)$", re.IGNORECASE)
+_INTERFACE_MAP_TTL_SEC = 300.0
+_interface_map_cache: Dict[str, Tuple[float, Dict[str, str]]] = {}
 
 
 class OPNsenseAPIClient:
@@ -218,6 +224,82 @@ class OPNsenseAPIClient:
     async def delete_rule(self, uuid: str) -> Tuple[bool, str]:
         ok, _, err = await self._request("POST", f"/api/firewall/filter/del_rule/{uuid}")
         return ok, err
+
+    async def get_filter_interface_map(self, *, force_refresh: bool = False) -> Tuple[bool, Dict[str, str], str]:
+        """Fetches OPNsense Firewall Filter interface key -> display label mapping from /api/firewall/filter/get_rule."""
+        cache_key = self.base_url or "default"
+        now = time.monotonic()
+        if not force_refresh:
+            cached = _interface_map_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < _INTERFACE_MAP_TTL_SEC:
+                return True, dict(cached[1]), ""
+
+        ok, data, err = await self._request("GET", "/api/firewall/filter/get_rule")
+        if not ok:
+            return False, {}, err
+
+        rule_obj = data.get("rule", {}) if isinstance(data, dict) else {}
+        raw_ifaces = rule_obj.get("interface", {}) if isinstance(rule_obj, dict) else {}
+        if not isinstance(raw_ifaces, dict) or not raw_ifaces:
+            return False, {}, "OPNsense filter/get_rule returned no interface options"
+
+        iface_map: Dict[str, str] = {}
+        for key, meta in raw_ifaces.items():
+            clean_key = str(key or "").strip()
+            if not clean_key:
+                continue
+            label = str(meta.get("value") or "").strip() if isinstance(meta, dict) else str(meta or "").strip()
+            iface_map[clean_key] = label or clean_key
+
+        _interface_map_cache[cache_key] = (now, dict(iface_map))
+        return True, iface_map, ""
+
+    async def resolve_interface_keys(self, configured_interfaces: Sequence[str]) -> Tuple[bool, List[str], str]:
+        """Resolves OPNsense internal interface keys or UI labels (e.g. opt1 or [DMZ]) into API keys."""
+        cleaned = [str(item or "").strip().strip("[]").strip() for item in configured_interfaces]
+        cleaned = [item for item in cleaned if item]
+        if not cleaned:
+            return True, ["lan"], ""
+
+        if all(_CANONICAL_IFACE_KEY_RE.match(item) for item in cleaned):
+            deduped: List[str] = []
+            for item in cleaned:
+                low = item.lower()
+                if low not in deduped:
+                    deduped.append(low)
+            return True, deduped, ""
+
+        ok, iface_map, err = await self.get_filter_interface_map()
+        if not ok:
+            return False, [], err
+
+        def _build_lookup(mapping: Dict[str, str]) -> Dict[str, str]:
+            table: Dict[str, str] = {}
+            for key, label in mapping.items():
+                table.setdefault(key.strip().lower(), key)
+                norm_label = str(label or "").strip().strip("[]").strip().lower()
+                if norm_label:
+                    table.setdefault(norm_label, key)
+            return table
+
+        lookup = _build_lookup(iface_map)
+        missing = [item for item in cleaned if item.lower() not in lookup]
+        if missing:
+            ok_ref, refreshed_map, err_ref = await self.get_filter_interface_map(force_refresh=True)
+            if not ok_ref:
+                return False, [], err_ref
+            iface_map = refreshed_map
+            lookup = _build_lookup(iface_map)
+
+        resolved: List[str] = []
+        for item in cleaned:
+            canonical = lookup.get(item.lower())
+            if canonical is None:
+                available = ", ".join(f"{k} ({v})" for k, v in iface_map.items())
+                return False, [], f"Unknown OPNsense interface '{item}'. Available: {available}"
+            if canonical not in resolved:
+                resolved.append(canonical)
+        return True, resolved, ""
 
     async def apply_filter(self) -> Tuple[bool, str]:
         ok, _, err = await self._request("POST", "/api/firewall/filter/apply")

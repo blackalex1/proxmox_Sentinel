@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import posixpath
 
 from core.config import settings
 from core.task_registry import spawn_background_task
@@ -128,6 +129,41 @@ async def start_auto_backup_scheduler():
         await asyncio.sleep(60 if err_streak == 0 else min(60 * (2 ** min(err_streak - 1, 3)), 300))
 
 
+def _build_2fa_log_path(env_path: str) -> str:
+    """Derives the sibling 2fa.log path from a panel's .env path without fragile string replacement."""
+    clean = str(env_path or "").strip()
+    if not clean:
+        return ""
+    parent = posixpath.dirname(clean.rstrip("/"))
+    return posixpath.join(parent, "2fa.log") if parent else "2fa.log"
+
+
+def _prune_stale_audit_log_ids(last_log_ids: dict, manager, settings_obj) -> bool:
+    """Prunes decommissioned panel checkpoints from audit_log_last_ids safely."""
+    if not isinstance(last_log_ids, dict) or not last_log_ids:
+        return False
+
+    active_keys = set(manager.iter_panel_keys())
+    configured_vps_ips = {str(ip).strip() for ip in settings_obj.get_remote_server_ips() if str(ip).strip()}
+    discovery_complete = getattr(manager, "_last_discovery_complete", False) is True
+
+    stale_keys = []
+    for key in list(last_log_ids.keys()):
+        if key in active_keys:
+            continue
+        if discovery_complete:
+            stale_keys.append(key)
+        elif isinstance(key, str) and key.startswith("vps_"):
+            vps_ip = key[4:].strip()
+            if vps_ip not in configured_vps_ips:
+                stale_keys.append(key)
+
+    for key in stale_keys:
+        last_log_ids.pop(key, None)
+
+    return bool(stale_keys)
+
+
 async def monitor_panel_audit_logs():
     """
     Фоновый мониторинг логов аудита всех подключенных панелей Spectre Panel.
@@ -151,6 +187,9 @@ async def monitor_panel_audit_logs():
     
     while True:
         try:
+            if _prune_stale_audit_log_ids(last_log_ids, spectre_manager, settings):
+                await set_state("audit_log_last_ids", last_log_ids)
+
             for p_key, panel in spectre_manager.iter_panel_items():
                 
                 # При первом запуске инициализируем ID последнего лога, не пропуская свежие (за последние 120с)
@@ -412,7 +451,9 @@ async def monitor_panel_2fa_logs():
                                 logging.warning(f"[2FA Monitor] Tailer task for {p_key} was terminated. Removing from active tailers to restart.")
                     
                     if p_key not in active_tailers and now_mono >= tailer_retry_after.get(p_key, 0.0):
-                        log_path = panel.env_path.replace(".env", "2fa.log")
+                        log_path = _build_2fa_log_path(getattr(panel, "env_path", ""))
+                        if not log_path:
+                            continue
                         
                         if panel.source_type == "lxc":
                             from modules.proxmox.api import proxmox_manager

@@ -77,8 +77,14 @@ class SpectrePanelInstance:
         self.pve_host_id = pve_host_id
         self._session: Optional[aiohttp.ClientSession] = None
         self._session_loop = None
+        self._closed: bool = False
+        self._inflight: int = 0
+        self._inflight_zero: Optional[asyncio.Event] = None
+        self._inflight_loop = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
+        if self._closed:
+            raise RuntimeError("Panel instance is closed")
         loop = asyncio.get_running_loop()
         if (
             self._session is None
@@ -97,7 +103,14 @@ class SpectrePanelInstance:
         return self._session
 
     async def close(self) -> None:
-        """Закрывает переиспользуемую HTTP-сессию экземпляра панели."""
+        """Закрывает переиспользуемую HTTP-сессию экземпляра панели после завершения активных запросов."""
+        self._closed = True
+        if self._inflight > 0 and self._inflight_zero is not None:
+            try:
+                if self._inflight_loop is asyncio.get_running_loop():
+                    await asyncio.wait_for(self._inflight_zero.wait(), timeout=5.0)
+            except (asyncio.TimeoutError, RuntimeError):
+                pass
         if self._session is not None and not self._session.closed:
             try:
                 await self._session.close()
@@ -122,12 +135,23 @@ class SpectrePanelInstance:
         """
         Выполняет авторизованный запрос к API панели.
         """
+        if self._closed:
+            return False, {"error": "Panel instance is closed"}
+
         url = f"{self.url}/{path.lstrip('/')}"
         headers = dict(kwargs.pop('headers', {}) or {})
         headers['Authorization'] = f"Bearer {self.token}"
         timeout = kwargs.pop('timeout', 5)
 
+        loop = asyncio.get_running_loop()
+        if self._inflight_zero is None or self._inflight_loop is not loop:
+            self._inflight_zero = asyncio.Event()
+            self._inflight_loop = loop
+        self._inflight_zero.clear()
+        self._inflight += 1
         try:
+            if self._closed:
+                return False, {"error": "Panel instance is closed"}
             session = await self._get_session()
             async with session.request(method, url, headers=headers, timeout=timeout, **kwargs) as response:
                 if response.status == 200:
@@ -136,8 +160,14 @@ class SpectrePanelInstance:
                 logging.warning("spectre_api_error", self.name, response.status, text[:200])
                 return False, {"error": f"HTTP {response.status}", "details": text}
         except Exception as e:
-            logging.error("spectre_api_exception_during_request", self.name, e)
-            return False, {"error": str(e)}
+            err_text = str(e).strip()
+            err_desc = f"{type(e).__name__}: {err_text}" if err_text else type(e).__name__
+            logging.error("spectre_api_exception_during_request", self.name, err_desc)
+            return False, {"error": err_desc}
+        finally:
+            self._inflight = max(0, self._inflight - 1)
+            if self._inflight == 0 and self._inflight_zero is not None:
+                self._inflight_zero.set()
 
     async def get_audit_logs(self, limit: int = 10, search: str = "") -> Tuple[bool, dict]:
         """Запрашивает последние записи логов аудита с панели."""

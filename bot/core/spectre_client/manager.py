@@ -126,9 +126,24 @@ class SpectreClientManager:
     def __init__(self):
         self._panels: Dict[str, SpectrePanelInstance] = {}
         self._lock = asyncio.Lock()
+        self._discover_lock = asyncio.Lock()
+        self._last_discovery_complete: bool = False
         self._lxc_provider = None
         self._ssh_runner = None
         self._on_panels_discovered = None
+
+    @staticmethod
+    def _can_reuse_panel(existing: SpectrePanelInstance, candidate: SpectrePanelInstance) -> bool:
+        if getattr(existing, "_closed", False):
+            return False
+        return (
+            existing.url == candidate.url
+            and existing.token == candidate.token
+            and bool(existing.verify_ssl) == bool(candidate.verify_ssl)
+            and existing.source_type == candidate.source_type
+            and str(existing.identifier) == str(candidate.identifier)
+            and existing.pve_host_id == candidate.pve_host_id
+        )
 
     def has_panels(self) -> bool:
         return bool(self._panels)
@@ -362,170 +377,195 @@ class SpectreClientManager:
         """
         Производит автоматический поиск Spectre Panel на Proxmox LXC и удаленных VPS.
         """
-        logging.info("spectre_discovery_starting_panel_autodiscovery")
-        new_panels = {}
-        candidate_paths = [
-            "/opt/sentinel-panel/config/.env",
-            "/home/alex/sentinel-panel/config/.env",
-            "/home/alex/panel/config/.env",
-            "/root/sentinel-panel/config/.env",
-            "/root/Sentinel-panel/config/.env",
-            "/root/panel/config/.env",
-            "/home/sentinel-panel/config/.env",
-            "/opt/vpn_panel/config/.env",
-            "/app/config/.env",
-            "/opt/spectre-panel/config/.env",
-            "/home/alex/Spectre-panel/config/.env",
-            "/root/Spectre-panel/config/.env",
-            "/home/spectre-panel/config/.env",
-            "/opt/Spectre-panel/config/.env"
-        ]
+        async with self._discover_lock:
+            logging.info("spectre_discovery_starting_panel_autodiscovery")
+            new_panels = {}
+            discovery_errors = False
+            candidate_paths = [
+                "/opt/sentinel-panel/config/.env",
+                "/home/alex/sentinel-panel/config/.env",
+                "/home/alex/panel/config/.env",
+                "/root/sentinel-panel/config/.env",
+                "/root/Sentinel-panel/config/.env",
+                "/root/panel/config/.env",
+                "/home/sentinel-panel/config/.env",
+                "/opt/vpn_panel/config/.env",
+                "/app/config/.env",
+                "/opt/spectre-panel/config/.env",
+                "/home/alex/Spectre-panel/config/.env",
+                "/root/Spectre-panel/config/.env",
+                "/home/spectre-panel/config/.env",
+                "/opt/Spectre-panel/config/.env"
+            ]
 
-        lxc_providers = self._iter_lxc_providers()
-        multi_pve = len(lxc_providers) > 1
+            lxc_providers = self._iter_lxc_providers()
+            multi_pve = len(lxc_providers) > 1
 
-        async def discover_lxc_panel(lxc_client, node_name, vm):
-            vmid = vm['vmid']
-            raw_hid = getattr(lxc_client, "host_id", "local")
-            host_id = raw_hid if isinstance(raw_hid, str) and raw_hid else "local"
-            raw_local = getattr(lxc_client, "is_local", True)
-            is_local = raw_local if isinstance(raw_local, bool) else True
-            raw_label = getattr(lxc_client, "display_name", host_id)
-            host_label = raw_label if isinstance(raw_label, str) and raw_label else host_id
-            try:
-                async def run_lxc_cmd(cmd: List[str]) -> Tuple[bool, str]:
-                    return await self._run_lxc_provider_cmd(lxc_client, str(vmid), cmd, timeout=15.0)
-
-                ip = await self._call_provider(lxc_client.get_lxc_ip, node_name, vmid)
-                res = await _discover_panel_config(run_lxc_cmd, candidate_paths, ip=ip)
-                if res:
-                    config, path = res
-                    port = config.get("PANEL_PORT")
-                    token = config.get("API_TOKEN")
-                    secret_path = config.get("PANEL_SECRET_PATH", "ui")
-
-                    if port and token and ip:
-                        url = await probe_panel_url(ip, port)
-                        base_name = vm.get('name') or f'LXC {vmid}'
-                        panel_name = f"[{host_label}] LXC {vmid} ({base_name})" if multi_pve else f"LXC {vmid} ({base_name})"
-                        panel_key = f"lxc_{vmid}" if is_local else f"pve_{host_id}_lxc_{vmid}"
-                        panel = SpectrePanelInstance(
-                            name=panel_name,
-                            url=url,
-                            token=token,
-                            secret_path=secret_path,
-                            source_type="lxc",
-                            identifier=str(vmid),
-                            env_path=path,
-                            verify_ssl=settings.spectre_verify_ssl,
-                            pve_host_id=host_id,
-                        )
-                        if self._register_unique_panel(new_panels, panel_key, panel):
-                            logging.info("spectre_discovery_local_panel_found", panel.name, url)
-            except Exception as e:
-                logging.error("spectre_discovery_error_searching_in_lxc", vmid, e)
-
-        async def discover_vps_panel(server):
-            vps_ip = server['ip']
-            try:
-                ssh_runner = self._get_ssh_runner()
-                async def run_vps_cmd(cmd: List[str]) -> Tuple[bool, str]:
-                    success, stdout, _ = await ssh_runner(server, cmd)
-                    return success, stdout
-
-                res = await _discover_panel_config(run_vps_cmd, candidate_paths, ip=vps_ip)
-                if res:
-                    config, path = res
-                    port = config.get("PANEL_PORT")
-                    token = config.get("API_TOKEN")
-                    secret_path = config.get("PANEL_SECRET_PATH", "ui")
-
-                    if port and token:
-                        url = await probe_panel_url(vps_ip, port)
-                        panel = SpectrePanelInstance(
-                            name=f"VPS {vps_ip}",
-                            url=url,
-                            token=token,
-                            secret_path=secret_path,
-                            source_type="vps",
-                            identifier=vps_ip,
-                            env_path=path,
-                            verify_ssl=settings.spectre_verify_ssl,
-                        )
-                        if self._register_unique_panel(new_panels, f"vps_{vps_ip}", panel):
-                            logging.info("spectre_discovery_remote_panel_found", panel.name, url)
-            except Exception as e:
-                logging.error("spectre_discovery_error_searching_on_remote_vps", vps_ip, e)
-
-        # Собираем все асинхронные задачи поиска
-        tasks = []
-
-        # 1. Поиск на LXC-контейнерах всех настроенных хостов Proxmox
-        if (settings.proxmox_host or settings.get_proxmox_hosts()) and lxc_providers:
-            for lxc_client in lxc_providers:
+            async def discover_lxc_panel(lxc_client, node_name, vm):
+                nonlocal discovery_errors
+                vmid = vm['vmid']
+                raw_hid = getattr(lxc_client, "host_id", "local")
+                host_id = raw_hid if isinstance(raw_hid, str) and raw_hid else "local"
+                raw_local = getattr(lxc_client, "is_local", True)
+                is_local = raw_local if isinstance(raw_local, bool) else True
+                raw_label = getattr(lxc_client, "display_name", host_id)
+                host_label = raw_label if isinstance(raw_label, str) and raw_label else host_id
                 try:
-                    nodes = await self._call_provider(lxc_client.get_nodes)
-                    for node in (nodes or []):
-                        node_name = node['node']
-                        vms = await self._call_provider(lxc_client.get_vms, node_name)
-                        for vm in (vms or []):
-                            if vm.get('type') == 'lxc' and vm.get('status') == 'running':
-                                tasks.append(discover_lxc_panel(lxc_client, node_name, vm))
+                    async def run_lxc_cmd(cmd: List[str]) -> Tuple[bool, str]:
+                        return await self._run_lxc_provider_cmd(lxc_client, str(vmid), cmd, timeout=15.0)
+
+                    ip = await self._call_provider(lxc_client.get_lxc_ip, node_name, vmid)
+                    res = await _discover_panel_config(run_lxc_cmd, candidate_paths, ip=ip)
+                    if res:
+                        config, path = res
+                        port = config.get("PANEL_PORT")
+                        token = config.get("API_TOKEN")
+                        secret_path = config.get("PANEL_SECRET_PATH", "ui")
+
+                        if port and token and ip:
+                            url = await probe_panel_url(ip, port)
+                            base_name = vm.get('name') or f'LXC {vmid}'
+                            panel_name = f"[{host_label}] LXC {vmid} ({base_name})" if multi_pve else f"LXC {vmid} ({base_name})"
+                            panel_key = f"lxc_{vmid}" if is_local else f"pve_{host_id}_lxc_{vmid}"
+                            panel = SpectrePanelInstance(
+                                name=panel_name,
+                                url=url,
+                                token=token,
+                                secret_path=secret_path,
+                                source_type="lxc",
+                                identifier=str(vmid),
+                                env_path=path,
+                                verify_ssl=settings.spectre_verify_ssl,
+                                pve_host_id=host_id,
+                            )
+                            if self._register_unique_panel(new_panels, panel_key, panel):
+                                logging.info("spectre_discovery_local_panel_found", panel.name, url)
                 except Exception as e:
-                    logging.error("spectre_discovery_error_searching_in_proxmox", e)
+                    discovery_errors = True
+                    logging.error("spectre_discovery_error_searching_in_lxc", vmid, e)
 
-        # 2. Поиск на удаленных серверах VPS
-        remote_servers = settings.get_remote_servers()
-        if settings.remote_monitor_enable and remote_servers:
-            for server in remote_servers:
-                tasks.append(discover_vps_panel(server))
+            async def discover_vps_panel(server):
+                nonlocal discovery_errors
+                vps_ip = server['ip']
+                try:
+                    ssh_runner = self._get_ssh_runner()
+                    async def run_vps_cmd(cmd: List[str]) -> Tuple[bool, str]:
+                        success, stdout, _ = await ssh_runner(server, cmd)
+                        return success, stdout
 
-        # Запускаем все задачи автообнаружения параллельно
-        if tasks:
-            await asyncio.gather(*tasks)
+                    res = await _discover_panel_config(run_vps_cmd, candidate_paths, ip=vps_ip)
+                    if res:
+                        config, path = res
+                        port = config.get("PANEL_PORT")
+                        token = config.get("API_TOKEN")
+                        secret_path = config.get("PANEL_SECRET_PATH", "ui")
 
-        # 3. Добавление панелей, настроенных вручную в .env
-        manual_panels = settings.get_spectre_panels()
-        if manual_panels:
-            for idx, p in enumerate(manual_panels):
-                url = p.get("url")
-                token = p.get("token")
-                if url and token:
-                    # Пробуем распарсить url и динамически проверить протокол (HTTP/HTTPS)
+                        if port and token:
+                            url = await probe_panel_url(vps_ip, port)
+                            panel = SpectrePanelInstance(
+                                name=f"VPS {vps_ip}",
+                                url=url,
+                                token=token,
+                                secret_path=secret_path,
+                                source_type="vps",
+                                identifier=vps_ip,
+                                env_path=path,
+                                verify_ssl=settings.spectre_verify_ssl,
+                            )
+                            if self._register_unique_panel(new_panels, f"vps_{vps_ip}", panel):
+                                logging.info("spectre_discovery_remote_panel_found", panel.name, url)
+                except Exception as e:
+                    discovery_errors = True
+                    logging.error("spectre_discovery_error_searching_on_remote_vps", vps_ip, e)
+
+            # Собираем все асинхронные задачи поиска
+            tasks = []
+
+            # 1. Поиск на LXC-контейнерах всех настроенных хостов Proxmox
+            if (settings.proxmox_host or settings.get_proxmox_hosts()) and lxc_providers:
+                for lxc_client in lxc_providers:
                     try:
-                        from urllib.parse import urlparse
-                        parsed = urlparse(url)
-                        host = parsed.hostname
-                        port = parsed.port
-                        if host and port:
-                            url = await probe_panel_url(host, str(port))
-                    except Exception:
-                        pass
+                        nodes = await self._call_provider(lxc_client.get_nodes)
+                        for node in (nodes or []):
+                            node_name = node['node']
+                            vms = await self._call_provider(lxc_client.get_vms, node_name)
+                            for vm in (vms or []):
+                                if vm.get('type') == 'lxc' and vm.get('status') == 'running':
+                                    tasks.append(discover_lxc_panel(lxc_client, node_name, vm))
+                    except Exception as e:
+                        discovery_errors = True
+                        logging.error("spectre_discovery_error_searching_in_proxmox", e)
 
-                    name = p.get("name", f"Manual Panel {idx+1}")
-                    secret_path = p.get("secret_path", "ui")
-                    panel = SpectrePanelInstance(
-                        name=name,
-                        url=url,
-                        token=token,
-                        secret_path=secret_path,
-                        source_type="manual",
-                        identifier=str(idx),
-                        verify_ssl=settings.spectre_verify_ssl,
-                    )
-                    if self._register_unique_panel(new_panels, f"manual_{idx}", panel):
-                        logging.info("spectre_discovery_manual_panel_added", name, url)
+            # 2. Поиск на удаленных серверах VPS
+            remote_servers = settings.get_remote_servers()
+            if settings.remote_monitor_enable and remote_servers:
+                for server in remote_servers:
+                    tasks.append(discover_vps_panel(server))
 
-        async with self._lock:
-            old_panels = list(self._panels.values())
-            self._panels = new_panels
-        await self._close_panel_sessions(old_panels)
-        logging.info("spectre_discovery_autodiscovery_completed_found_panels", len(self._panels))
-        if self._panels and self._on_panels_discovered is not None:
-            try:
-                spawn_background_task(self._on_panels_discovered(), name="on_panels_discovered")
-            except Exception as e:
-                logging.error(f"Error triggering on_panels_discovered hook: {e}")
+            # Запускаем все задачи автообнаружения параллельно
+            if tasks:
+                await asyncio.gather(*tasks)
+
+            # 3. Добавление панелей, настроенных вручную в .env
+            manual_panels = settings.get_spectre_panels()
+            if manual_panels:
+                for idx, p in enumerate(manual_panels):
+                    url = p.get("url")
+                    token = p.get("token")
+                    if url and token:
+                        # Пробуем распарсить url и динамически проверить протокол (HTTP/HTTPS)
+                        try:
+                            from urllib.parse import urlparse
+                            parsed = urlparse(url)
+                            host = parsed.hostname
+                            port = parsed.port
+                            if host and port:
+                                url = await probe_panel_url(host, str(port))
+                        except Exception:
+                            pass
+
+                        name = p.get("name", f"Manual Panel {idx+1}")
+                        secret_path = p.get("secret_path", "ui")
+                        panel = SpectrePanelInstance(
+                            name=name,
+                            url=url,
+                            token=token,
+                            secret_path=secret_path,
+                            source_type="manual",
+                            identifier=str(idx),
+                            verify_ssl=settings.spectre_verify_ssl,
+                        )
+                        if self._register_unique_panel(new_panels, f"manual_{idx}", panel):
+                            logging.info("spectre_discovery_manual_panel_added", name, url)
+
+            async with self._lock:
+                merged_panels: Dict[str, SpectrePanelInstance] = {}
+                reused_ids: set[int] = set()
+                for p_key, candidate in new_panels.items():
+                    existing = self._panels.get(p_key)
+                    if existing is not None and self._can_reuse_panel(existing, candidate):
+                        existing.name = candidate.name
+                        existing.secret_path = candidate.secret_path
+                        existing.env_path = candidate.env_path
+                        merged_panels[p_key] = existing
+                        reused_ids.add(id(existing))
+                    else:
+                        merged_panels[p_key] = candidate
+
+                panels_to_close = [
+                    old_p for old_p in self._panels.values()
+                    if id(old_p) not in reused_ids
+                ]
+                self._panels = merged_panels
+                self._last_discovery_complete = not discovery_errors
+
+            await self._close_panel_sessions(panels_to_close)
+            logging.info("spectre_discovery_autodiscovery_completed_found_panels", len(self._panels))
+            if self._panels and self._on_panels_discovered is not None:
+                try:
+                    spawn_background_task(self._on_panels_discovered(), name="on_panels_discovered")
+                except Exception as e:
+                    logging.error(f"Error triggering on_panels_discovered hook: {e}")
 
     async def start_discovery_loop(self):
         """Фоновый периодический запуск поиска новых панелей раз в 5 минут."""

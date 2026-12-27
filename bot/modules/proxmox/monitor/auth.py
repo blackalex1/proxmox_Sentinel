@@ -36,6 +36,29 @@ _alerted_ssh_sessions = deque(maxlen=200)
 _BOT_SSH_SESSION_TTL = 86400.0
 _RAPID_TAILER_MIN_UPTIME_SEC = 5.0
 _TAILER_BACKOFF_STEPS = (30.0, 60.0, 120.0, 300.0)
+_REMOTE_PVEDAEMON_PROBE_TTL = 900.0
+_remote_pvedaemon_probe_cache: dict[str, tuple[bool, float]] = {}
+
+
+async def _remote_node_needs_pvedaemon_tailer(hid: str, ssh_server: dict) -> bool:
+    """Проверяет на удалённой PVE-ноде наличие auth-файлов и journalctl для запуска отдельного pvedaemon-тайлера."""
+    now = time.monotonic()
+    cached = _remote_pvedaemon_probe_cache.get(hid)
+    if cached is not None and (now - cached[1]) < _REMOTE_PVEDAEMON_PROBE_TTL:
+        return cached[0]
+
+    from core.remote_ssh import run_remote_ssh_cmd
+
+    probe_sh = (
+        "if ([ -f /var/log/auth.log ] || [ -f /var/log/secure ]) "
+        "&& command -v journalctl >/dev/null 2>&1; then echo YES; else echo NO; fi"
+    )
+    ok, stdout, _ = await run_remote_ssh_cmd(ssh_server, ["sh", "-c", probe_sh], timeout=10.0)
+    if not ok:
+        return False
+    needed = stdout.strip() == "YES"
+    _remote_pvedaemon_probe_cache[hid] = (needed, now)
+    return needed
 
 
 def _match_tracked_session(buf: deque, s_key, ip: str, port: int, user: str, pid: int = 0) -> bool:
@@ -555,26 +578,24 @@ async def monitor_lxc_auth():
                             await host_tailer.start()
                             logging.info("host_authorization_log_tracking_via_journalctl")
 
-                        pve_daemon_key = f"{hid}:pvedaemon"
-                        desired_keys.add(pve_daemon_key)
-                        if pve_daemon_key not in auth_tailers and _can_start_tailer(pve_daemon_key) and await _ensure_ssh_ready():
-                            remote_pve_sh = (
-                                "if [ -f /var/log/auth.log ] || [ -f /var/log/secure ]; then "
-                                "if command -v stdbuf >/dev/null 2>&1; then exec stdbuf -oL journalctl -t pvedaemon -f -n 0; "
-                                "elif command -v journalctl >/dev/null 2>&1; then exec journalctl -t pvedaemon -f -n 0; "
-                                "else sleep 300; fi; "
-                                "else sleep 300; fi"
-                            )
-                            pve_cmd = build_ssh_tailer_cmd(client.ssh_server, ["sh", "-c", remote_pve_sh])
-                            pve_tailer = LogTailer(
-                                pve_cmd,
-                                handle_auth_log_line,
-                                0,
-                                host_id=hid,
-                                host_label=hlabel,
-                            )
-                            auth_tailers[pve_daemon_key] = pve_tailer
-                            await pve_tailer.start()
+                        if await _ensure_ssh_ready() and await _remote_node_needs_pvedaemon_tailer(hid, client.ssh_server):
+                            pve_daemon_key = f"{hid}:pvedaemon"
+                            desired_keys.add(pve_daemon_key)
+                            if pve_daemon_key not in auth_tailers and _can_start_tailer(pve_daemon_key):
+                                remote_pve_sh = (
+                                    "if command -v stdbuf >/dev/null 2>&1; then exec stdbuf -oL journalctl -t pvedaemon -f -n 0; "
+                                    "else exec journalctl -t pvedaemon -f -n 0; fi"
+                                )
+                                pve_cmd = build_ssh_tailer_cmd(client.ssh_server, ["sh", "-c", remote_pve_sh])
+                                pve_tailer = LogTailer(
+                                    pve_cmd,
+                                    handle_auth_log_line,
+                                    0,
+                                    host_id=hid,
+                                    host_label=hlabel,
+                                )
+                                auth_tailers[pve_daemon_key] = pve_tailer
+                                await pve_tailer.start()
 
                         # 2. Работающие LXC контейнеры на удаленном PVE (исключаем QEMU ВМ!)
                         remote_lxcs = {

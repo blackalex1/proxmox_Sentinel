@@ -1,4 +1,5 @@
 import os
+import sys
 import logging
 from typing import List, Dict, Any, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -138,6 +139,9 @@ class Settings(BaseSettings):
     opnsense_verify_ssl: bool = Field(default=False, validation_alias='OPNSENSE_VERIFY_SSL')
     opnsense_ban_alias: str = Field(default='sentinel_blocked_ips', validation_alias='OPNSENSE_BAN_ALIAS')
     opnsense_lan_interface: str = Field(default='lan', validation_alias='OPNSENSE_LAN_INTERFACE')
+    opnsense_transit_interfaces: List[str] | str = Field(default_factory=list, validation_alias='OPNSENSE_TRANSIT_INTERFACES')
+    opnsense_port_block_sequence: str = Field(default='9', validation_alias='OPNSENSE_PORT_BLOCK_SEQUENCE')
+    opnsense_ignored_actions: List[str] | str = Field(default='reject', validation_alias='OPNSENSE_IGNORED_ACTIONS')
     opnsense_syslog_host: str = Field(default='0.0.0.0', validation_alias='OPNSENSE_SYSLOG_HOST')
     opnsense_syslog_port: int = Field(default=5514, validation_alias='OPNSENSE_SYSLOG_PORT')
     opnsense_syslog_allowed_ips: List[str] | str = Field(default_factory=list, validation_alias='OPNSENSE_SYSLOG_ALLOWED_IPS')
@@ -341,6 +345,37 @@ class Settings(BaseSettings):
             return int(parsed.port)
         return 80 if parsed.scheme == "http" else 443
 
+    def get_opnsense_port_block_interfaces(self) -> List[str]:
+        """Возвращает упорядоченный список уникальных интерфейсов OPNsense для правил блокировки портов."""
+        result: List[str] = []
+        raw_primary = getattr(self, "opnsense_lan_interface", "lan") or ""
+        candidates: List[str] = [part.strip() for part in str(raw_primary).split(",") if part.strip()]
+        transit_val = getattr(self, "opnsense_transit_interfaces", []) or []
+        if isinstance(transit_val, str):
+            candidates.extend(part.strip() for part in transit_val.split(",") if part.strip())
+        else:
+            candidates.extend(str(part).strip() for part in transit_val if str(part).strip())
+        for iface in candidates:
+            if iface not in result:
+                result.append(iface)
+        return result or ["lan"]
+
+    def get_opnsense_ignored_actions(self) -> List[str]:
+        """Возвращает нормализованный список действий filterlog OPNsense, игнорируемых IPS."""
+        raw = getattr(self, "opnsense_ignored_actions", [])
+        if raw is None:
+            return []
+        items = (
+            [str(x).strip().lower() for x in str(raw).split(",")]
+            if isinstance(raw, str)
+            else [str(x).strip().lower() for x in raw]
+        )
+        res: List[str] = []
+        for action in items:
+            if action and action not in ("none", "off", "false", "0") and action not in res:
+                res.append(action)
+        return res
+
     def get_opnsense_syslog_allowed_ips(self) -> List[str]:
         """Возвращает список разрешённых IP/CIDR/хостов отправителя для UDP syslog OPNsense."""
         from urllib.parse import urlparse
@@ -478,7 +513,15 @@ class Settings(BaseSettings):
         return parsed
 
     @field_validator(
-        'trusted_admin_ips', 'vpn_ignore_users', 'ips_process_whitelist', 'remote_monitor_ignore_keys', 'remote_monitor_ignore_ips', 'sudo_ignore_users', 'opnsense_syslog_allowed_ips',
+        'trusted_admin_ips',
+        'vpn_ignore_users',
+        'ips_process_whitelist',
+        'remote_monitor_ignore_keys',
+        'remote_monitor_ignore_ips',
+        'sudo_ignore_users',
+        'opnsense_syslog_allowed_ips',
+        'opnsense_transit_interfaces',
+        'opnsense_ignored_actions',
         mode='before'
     )
     @classmethod
@@ -491,6 +534,8 @@ class Settings(BaseSettings):
             parsed = [x.strip() for x in str(v).split(',') if x.strip()]
         if info.field_name == 'ips_process_whitelist':
             return [x.lower() for x in parsed]
+        if info.field_name == 'opnsense_ignored_actions':
+            return [x.lower() for x in parsed if x.lower() not in ('none', 'off', 'false', '0')]
         return parsed
 
     # (Совместимость обеспечивается полями AliasChoices выше)
@@ -674,6 +719,13 @@ def ensure_runtime_environment(settings_obj: Optional[Settings] = None) -> None:
     """Выполняет одноразовую инициализацию среды и прав на SSH-ключи при старте приложения."""
     cfg = settings_obj or settings
     ensure_utf8_env(env_path)
+    project_root = os.path.dirname(base_dir)
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+    from updater.core.common import cleanup_stale_bin_temp_files
+    cleaned_tmp = cleanup_stale_bin_temp_files(os.path.join(base_dir, "bin"))
+    if cleaned_tmp:
+        logging.info("Cleaned %d stale temporary update files from bin/", cleaned_tmp)
     if os.name != "nt":
         key_paths = set()
         for srv in cfg.remote_servers:

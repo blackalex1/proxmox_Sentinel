@@ -503,3 +503,78 @@ def call_bin_core_ffi(
                     free_fn(ptr)
                 except Exception:
                     pass
+
+
+_TMP_ARTIFACT_RE = re.compile(r"\.tmp\.([^/\\]+)$")
+
+
+def _is_process_alive(pid: int) -> bool:
+    """Checks whether a local process ID is still running."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            process_query_limited = 0x1000
+            still_active = 259
+            handle = ctypes.windll.kernel32.OpenProcess(process_query_limited, False, pid)
+            if not handle:
+                return ctypes.GetLastError() == 5
+            try:
+                exit_code = ctypes.c_uint(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == still_active
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def cleanup_stale_bin_temp_files(bin_dir: str, max_age_sec: float = 60.0) -> int:
+    """Removes orphaned updater *.tmp.* download artifacts inside bin_dir."""
+    if not bin_dir or not os.path.isdir(bin_dir):
+        return 0
+    removed = 0
+    now = time.time()
+    try:
+        entries = list(os.scandir(bin_dir))
+    except OSError:
+        return 0
+
+    for entry in entries:
+        match = _TMP_ARTIFACT_RE.search(entry.name)
+        if not match:
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            stat_res = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+
+        suffix = match.group(1)
+        pid = int(suffix) if suffix.isdigit() else 0
+        if pid > 0 and _is_process_alive(pid):
+            continue
+
+        eff_min_age = max_age_sec if pid > 0 else (max(max_age_sec, 600.0) if max_age_sec > 0 else 0.0)
+        if eff_min_age > 0 and (now - stat_res.st_mtime) < eff_min_age:
+            continue
+
+        try:
+            os.remove(entry.path)
+            removed += 1
+        except OSError:
+            pass
+    return removed

@@ -554,6 +554,8 @@ except Exception as e:
                         prompt_var "OPNSENSE_API_SECRET" "$(echo_lang "Секрет OPNsense REST API (OPNSENSE_API_SECRET)" "OPNsense REST API Secret (OPNSENSE_API_SECRET)")" ""
                         prompt_var "OPNSENSE_BAN_ALIAS" "$(echo_lang "Имя Alias для блокировок на OPNsense (OPNSENSE_BAN_ALIAS)" "OPNsense ban alias name (OPNSENSE_BAN_ALIAS)")" "sentinel_blocked_ips"
                         prompt_var "OPNSENSE_LAN_INTERFACE" "$(echo_lang "Имя LAN-интерфейса OPNsense (OPNSENSE_LAN_INTERFACE)" "OPNsense LAN interface name (OPNSENSE_LAN_INTERFACE)")" "lan"
+                        prompt_var "OPNSENSE_TRANSIT_INTERFACES" "$(echo_lang "Прокси-транзитные интерфейсы OPNsense через запятую (опционально, например opt1)" "OPNsense proxy-transit interfaces, comma-separated (optional, e.g. opt1)")" ""
+                        prompt_var "OPNSENSE_IGNORED_ACTIONS" "$(echo_lang "Игнорируемые действия filterlog в IPS (OPNSENSE_IGNORED_ACTIONS, например reject или reject,block)" "Ignored OPNsense filterlog actions in IPS (OPNSENSE_IGNORED_ACTIONS, e.g. reject or reject,block)")" "reject"
                         prompt_var "ROUTER_GATEWAY_IP" "$(echo_lang "LAN IP шлюза OPNsense (если отличается от хоста в OPNSENSE_API_URL)" "OPNsense LAN gateway IP (if different from OPNSENSE_API_URL host)")" ""
                         prompt_var "OPNSENSE_SYSLOG_HOST" "$(echo_lang "Локальный IP для приёма UDP syslog (OPNSENSE_SYSLOG_HOST)" "Local bind IP for UDP syslog listener (OPNSENSE_SYSLOG_HOST)")" "0.0.0.0"
                         prompt_var "OPNSENSE_SYSLOG_PORT" "$(echo_lang "UDP-порт для приёма Remote Syslog от OPNsense (OPNSENSE_SYSLOG_PORT)" "UDP port for OPNsense Remote Syslog listener (OPNSENSE_SYSLOG_PORT)")" "5514"
@@ -602,6 +604,8 @@ except Exception as e:
                             prompt_var "OPNSENSE_API_SECRET" "$(echo_lang "Секрет OPNsense REST API (OPNSENSE_API_SECRET)" "OPNsense REST API Secret (OPNSENSE_API_SECRET)")" ""
                             prompt_var "OPNSENSE_BAN_ALIAS" "$(echo_lang "Имя Alias для блокировок на OPNsense (OPNSENSE_BAN_ALIAS)" "OPNsense ban alias name (OPNSENSE_BAN_ALIAS)")" "sentinel_blocked_ips"
                             prompt_var "OPNSENSE_LAN_INTERFACE" "$(echo_lang "Имя LAN-интерфейса OPNsense (OPNSENSE_LAN_INTERFACE)" "OPNsense LAN interface name (OPNSENSE_LAN_INTERFACE)")" "lan"
+                            prompt_var "OPNSENSE_TRANSIT_INTERFACES" "$(echo_lang "Прокси-транзитные интерфейсы OPNsense через запятую (опционально, например opt1)" "OPNsense proxy-transit interfaces, comma-separated (optional, e.g. opt1)")" ""
+                            prompt_var "OPNSENSE_IGNORED_ACTIONS" "$(echo_lang "Игнорируемые действия filterlog в IPS (OPNSENSE_IGNORED_ACTIONS, например reject или reject,block)" "Ignored OPNsense filterlog actions in IPS (OPNSENSE_IGNORED_ACTIONS, e.g. reject or reject,block)")" "reject"
                             prompt_var "ROUTER_GATEWAY_IP" "$(echo_lang "LAN IP шлюза OPNsense (если отличается от ROUTER_SSH_HOST)" "OPNsense LAN gateway IP (if different from ROUTER_SSH_HOST)")" ""
                         fi
                     fi

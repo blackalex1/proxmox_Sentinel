@@ -23,6 +23,7 @@ from .common import (
     WHITE,
     YELLOW,
     call_bin_core_ffi,
+    cleanup_stale_bin_temp_files,
     log_banner,
     log_error,
     log_info,
@@ -321,6 +322,7 @@ class SentinelCoreManager:
 
     def download_core(self, tag: str) -> bool:
         """Downloads only the single C-shared dynamic library (libsentinel-core.so / .dll)."""
+        cleanup_stale_bin_temp_files(self.bin_dir)
         log_info(f"Установка Sentinel-Core (C-FFI) {BOLD}{tag}{RESET} в {self.bin_dir}...")
 
         os_name, arch, lib_ext = self._get_platform_info()

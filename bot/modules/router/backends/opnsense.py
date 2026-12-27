@@ -84,7 +84,13 @@ class OPNsenseRouterBackend:
 
     @property
     def _lan_iface(self) -> str:
-        return (getattr(settings, "opnsense_lan_interface", "") or "lan").strip()
+        raw = (getattr(settings, "opnsense_lan_interface", "") or "lan").strip()
+        first = next((part.strip() for part in raw.split(",") if part.strip()), "")
+        return first or "lan"
+
+    @property
+    def _port_block_interfaces(self) -> List[str]:
+        return settings.get_opnsense_port_block_interfaces()
 
     @staticmethod
     def _has_ssh_credentials() -> bool:
@@ -177,27 +183,51 @@ class OPNsenseRouterBackend:
         if not api.is_configured:
             return False, get_router_text("err_opnsense_api_required")
 
+        ok_ifaces, interfaces, iface_err = await api.resolve_interface_keys(self._port_block_interfaces)
+        if not ok_ifaces:
+            return False, get_router_text("desc_opnsense_err", desc=iface_err)
+
         tag = _rule_tag("SENTINEL-PORT-BLOCK", ip, port, proto)
         await self._delete_rules_by_description(api, tag)
-        ok, _, err = await api.add_rule(
-            {
-                "enabled": "1",
-                "sequence": "5",
-                "action": "block",
-                "quick": "1",
-                "interface": self._lan_iface,
-                "ipprotocol": _ip_protocol_flag(ip),
-                "protocol": proto.lower(),
-                "source_net": ip,
-                "destination_net": "any",
-                "destination_port": str(port),
-                "description": tag,
-            }
-        )
-        if not ok:
-            return False, get_router_text("desc_opnsense_err", desc=err)
+
+        seq = str((getattr(settings, "opnsense_port_block_sequence", "9") or "9").strip())
+        ip_proto = _ip_protocol_flag(ip)
+        proto_low = proto.lower()
+
+        created_uuids: List[str] = []
+        for iface in interfaces:
+            ok, uuid, err = await api.add_rule(
+                {
+                    "enabled": "1",
+                    "sequence": seq,
+                    "action": "block",
+                    "quick": "1",
+                    "interface": iface,
+                    "ipprotocol": ip_proto,
+                    "protocol": proto_low,
+                    "source_net": ip,
+                    "destination_net": "any",
+                    "destination_port": str(port),
+                    "description": tag,
+                }
+            )
+            if not ok:
+                for rb_uuid in created_uuids:
+                    if rb_uuid:
+                        await api.delete_rule(rb_uuid)
+                if created_uuids:
+                    await api.apply_filter()
+                return False, get_router_text("desc_opnsense_err", desc=err)
+            if uuid:
+                created_uuids.append(uuid)
+
         apply_ok, apply_err = await api.apply_filter()
         if not apply_ok:
+            for rb_uuid in created_uuids:
+                if rb_uuid:
+                    await api.delete_rule(rb_uuid)
+            if created_uuids:
+                await api.apply_filter()
             return False, get_router_text("desc_opnsense_err", desc=apply_err)
         await self._kill_ip_states(api, ip, runner)
         return True, get_router_text("desc_ban_port_opnsense", port=port, proto=proto)
