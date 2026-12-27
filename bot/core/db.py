@@ -307,9 +307,9 @@ async def save_node_whitelists(whitelists: dict) -> bool:
     return await set_state("ips_node_whitelists", whitelists)
 
 def _normalize_trusted_entry(entry: Any) -> Optional[Tuple[str, int]]:
-    if isinstance(entry, int):
+    if isinstance(entry, int) and not isinstance(entry, bool):
         return "local", entry
-    if isinstance(entry, tuple) and len(entry) == 2 and str(entry[1]).isdigit():
+    if isinstance(entry, (tuple, list)) and len(entry) == 2 and str(entry[1]).isdigit():
         hid = str(entry[0]).strip() or "local"
         return hid, int(entry[1])
     s = str(entry).strip()
@@ -322,9 +322,7 @@ def _normalize_trusted_entry(entry: Any) -> Optional[Tuple[str, int]]:
     return None
 
 
-async def get_trusted_vpn_entries() -> List[Tuple[str, int]]:
-    """Возвращает все записи доверенных VPN-контейнеров в формате (host_id, vmid)."""
-    val = await get_state("trusted_vpn_vmids", [])
+def _parse_vmid_state_list(val: Any) -> List[Tuple[str, int]]:
     entries: List[Tuple[str, int]] = []
     if isinstance(val, list):
         for item in val:
@@ -332,6 +330,71 @@ async def get_trusted_vpn_entries() -> List[Tuple[str, int]]:
             if parsed and parsed not in entries:
                 entries.append(parsed)
     return entries
+
+
+async def _get_vmid_state_entries(state_key: str) -> List[Tuple[str, int]]:
+    """Возвращает список пар (host_id, vmid) для указанного ключа состояния bot_state."""
+    return _parse_vmid_state_list(await get_state(state_key, []))
+
+
+async def _add_vmid_state_entry(state_key: str, vmid: int, host_id: Optional[str] = None) -> bool:
+    """Атомарно добавляет (host_id, vmid) в список состояния bot_state."""
+    async with _state_lock:
+        val = await get_state(state_key, [])
+        items = list(val) if isinstance(val, list) else []
+        token: Any = int(vmid) if (not host_id or host_id == "local") else f"{host_id}:{int(vmid)}"
+        target_pair = ((host_id or "local"), int(vmid))
+        for existing in items:
+            if _normalize_trusted_entry(existing) == target_pair:
+                return True
+        items.append(token)
+        return await set_state(state_key, items)
+
+
+async def _remove_vmid_state_entry(
+    state_key: str,
+    vmid: int,
+    host_id: Optional[str] = None,
+    *,
+    host_aliases: Optional[Set[str]] = None,
+) -> bool:
+    """Атомарно удаляет (host_id, vmid) из списка состояния bot_state."""
+    async with _state_lock:
+        val = await get_state(state_key, [])
+        items = list(val) if isinstance(val, list) else []
+        target_hid = host_id or "local"
+        allowed_hids = set(host_aliases) if host_aliases else {target_hid}
+        allowed_hids.add(target_hid)
+        target_vmid = int(vmid)
+        new_items = []
+        for item in items:
+            parsed = _normalize_trusted_entry(item)
+            if parsed is not None and parsed[1] == target_vmid and parsed[0] in allowed_hids:
+                continue
+            new_items.append(item)
+        if len(new_items) != len(items):
+            return await set_state(state_key, new_items)
+        return True
+
+
+def _get_vmid_state_entries_sync(state_key: str) -> List[Tuple[str, int]]:
+    """Синхронное чтение списка пар (host_id, vmid) из SQLite bot_state."""
+    conn = get_db_connection()
+    try:
+        cursor = conn.execute("SELECT value FROM bot_state WHERE key = ?", (state_key,))
+        row = cursor.fetchone()
+        if row and row['value']:
+            return _parse_vmid_state_list(json.loads(row['value']))
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return []
+
+
+async def get_trusted_vpn_entries() -> List[Tuple[str, int]]:
+    """Возвращает все записи доверенных VPN-контейнеров в формате (host_id, vmid)."""
+    return await _get_vmid_state_entries("trusted_vpn_vmids")
 
 
 async def get_trusted_vpn_vmids(host_id: Optional[str] = None) -> List[int]:
@@ -342,56 +405,59 @@ async def get_trusted_vpn_vmids(host_id: Optional[str] = None) -> List[int]:
 
 async def add_trusted_vpn_vmid(vmid: int, host_id: Optional[str] = None) -> bool:
     """Добавляет VMID (с опциональным host_id) в список доверенных контейнеров."""
-    async with _state_lock:
-        val = await get_state("trusted_vpn_vmids", [])
-        items = list(val) if isinstance(val, list) else []
-        token: Any = int(vmid) if (not host_id or host_id == "local") else f"{host_id}:{int(vmid)}"
-        target_pair = ((host_id or "local"), int(vmid))
-        for existing in items:
-            if _normalize_trusted_entry(existing) == target_pair:
-                return True
-        items.append(token)
-        return await set_state("trusted_vpn_vmids", items)
+    return await _add_vmid_state_entry("trusted_vpn_vmids", vmid, host_id=host_id)
 
 
 async def remove_trusted_vpn_vmid(vmid: int, host_id: Optional[str] = None) -> bool:
     """Удаляет VMID (для local или указанного host_id) из списка доверенных контейнеров."""
-    async with _state_lock:
-        val = await get_state("trusted_vpn_vmids", [])
-        items = list(val) if isinstance(val, list) else []
-        target_pair = ((host_id or "local"), int(vmid))
-        new_items = [item for item in items if _normalize_trusted_entry(item) != target_pair]
-        if len(new_items) != len(items):
-            return await set_state("trusted_vpn_vmids", new_items)
-        return True
+    return await _remove_vmid_state_entry("trusted_vpn_vmids", vmid, host_id=host_id)
 
 
 def get_trusted_vpn_entries_sync_from_db() -> List[Tuple[str, int]]:
     """Синхронное чтение всех записей (host_id, vmid) доверенных контейнеров из SQLite."""
-    conn = get_db_connection()
-    try:
-        cursor = conn.execute("SELECT value FROM bot_state WHERE key = 'trusted_vpn_vmids'")
-        row = cursor.fetchone()
-        if row and row['value']:
-            val = json.loads(row['value'])
-            if isinstance(val, list):
-                entries: List[Tuple[str, int]] = []
-                for item in val:
-                    parsed = _normalize_trusted_entry(item)
-                    if parsed and parsed not in entries:
-                        entries.append(parsed)
-                return entries
-    except Exception:
-        pass
-    finally:
-        conn.close()
-    return []
+    return _get_vmid_state_entries_sync("trusted_vpn_vmids")
 
 
 def get_trusted_vpn_vmids_sync_from_db(host_id: Optional[str] = None) -> List[int]:
     """Синхронное чтение доверенных контейнеров из SQLite при первом старте/инициализации."""
     target_hid = host_id or "local"
     return [v for hid, v in get_trusted_vpn_entries_sync_from_db() if hid == target_hid]
+
+
+async def get_muted_ram_entries() -> List[Tuple[str, int]]:
+    """Возвращает все записи LXC/VM с отключёнными RAM-уведомлениями в формате (host_id, vmid)."""
+    return await _get_vmid_state_entries("muted_ram_vmids")
+
+
+async def get_muted_ram_vmids(host_id: Optional[str] = None) -> List[int]:
+    """Возвращает список VMID с отключёнными RAM-уведомлениями для указанного host_id."""
+    target_hid = host_id or "local"
+    return [v for hid, v in await get_muted_ram_entries() if hid == target_hid]
+
+
+async def mute_ram_warn_vmid(vmid: int, host_id: Optional[str] = None) -> bool:
+    """Добавляет VMID (с опциональным host_id) в список игнорирования RAM-уведомлений."""
+    return await _add_vmid_state_entry("muted_ram_vmids", vmid, host_id=host_id)
+
+
+async def unmute_ram_warn_vmid(
+    vmid: int,
+    host_id: Optional[str] = None,
+    *,
+    host_aliases: Optional[Set[str]] = None,
+) -> bool:
+    """Удаляет VMID (для local или указанного host_id) из списка игнорирования RAM-уведомлений."""
+    return await _remove_vmid_state_entry(
+        "muted_ram_vmids",
+        vmid,
+        host_id=host_id,
+        host_aliases=host_aliases,
+    )
+
+
+def get_muted_ram_entries_sync_from_db() -> List[Tuple[str, int]]:
+    """Синхронное чтение всех записей (host_id, vmid) с отключёнными RAM-уведомлениями из SQLite."""
+    return _get_vmid_state_entries_sync("muted_ram_vmids")
 
 async def is_whitelisted(node: str, ip: Optional[str] = None, port: Optional[int] = None, process: Optional[str] = None) -> bool:
     """

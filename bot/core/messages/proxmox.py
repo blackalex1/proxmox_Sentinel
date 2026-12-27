@@ -630,7 +630,13 @@ def get_proxmox_host_status_text(display_node: str, status_data: Dict[str, Any])
     return "\n".join(rows)
 
 
-def get_proxmox_vm_status_text(vmid: Any, vm_type: str, status_data: Dict[str, Any]) -> str:
+def get_proxmox_vm_status_text(
+    vmid: Any,
+    vm_type: str,
+    status_data: Dict[str, Any],
+    *,
+    ram_warn_muted: bool = False,
+) -> str:
     """Формирует HTML-таблицу состояния ВМ или LXC контейнера (для fallback и Rich-парсера)."""
     m = _extract_vm_metrics(status_data)
     status_text = _("proxmox", "status_online_vm") if m["is_running"] else _("proxmox", "status_offline_vm")
@@ -657,6 +663,13 @@ def get_proxmox_vm_status_text(vmid: Any, vm_type: str, status_data: Dict[str, A
         f'    <td align="left">{get_load_emoji(m["mem_pct"])} <code>{m["mem_pct"]:.1f}%</code>  {m["mem_gb"]:.1f} / {m["maxmem_gb"]:.1f} GB</td>',
         '  </tr>',
     ]
+    if ram_warn_muted:
+        rows.extend([
+            '  <tr>',
+            f'    <td align="left"><b>🔕 {_("proxmox", "ram_warn_status_label")}</b></td>',
+            f'    <td align="left">{_("proxmox", "ram_warn_status_muted")}</td>',
+            '  </tr>',
+        ])
     if m["maxdisk_gb"] > 0:
         rows.extend([
             '  <tr>',
@@ -868,6 +881,7 @@ def build_proxmox_vm_status_rich_message(
     status_data: Dict[str, Any],
     *,
     wl_key: str,
+    ram_warn_muted: bool = False,
     use_custom_emoji: Optional[bool] = None,
 ) -> Optional[Any]:
     """Строит Rich Variant A карточку статуса и управления ВМ или LXC контейнером."""
@@ -916,6 +930,11 @@ def build_proxmox_vm_status_rich_message(
             f"{m['mem_gb']:.1f} / {m['maxmem_gb']:.1f} GB",
         ),
     ]
+    if ram_warn_muted:
+        table_rows.append([
+            _rich_cell(["🔕 ", RichTextBold(text=_("proxmox", "ram_warn_status_label"))]),
+            _rich_cell([_("proxmox", "ram_warn_status_muted")]),
+        ])
     if m["maxdisk_gb"] > 0:
         table_rows.append(
             _build_metric_row(
@@ -1034,6 +1053,21 @@ def build_proxmox_vm_status_rich_message(
             ],
         )
     )
+    ram_warn_cb = f"rwcard_{node_ref}_{vmid}_{vm_type}"
+    if len(ram_warn_cb.encode("utf-8")) <= 64:
+        blocks.append(
+            InputRichBlockButtons(
+                align="center",
+                buttons=[
+                    build_rich_button(
+                        _("proxmox", "ram_warn_btn_off" if ram_warn_muted else "ram_warn_btn_on"),
+                        callback_data=ram_warn_cb,
+                        style="primary" if ram_warn_muted else None,
+                        use_custom_emoji=use_custom_emoji,
+                    ),
+                ],
+            )
+        )
     blocks.append(
         build_rich_nav_row(
             refresh_cb=f"vm_{node_ref}_{vmid}_{vm_type}",

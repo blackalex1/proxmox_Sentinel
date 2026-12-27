@@ -11,7 +11,8 @@ _trusted_vpn_cache: Set[Tuple[str, int]] = set()
 _cache_initialized: bool = False
 
 
-def _canonical_host_id(host_id: Optional[str]) -> str:
+def canonical_host_id(host_id: Optional[str]) -> str:
+    """Нормализует идентификатор Proxmox-хоста (локальный хост приводится к 'local')."""
     if not host_id or host_id == "local":
         return "local"
     try:
@@ -21,6 +22,9 @@ def _canonical_host_id(host_id: Optional[str]) -> str:
     except Exception:
         pass
     return str(host_id)
+
+
+_canonical_host_id = canonical_host_id
 
 
 def get_trusted_vpn_vmids_cache() -> Set[int]:

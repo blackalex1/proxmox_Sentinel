@@ -2,12 +2,16 @@ import asyncio
 import logging
 import time
 
+from typing import Optional
+
 from aiogram.types import InlineKeyboardMarkup
 from core.config import settings
 from core.rich import build_inline_button
 from modules.proxmox.api import proxmox_manager
 
+from .muted_ram import get_muted_ram_set
 from .state import lxc_name_cache, lxc_state_cache, lxc_alert_throttle, vm_type_cache
+from .trusted_vmids import canonical_host_id, is_vpn_vmid
 from .utils import (
     send_alert_to_admins,
     handle_sustained_resource_alert,
@@ -29,31 +33,50 @@ ALERT_THROTTLE_INTERVAL = 600
 lxc_high_load_start = {}
 
 
-def _build_resource_alert_keyboard() -> InlineKeyboardMarkup:
-    """Формирует компактную клавиатуру перехода к Proxmox VE и статусу систем."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
+def _build_resource_alert_keyboard(
+    *,
+    ram_mute_ref: Optional[str] = None,
+    ram_muted: bool = False,
+    vmid: Optional[int] = None,
+    vm_type: str = "lxc",
+) -> InlineKeyboardMarkup:
+    """Формирует компактную клавиатуру перехода к Proxmox VE, статусу систем и управлению RAM-варнами."""
+    rows = []
+    if ram_mute_ref is not None and vmid is not None:
+        unit_code = "q" if vm_type == "qemu" else "l"
+        unit_tag = "VM" if vm_type == "qemu" else "LXC"
+        action = "on" if ram_muted else "off"
+        cb_data = f"ramw:{action}:{unit_code}:{ram_mute_ref}"
+        if len(cb_data.encode("utf-8")) <= 64:
+            btn_key = "btn_unmute_ram_warn" if ram_muted else "btn_mute_ram_warn"
+            rows.append([
                 build_inline_button(
-                    get_resource_text("btn_open_proxmox"),
-                    callback_data="proxmox_main",
-                    style="primary",
-                    emoji_key="server",
-                ),
-                build_inline_button(
-                    get_resource_text("btn_open_status"),
-                    callback_data="status_check",
-                    emoji_key="chart",
-                ),
-            ]
-        ]
-    )
+                    get_resource_text(btn_key, unit_tag=unit_tag, vmid=int(vmid)),
+                    callback_data=cb_data,
+                    style="success" if ram_muted else None,
+                )
+            ])
+    rows.append([
+        build_inline_button(
+            get_resource_text("btn_open_proxmox"),
+            callback_data="proxmox_main",
+            style="primary",
+            emoji_key="server",
+        ),
+        build_inline_button(
+            get_resource_text("btn_open_status"),
+            callback_data="status_check",
+            emoji_key="chart",
+        ),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def poll_proxmox_resources_once() -> None:
     """Выполняет один проход опроса статусов и ресурсов LXC-контейнеров и QEMU ВМ."""
     clients = proxmox_manager.iter_clients()
     multi = len(clients) > 1
+    muted_ram_set = None
 
     for client in clients:
         if not client.proxmox:
@@ -97,7 +120,6 @@ async def poll_proxmox_resources_once() -> None:
                     state_kb = _build_resource_alert_keyboard() if state != "running" else None
                     await send_alert_to_admins(msg, parse_mode="markdown", reply_markup=state_kb)
 
-                    from .trusted_vmids import is_vpn_vmid
                     if vm_type == 'lxc' and is_vpn_vmid(vmid, host_id=client.host_id) and state == "running":
                         await ensure_vpn_container_rules_async(client.host_id, target_vmid=vmid)
                 elif prev_state is None:
@@ -122,6 +144,20 @@ async def poll_proxmox_resources_once() -> None:
                         disk_pct = (disk / maxdisk) * 100 if (disk > 0 and maxdisk > 0) else 0.0
                         now = time.time()
                         resource_kb = _build_resource_alert_keyboard()
+                        if muted_ram_set is None:
+                            muted_ram_set = await get_muted_ram_set()
+                        ram_muted = (canonical_host_id(client.host_id), vmid) in muted_ram_set
+                        ram_exceeded = (not ram_muted) and (mem_pct > settings.monitor_lxc_ram)
+                        ram_kb = (
+                            _build_resource_alert_keyboard(
+                                ram_mute_ref=proxmox_manager.trusted_cb_ref(client.host_id, vmid),
+                                ram_muted=False,
+                                vmid=vmid,
+                                vm_type=vm_type,
+                            )
+                            if ram_exceeded
+                            else None
+                        )
 
                         await handle_sustained_resource_alert(
                             cpu > settings.monitor_lxc_cpu,
@@ -135,7 +171,7 @@ async def poll_proxmox_resources_once() -> None:
                             reply_markup=resource_kb,
                         )
                         await handle_sustained_resource_alert(
-                            mem_pct > settings.monitor_lxc_ram,
+                            ram_exceeded,
                             (s_key, 'ram'),
                             now,
                             lxc_high_load_start,
@@ -143,7 +179,7 @@ async def poll_proxmox_resources_once() -> None:
                             lambda v=vmid, n=display_name, mp=mem_pct, m=mem, mm=maxmem, vt=vm_type: get_lxc_ram_alert(v, n, mp, m, mm, vm_type=vt),
                             throttle_interval=ALERT_THROTTLE_INTERVAL,
                             send_fn=send_alert_to_admins,
-                            reply_markup=resource_kb,
+                            reply_markup=ram_kb,
                         )
                         await handle_throttled_resource_alert(
                             disk_pct > settings.monitor_lxc_disk,

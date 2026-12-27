@@ -226,7 +226,14 @@ async def get_vms_keyboard_async(node_ref: str) -> InlineKeyboardMarkup:
     return _build_vms_keyboard(node_ref, vms)
 
 
-def get_vm_control_keyboard(node_ref: str, vmid: str, vm_type: str, is_running: bool) -> InlineKeyboardMarkup:
+def get_vm_control_keyboard(
+    node_ref: str,
+    vmid: str,
+    vm_type: str,
+    is_running: bool,
+    *,
+    ram_warn_muted: bool = False,
+) -> InlineKeyboardMarkup:
     """Клавиатура: Управление конкретной ВМ / LXC / Хостом."""
     buttons = []
     client, _real_node = proxmox_manager.parse_node_ref(node_ref)
@@ -272,5 +279,13 @@ def get_vm_control_keyboard(node_ref: str, vmid: str, vm_type: str, is_running: 
 
     buttons.append([build_inline_button(get_proxmox_btn_text("refresh_status_btn"), callback_data=f"vm_{node_ref}_{vmid}_{vm_type}", emoji_key="refresh", style="primary")])
     buttons.append([build_inline_button(get_proxmox_btn_text("clone_btn"), callback_data=f"cmd_clone_{node_ref}_{vmid}_{vm_type}")])
+    if vm_type in ('lxc', 'qemu'):
+        ram_warn_cb = f"rwcard_{node_ref}_{vmid}_{vm_type}"
+        if len(ram_warn_cb.encode("utf-8")) <= 64:
+            buttons.append([build_inline_button(
+                get_proxmox_btn_text("ram_warn_btn_off" if ram_warn_muted else "ram_warn_btn_on"),
+                callback_data=ram_warn_cb,
+                style="primary" if ram_warn_muted else None,
+            )])
     buttons.append([build_inline_button(get_proxmox_btn_text("back_to_vms_btn"), callback_data=f"node_{node_ref}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)

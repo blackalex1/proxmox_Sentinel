@@ -130,12 +130,18 @@ async def main():
     from modules.router.handlers import router as router_handlers_router
     dp.include_router(router_handlers_router)
     
-    # Инициализация кэша доверенных VPN/транзитных контейнеров
+    # Инициализация кэша доверенных VPN/транзитных контейнеров и RAM-исключений
     try:
         from modules.proxmox.monitor.trusted_vmids import init_trusted_vpn_vmids_cache
         await init_trusted_vpn_vmids_cache()
     except Exception as e:
         logging.error("failed_to_init_trusted_vpn_vmids_cache", e)
+
+    try:
+        from modules.proxmox.monitor.muted_ram import init_muted_ram_vmids_cache
+        await init_muted_ram_vmids_cache()
+    except Exception as e:
+        logging.error("failed_to_init_muted_ram_vmids_cache", e)
 
     # Настройка зависимостей SpectreClientManager (Proxmox LXC и постобработка IP)
     from core.spectre_client import spectre_manager
