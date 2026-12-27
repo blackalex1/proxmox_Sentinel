@@ -207,6 +207,23 @@ translation = {
     "top_btn_today": "📅 Today",
     "top_btn_month": "🗓️ Month",
     "top_btn_back_status": "◀️ Back to status",
+    "panels_crumb": "Sentinel Panel",
+    "panels_list_heading": "Sentinel Panels",
+    "panels_col_panel": "Panel",
+    "panels_col_endpoint": "Type · Address",
+    "panels_col_action": "Action",
+    "btn_open_inline": "Open →",
+    "panel_source_lxc": "LXC {id}",
+    "panel_source_vps": "VPS {id}",
+    "panel_source_manual": "Master",
+    "panels_list_footer": "Panels: {total} • Select a panel in the table to manage",
+    "panel_menu_heading": "Panel Control · {name}",
+    "panel_row_source": "Source",
+    "panel_vps_logs_clean": "VPS Login Logs",
+    "panel_btn_back_list_short": "◀️ Panels",
+    "panel_btn_back_short": "◀️ Panel",
+    "btn_refresh_short": "Refresh",
+    "panel_menu_footer": "Sentinel Panel • Server, clients & backup management",
     
     # Traffic table
     "top_traffic_title": "🏆 Top Traffic Consumers ({period_label})",
@@ -310,6 +327,19 @@ translation = {
     "nav_end": "⏹️ End",
     "back_to_menu_btn": "🔙 Back to Panel Menu",
     "clients_list_title": "👥 <b>Clients on panel {name}</b> (Total: {total_clients}):",
+    "clients_crumb": "Clients",
+    "clients_list_heading": "Clients · {name} ({total})",
+    "clients_tab_all": "All ({count})",
+    "clients_tab_online": "Online ({count})",
+    "clients_tab_blocked": "Blocked ({count})",
+    "clients_col_client": "Client",
+    "clients_col_status": "Status · Traffic",
+    "clients_col_action": "Profile",
+    "client_badge_online": "Online",
+    "client_badge_offline": "Offline",
+    "client_badge_blocked": "Blocked",
+    "clients_filter_empty": "<i>No clients match the selected filter.</i>",
+    "clients_list_footer": "Online: {online} · Blocked: {blocked} · Total: {total}",
 
     # Client view/card
     "client_not_found_err": "❌ <b>Client {email} not found on panel.</b>",
@@ -321,15 +351,28 @@ translation = {
     "expiry_never": "Never",
     "blocked_by_admin": "Blocked by admin",
     "status_blocked": "🔴 Blocked ({reason})",
+    "client_profile_heading": "Profile · {email}",
+    "client_row_panel": "Panel",
+    "client_row_status": "Status",
+    "client_row_dl": "Downloaded (DL)",
+    "client_row_ul": "Uploaded (UL)",
+    "client_row_limit": "Limit",
+    "client_row_expires": "Expires",
+    "client_btn_history_clean": "History & IP",
+    "client_btn_ban_clean": "Block",
+    "client_btn_unban_clean": "Unblock",
+    "client_btn_back_list_short": "◀️ Clients",
+    "client_profile_footer": "Sentinel Panel • VPN client profile & traffic stats",
     "client_profile_card": (
-        "👤 <b>Client Profile: {email}</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "🖥️ <b>Panel:</b> <code>{panel_name}</code>\n"
-        "🚦 <b>Downloaded (DL):</b> <code>{down_gb:.3f} GB</code>\n"
-        "📤 <b>Uploaded (UL):</b> <code>{up_gb:.3f} GB</code>\n"
-        "💾 <b>Limit:</b> <code>{total_gb_str}</code>\n"
-        "⏱️ <b>Expires:</b> <code>{exp_str}</code>\n"
-        "⚡ <b>Status:</b> {status_str}\n"
+        '<table bordered striped compact>\n'
+        '  <tr><th colspan="2" align="left">👤 <b>Client Profile: {email}</b></th></tr>\n'
+        '  <tr><td align="left"><b>🖥️ Panel</b></td><td align="left"><code>{panel_name}</code></td></tr>\n'
+        '  <tr><td align="left"><b>⚡ Status</b></td><td align="left">{status_str}</td></tr>\n'
+        '  <tr><td align="left"><b>🚦 Downloaded (DL)</b></td><td align="left"><code>{down_gb:.3f} GB</code></td></tr>\n'
+        '  <tr><td align="left"><b>📤 Uploaded (UL)</b></td><td align="left"><code>{up_gb:.3f} GB</code></td></tr>\n'
+        '  <tr><td align="left"><b>💾 Limit</b></td><td align="left"><code>{total_gb_str}</code></td></tr>\n'
+        '  <tr><td align="left"><b>⏱️ Expires</b></td><td align="left"><code>{exp_str}</code></td></tr>\n'
+        '</table>'
     ),
     "btn_conn_history": "📊 Connection History & IP",
 

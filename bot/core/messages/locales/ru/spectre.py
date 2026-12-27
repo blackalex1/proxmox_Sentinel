@@ -207,6 +207,23 @@ translation = {
     "top_btn_today": "📅 Сегодня",
     "top_btn_month": "🗓️ За месяц",
     "top_btn_back_status": "◀️ К статусу",
+    "panels_crumb": "Sentinel Panel",
+    "panels_list_heading": "Панели Sentinel Panel",
+    "panels_col_panel": "Панель",
+    "panels_col_endpoint": "Тип · Адрес",
+    "panels_col_action": "Действие",
+    "btn_open_inline": "Открыть →",
+    "panel_source_lxc": "LXC {id}",
+    "panel_source_vps": "VPS {id}",
+    "panel_source_manual": "Master",
+    "panels_list_footer": "Панелей: {total} • Выберите панель в таблице для управления",
+    "panel_menu_heading": "Управление · {name}",
+    "panel_row_source": "Источник",
+    "panel_vps_logs_clean": "Логи входа VPS",
+    "panel_btn_back_list_short": "◀️ Панели",
+    "panel_btn_back_short": "◀️ К панели",
+    "btn_refresh_short": "Обновить",
+    "panel_menu_footer": "Sentinel Panel • Управление сервером, клиентами и бэкапами",
     
     # Traffic table
     "top_traffic_title": "🏆 Топ потребителей трафика ({period_label})",
@@ -310,6 +327,19 @@ translation = {
     "nav_end": "⏹️ Конец",
     "back_to_menu_btn": "🔙 Назад в меню панели",
     "clients_list_title": "👥 <b>Список клиентов на панели {name}</b> (Всего: {total_clients}):",
+    "clients_crumb": "Клиенты",
+    "clients_list_heading": "Клиенты · {name} ({total})",
+    "clients_tab_all": "Все ({count})",
+    "clients_tab_online": "Онлайн ({count})",
+    "clients_tab_blocked": "Блок ({count})",
+    "clients_col_client": "Клиент",
+    "clients_col_status": "Статус · Трафик",
+    "clients_col_action": "Профиль",
+    "client_badge_online": "Онлайн",
+    "client_badge_offline": "Офлайн",
+    "client_badge_blocked": "Блок",
+    "clients_filter_empty": "<i>По выбранному фильтру клиенты не найдены.</i>",
+    "clients_list_footer": "Онлайн: {online} · Заблокировано: {blocked} · Всего: {total}",
 
     # Client view/card
     "client_not_found_err": "❌ <b>Клиент {email} не найден на панели.</b>",
@@ -321,15 +351,28 @@ translation = {
     "expiry_never": "Никогда",
     "blocked_by_admin": "Заблокирован администратором",
     "status_blocked": "🔴 Заблокирован ({reason})",
+    "client_profile_heading": "Профиль · {email}",
+    "client_row_panel": "Панель",
+    "client_row_status": "Статус",
+    "client_row_dl": "Скачано (DL)",
+    "client_row_ul": "Загружено (UL)",
+    "client_row_limit": "Лимит",
+    "client_row_expires": "Истекает",
+    "client_btn_history_clean": "История и IP",
+    "client_btn_ban_clean": "Заблокировать",
+    "client_btn_unban_clean": "Разблокировать",
+    "client_btn_back_list_short": "◀️ К клиентам",
+    "client_profile_footer": "Sentinel Panel • Профиль и статистика VPN-клиента",
     "client_profile_card": (
-        "👤 <b>Client Profile: {email}</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "🖥️ <b>Панель:</b> <code>{panel_name}</code>\n"
-        "🚦 <b>Скачано (DL):</b> <code>{down_gb:.3f} GB</code>\n"
-        "📤 <b>Загружено (UL):</b> <code>{up_gb:.3f} GB</code>\n"
-        "💾 <b>Лимит:</b> <code>{total_gb_str}</code>\n"
-        "⏱️ <b>Истекает:</b> <code>{exp_str}</code>\n"
-        "⚡ <b>Статус:</b> {status_str}\n"
+        '<table bordered striped compact>\n'
+        '  <tr><th colspan="2" align="left">👤 <b>Профиль клиента: {email}</b></th></tr>\n'
+        '  <tr><td align="left"><b>🖥️ Панель</b></td><td align="left"><code>{panel_name}</code></td></tr>\n'
+        '  <tr><td align="left"><b>⚡ Статус</b></td><td align="left">{status_str}</td></tr>\n'
+        '  <tr><td align="left"><b>🚦 Скачано (DL)</b></td><td align="left"><code>{down_gb:.3f} GB</code></td></tr>\n'
+        '  <tr><td align="left"><b>📤 Загружено (UL)</b></td><td align="left"><code>{up_gb:.3f} GB</code></td></tr>\n'
+        '  <tr><td align="left"><b>💾 Лимит</b></td><td align="left"><code>{total_gb_str}</code></td></tr>\n'
+        '  <tr><td align="left"><b>⏱️ Истекает</b></td><td align="left"><code>{exp_str}</code></td></tr>\n'
+        '</table>'
     ),
     "btn_conn_history": "📊 История подключений и IP",
 

@@ -283,10 +283,25 @@ async def test_spectre_and_router_styled_keyboards_and_pagination():
         ]
         assert pag_row[1].text == "2/3"
 
+        from core.rich import InputRichBlockButtons, InputRichMessage
+
         with patch("core.sender.edit_rich_message", new_callable=AsyncMock) as mock_rich_edit:
             ok, err = await render_spectre_client_view(123, 456, "p1", "user00@test.com")
         assert (ok, err) == (True, None)
-        client_kb = mock_rich_edit.call_args.kwargs["reply_markup"]
+        rich_msg = mock_rich_edit.call_args.kwargs["text"]
+        assert isinstance(rich_msg, InputRichMessage)
+        rich_styles = [
+            btn.style
+            for blk in rich_msg.blocks
+            if isinstance(blk, InputRichBlockButtons)
+            for btn in blk.buttons
+        ]
+        assert "primary" in rich_styles and "danger" in rich_styles
+
+        with patch("core.sender.edit_rich_message", new_callable=AsyncMock, side_effect=[RuntimeError("rich off"), None]) as mock_fb_edit:
+            ok_fb, err_fb = await render_spectre_client_view(123, 456, "p1", "user00@test.com")
+        assert (ok_fb, err_fb) == (True, None)
+        client_kb = mock_fb_edit.call_args_list[1].kwargs["reply_markup"]
         styles = [btn.style for row in client_kb.inline_keyboard for btn in row]
         assert "primary" in styles and "danger" in styles
     finally:

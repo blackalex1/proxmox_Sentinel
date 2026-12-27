@@ -4,7 +4,8 @@
 import html
 import datetime
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 from core.messages.i18n import _, get_all_locale_values
 from core.sys_utils import format_bytes, get_load_emoji, make_sleek_bar, parse_geoip_parts
 
@@ -145,6 +146,96 @@ def _rich_cell(
     if colspan is not None:
         kwargs["colspan"] = colspan
     return RichBlockTableCell(**kwargs)
+
+
+def _build_compact_table(rows: List[List[Any]], *, is_striped: bool = True) -> Any:
+    """Создаёт компактную обрамлённую Rich-таблицу."""
+    from core.rich import InputRichBlockTable
+
+    tbl_kwargs: Dict[str, Any] = {"is_bordered": True, "is_striped": is_striped, "cells": rows}
+    if "is_compact" in getattr(InputRichBlockTable, "model_fields", {}):
+        tbl_kwargs["is_compact"] = True
+    return InputRichBlockTable(**tbl_kwargs)
+
+
+def _paginate_slice(items: Sequence[Any], page: int, page_size: int) -> Tuple[List[Any], int, int]:
+    """Возвращает срез текущей страницы, нормализованный индекс и общее число страниц."""
+    total_pages = max(1, (len(items) + page_size - 1) // page_size)
+    cur_page = max(0, min(total_pages - 1, int(page)))
+    start = cur_page * page_size
+    return list(items[start:start + page_size]), cur_page, total_pages
+
+
+def _format_panel_source_badge(source_type: Any, identifier: Any) -> str:
+    """Возвращает краткую метку источника панели Sentinel Panel."""
+    src = str(source_type or "").lower()
+    ident = str(identifier or "").strip()
+    if src == "lxc" and ident:
+        return _("spectre", "panel_source_lxc", id=ident)
+    if src == "vps" and ident:
+        return _("spectre", "panel_source_vps", id=ident)
+    return _("spectre", "panel_source_manual")
+
+
+def _extract_panel_host(url: Any) -> str:
+    """Извлекает компактный хост/порт из URL панели для отображения в таблице."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    host = urlparse(raw).netloc or raw
+    return host if len(host) <= 24 else f"{host[:21]}…"
+
+
+def _inline_open_cell(
+    callback_data: Optional[str],
+    *,
+    use_custom_emoji: Optional[bool] = None,
+) -> Any:
+    """Возвращает встроенную кнопку-ссылку «Открыть →» с защитой лимита 64 байта."""
+    from core.rich import RichTextButton, build_rich_button
+
+    if callback_data and len(callback_data.encode("utf-8")) <= 64:
+        return RichTextButton(
+            button=build_rich_button(
+                _("spectre", "btn_open_inline"),
+                callback_data=callback_data,
+                style="link",
+                use_custom_emoji=use_custom_emoji,
+            )
+        )
+    return "—"
+
+
+def _client_status_kind_and_nodes(
+    client_info: Dict[str, Any],
+    online_set: set[str],
+    *,
+    use_custom_emoji: Optional[bool] = None,
+) -> Tuple[str, List[Any]]:
+    """Определяет категорию статуса клиента и формирует компактный Rich-бейдж."""
+    from core.rich import build_rich_custom_emoji
+
+    email = str(client_info.get("email") or "")
+    if client_info.get("enable") != 1:
+        return "blocked", [
+            build_rich_custom_emoji("red", use_custom_emoji=use_custom_emoji),
+            f" {_('spectre', 'client_badge_blocked')}",
+        ]
+    if email in online_set:
+        return "online", [
+            build_rich_custom_emoji("green", use_custom_emoji=use_custom_emoji),
+            f" {_('spectre', 'client_badge_online')}",
+        ]
+    return "offline", [f"⚪ {_('spectre', 'client_badge_offline')}"]
+
+
+def _format_client_traffic_compact(client_info: Dict[str, Any]) -> str:
+    """Форматирует использованный трафик и лимит клиента в одну строку."""
+    used = max(0.0, float(client_info.get("up", 0) or 0) + float(client_info.get("down", 0) or 0))
+    limit = max(0.0, float(client_info.get("total", 0) or 0))
+    if limit > 0:
+        return f"{format_bytes(used)} / {format_bytes(limit)}"
+    return format_bytes(used)
 
 
 def _build_status_details_block(
@@ -707,39 +798,734 @@ def get_spectre_action_result_line(panel_name: str, kind: str, action: str = "ge
     return _("spectre", "mgr_action_detail_line", panel_name=panel_name, status_text=_("spectre", "mgr_status_error"), msg=msg)
 
 
+def _extract_client_profile_stats(
+    client_info: Dict[str, Any],
+    is_online: bool = False,
+) -> Dict[str, Any]:
+    """Нормализует статистику трафика, лимита, срока действия и статуса клиента."""
+    up_raw = float(client_info.get("up", 0) or 0)
+    down_raw = float(client_info.get("down", 0) or 0)
+    up_gb = up_raw / (1024**3)
+    down_gb = down_raw / (1024**3)
+    total_raw = float(client_info.get("total", 0) or 0)
+    total_gb = total_raw / (1024**3) if total_raw > 0 else _("spectre", "no_limit")
+    total_gb_str = f"{total_gb:.2f} GB" if isinstance(total_gb, float) else str(total_gb)
+    used_pct = min(100.0, ((up_raw + down_raw) / total_raw) * 100.0) if total_raw > 0 else None
+
+    if client_info.get("enable") == 1:
+        status_kind = "online" if is_online else "offline"
+        status_str = _("spectre", "status_online") if is_online else _("spectre", "status_offline")
+        status_label = _("spectre", "client_badge_online") if is_online else _("spectre", "client_badge_offline")
+        reason = ""
+    else:
+        status_kind = "blocked"
+        raw_reason = str(client_info.get("block_reason") or _("spectre", "blocked_by_admin"))
+        reason = html.escape(raw_reason)
+        status_str = _("spectre", "status_blocked", reason=reason)
+        status_label = f"{_('spectre', 'client_badge_blocked')} ({raw_reason})"
+
+    exp_str = _("spectre", "expiry_never")
+    if (client_info.get("expiry_time") or 0) > 0:
+        dt = datetime.datetime.fromtimestamp(client_info["expiry_time"] / 1000)
+        exp_str = dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    return {
+        "up_gb": up_gb,
+        "down_gb": down_gb,
+        "total_raw": total_raw,
+        "total_gb_str": total_gb_str,
+        "used_pct": used_pct,
+        "exp_str": exp_str,
+        "status_kind": status_kind,
+        "status_str": status_str,
+        "status_label": status_label,
+    }
+
+
 def get_spectre_client_profile_card(
     panel_name: str,
     email: str,
     client_info: Dict[str, Any],
     is_online: bool = False,
 ) -> str:
-    """Формирует карточку профиля клиента в меню управления панелью Spectre."""
-    up_gb = client_info.get("up", 0) / (1024**3)
-    down_gb = client_info.get("down", 0) / (1024**3)
-    total_raw = client_info.get("total", 0)
-    total_gb = total_raw / (1024**3) if total_raw > 0 else _("spectre", "no_limit")
-    total_gb_str = f"{total_gb:.2f} GB" if isinstance(total_gb, float) else str(total_gb)
-
-    if client_info.get("enable") == 1:
-        status_str = _("spectre", "status_online") if is_online else _("spectre", "status_offline")
-    else:
-        reason = html.escape(str(client_info.get("block_reason") or _("spectre", "blocked_by_admin")))
-        status_str = _("spectre", "status_blocked", reason=reason)
-
-    exp_str = _("spectre", "expiry_never")
-    if client_info.get("expiry_time", 0) > 0:
-        dt = datetime.datetime.fromtimestamp(client_info["expiry_time"] / 1000)
-        exp_str = dt.strftime("%Y-%m-%d %H:%M:%S")
-
+    """Формирует HTML-карточку профиля клиента в меню управления панелью Spectre."""
+    stats = _extract_client_profile_stats(client_info, is_online=is_online)
     return _(
         "spectre",
         "client_profile_card",
         email=html.escape(email),
         panel_name=html.escape(str(panel_name)),
-        down_gb=down_gb,
-        up_gb=up_gb,
-        total_gb_str=html.escape(total_gb_str),
-        exp_str=html.escape(exp_str),
-        status_str=status_str,
+        down_gb=stats["down_gb"],
+        up_gb=stats["up_gb"],
+        total_gb_str=html.escape(stats["total_gb_str"]),
+        exp_str=html.escape(stats["exp_str"]),
+        status_str=stats["status_str"],
     )
+
+
+def build_spectre_panels_rich_message(
+    panels: Sequence[Tuple[str, Any]],
+    *,
+    page: int = 0,
+    page_size: int = 8,
+    include_nav: bool = True,
+    make_open_cb: Optional[Callable[[str], str]] = None,
+    make_page_cb: Optional[Callable[[int], str]] = None,
+    use_custom_emoji: Optional[bool] = None,
+) -> Optional[Any]:
+    """Строит Rich Dashboard со списком панелей Sentinel Panel в виде таблицы."""
+    from core.messages.keyboards import get_button_text
+    from core.navigation import (
+        build_rich_breadcrumbs,
+        build_rich_nav_row,
+        build_rich_pagination_block,
+        is_rich_dashboard_supported,
+    )
+    from core.rich import (
+        InputRichBlockButtons,
+        InputRichBlockFooter,
+        InputRichBlockParagraph,
+        InputRichBlockSectionHeading,
+        InputRichBlockTable,
+        InputRichMessage,
+        RichTextBold,
+        RichTextCode,
+        build_rich_button,
+        build_rich_custom_emoji,
+        parse_to_rich_text,
+    )
+
+    if not is_rich_dashboard_supported() or InputRichBlockTable is None:
+        return None
+
+    blocks: List[Any] = []
+    crumbs = build_rich_breadcrumbs([
+        (get_button_text("nav_crumb_menu"), "main_menu"),
+        (_("spectre", "panels_crumb"), None),
+    ])
+    if crumbs is not None:
+        blocks.append(crumbs)
+
+    blocks.append(
+        InputRichBlockSectionHeading(
+            text=[
+                build_rich_custom_emoji("shield", use_custom_emoji=use_custom_emoji),
+                " ",
+                RichTextBold(text=_("spectre", "panels_list_heading")),
+            ],
+            size=4,
+        )
+    )
+
+    panel_list = list(panels or [])
+    cur_page = 0
+    total_pages = 1
+    page_cb = make_page_cb or (lambda p: f"spectre_list_page:{p}")
+
+    if not panel_list:
+        blocks.append(
+            InputRichBlockParagraph(
+                text=parse_to_rich_text(_("spectre", "panel_not_found_err"))
+            )
+        )
+    else:
+        page_items, cur_page, total_pages = _paginate_slice(panel_list, page, page_size)
+        rows: List[List[Any]] = [
+            [
+                _rich_cell(RichTextBold(text=_("spectre", "panels_col_panel")), align="left", is_header=True),
+                _rich_cell(RichTextBold(text=_("spectre", "panels_col_endpoint")), align="center", is_header=True),
+                _rich_cell(RichTextBold(text=_("spectre", "panels_col_action")), align="right", is_header=True),
+            ]
+        ]
+        for p_key, p in page_items:
+            p_name = str(getattr(p, "name", None) or p_key)
+            short_name = p_name if len(p_name) <= 24 else f"{p_name[:21]}…"
+            src_badge = _format_panel_source_badge(
+                getattr(p, "source_type", ""),
+                getattr(p, "identifier", ""),
+            )
+            host = _extract_panel_host(getattr(p, "url", ""))
+            info_nodes: List[Any] = [RichTextCode(text=src_badge)]
+            if host:
+                info_nodes.extend([" · ", RichTextCode(text=host)])
+            open_cb = make_open_cb(p_key) if make_open_cb else f"spectre_menu:{p_key}"
+            rows.append([
+                _rich_cell(
+                    [
+                        build_rich_custom_emoji("server", use_custom_emoji=use_custom_emoji),
+                        " ",
+                        RichTextBold(text=short_name),
+                    ],
+                    align="left",
+                ),
+                _rich_cell(info_nodes, align="center"),
+                _rich_cell(_inline_open_cell(open_cb, use_custom_emoji=use_custom_emoji), align="right"),
+            ])
+        blocks.append(_build_compact_table(rows, is_striped=True))
+
+    if total_pages > 1:
+        blocks.append(
+            build_rich_pagination_block(
+                cur_page,
+                total_pages,
+                page_cb,
+                page_label=f"{cur_page + 1} / {total_pages}",
+                prev_label=get_button_text("nav_btn_back_short"),
+                next_label=get_button_text("nav_btn_forward_short"),
+            )
+        )
+
+    blocks.append(
+        InputRichBlockButtons(
+            align="center",
+            buttons=[
+                build_rich_button(
+                    _("spectre", "add_master_node_btn"),
+                    callback_data="spectre_add_master",
+                    style="success",
+                    use_custom_emoji=use_custom_emoji,
+                ),
+            ],
+        )
+    )
+
+    if include_nav:
+        blocks.append(
+            build_rich_nav_row(
+                refresh_cb=page_cb(cur_page) if total_pages > 1 else "spectre_list",
+                refresh_text=_("spectre", "btn_refresh_short"),
+                include_menu=True,
+                menu_style="primary",
+            )
+        )
+
+    if InputRichBlockFooter is not None:
+        blocks.append(
+            InputRichBlockFooter(
+                text=_("spectre", "panels_list_footer", total=len(panel_list))
+            )
+        )
+
+    return InputRichMessage(blocks=blocks)
+
+
+def build_spectre_panel_menu_rich_message(
+    panel_key: str,
+    panel: Any,
+    *,
+    display_url: str = "",
+    webapp_url: str = "",
+    has_multiple_panels: bool = True,
+    use_custom_emoji: Optional[bool] = None,
+) -> Optional[Any]:
+    """Строит Rich Dashboard карточки управления конкретной панелью Sentinel Panel."""
+    from core.messages.keyboards import get_button_text
+    from core.navigation import (
+        build_rich_breadcrumbs,
+        build_rich_nav_row,
+        is_rich_dashboard_supported,
+    )
+    from core.rich import (
+        CopyTextButton,
+        InputRichBlockButtons,
+        InputRichBlockFooter,
+        InputRichBlockSectionHeading,
+        InputRichBlockTable,
+        InputRichMessage,
+        RichMessageButton,
+        RichTextBold,
+        RichTextButton,
+        RichTextCode,
+        build_rich_button,
+        build_rich_custom_emoji,
+    )
+
+    try:
+        from aiogram.types import WebAppInfo
+    except Exception:
+        WebAppInfo = None
+
+    if not is_rich_dashboard_supported() or InputRichBlockTable is None:
+        return None
+
+    panel_name = str(getattr(panel, "name", None) or panel_key)
+    crumbs_spec: List[Tuple[str, Optional[str]]] = [
+        (get_button_text("nav_crumb_menu"), "main_menu"),
+    ]
+    if has_multiple_panels:
+        crumbs_spec.append((_("spectre", "panels_crumb"), "spectre_list"))
+    crumbs_spec.append((panel_name, None))
+
+    blocks: List[Any] = []
+    crumbs = build_rich_breadcrumbs(crumbs_spec)
+    if crumbs is not None:
+        blocks.append(crumbs)
+
+    blocks.append(
+        InputRichBlockSectionHeading(
+            text=[
+                build_rich_custom_emoji("shield", use_custom_emoji=use_custom_emoji),
+                " ",
+                RichTextBold(text=_("spectre", "panel_menu_heading", name=panel_name)),
+            ],
+            size=4,
+        )
+    )
+
+    info_rows: List[List[Any]] = [
+        [
+            _rich_cell([
+                build_rich_custom_emoji("server", use_custom_emoji=use_custom_emoji),
+                " ",
+                RichTextBold(text=_("spectre", "panel_row_source")),
+            ]),
+            _rich_cell([
+                RichTextCode(
+                    text=_format_panel_source_badge(
+                        getattr(panel, "source_type", ""),
+                        getattr(panel, "identifier", ""),
+                    )
+                )
+            ]),
+        ]
+    ]
+
+    shown_url = (
+        webapp_url
+        if (webapp_url and webapp_url.startswith("https://"))
+        else (display_url or webapp_url or str(getattr(panel, "url", "") or ""))
+    )
+    if shown_url:
+        ep_nodes: List[Any] = [RichTextCode(text=shown_url)]
+        if CopyTextButton is not None and RichMessageButton is not None and RichTextButton is not None:
+            ep_nodes.extend([
+                "  ",
+                RichTextButton(
+                    button=RichMessageButton(
+                        text=_("spectre", "status_copy_btn"),
+                        style="link",
+                        copy_text=CopyTextButton(text=str(shown_url)),
+                    )
+                ),
+            ])
+        info_rows.append([
+            _rich_cell([
+                build_rich_custom_emoji("link", use_custom_emoji=use_custom_emoji),
+                " ",
+                RichTextBold(text=_("spectre", "status_row_endpoint")),
+            ]),
+            _rich_cell(ep_nodes),
+        ])
+
+    blocks.append(_build_compact_table(info_rows, is_striped=True))
+
+    row1_btns: List[Any] = []
+    if webapp_url and webapp_url.startswith("https://") and WebAppInfo is not None and RichMessageButton is not None:
+        row1_btns.append(
+            RichMessageButton(
+                text=_("spectre", "open_webapp_btn"),
+                web_app=WebAppInfo(url=webapp_url),
+                style="success",
+            )
+        )
+    row1_btns.extend([
+        build_rich_button(
+            _("spectre", "status_btn"),
+            callback_data=f"spectre_status:{panel_key}",
+            style="primary",
+            use_custom_emoji=use_custom_emoji,
+        ),
+        build_rich_button(
+            _("spectre", "clients_list_btn"),
+            callback_data=f"spectre_clients:{panel_key}:0",
+            style="primary",
+            use_custom_emoji=use_custom_emoji,
+        ),
+    ])
+
+    row2_btns: List[Any] = [
+        build_rich_button(
+            _("spectre", "audit_logs_btn"),
+            callback_data=f"spectre_audit:{panel_key}",
+            use_custom_emoji=use_custom_emoji,
+        ),
+        build_rich_button(
+            _("spectre", "backup_btn"),
+            callback_data=f"spectre_backup:{panel_key}",
+            use_custom_emoji=use_custom_emoji,
+        ),
+    ]
+    if getattr(panel, "source_type", None) == "vps" and getattr(panel, "identifier", None):
+        row2_btns.append(
+            build_rich_button(
+                _("spectre", "panel_vps_logs_clean"),
+                callback_data=f"vps_auth_{panel.identifier}",
+                emoji_key="lock",
+                use_custom_emoji=use_custom_emoji,
+            )
+        )
+
+    row3_btns: List[Any] = [
+        build_rich_button(
+            _("spectre", "add_slave_btn"),
+            callback_data=f"spectre_add_slave:{panel_key}",
+            style="success",
+            use_custom_emoji=use_custom_emoji,
+        ),
+        build_rich_button(
+            _("spectre", "add_master_btn"),
+            callback_data="spectre_add_master",
+            use_custom_emoji=use_custom_emoji,
+        ),
+    ]
+
+    blocks.append(InputRichBlockButtons(align="center", buttons=row1_btns))
+    blocks.append(InputRichBlockButtons(align="center", buttons=row2_btns))
+    blocks.append(InputRichBlockButtons(align="center", buttons=row3_btns))
+    blocks.append(
+        build_rich_nav_row(
+            refresh_cb=f"spectre_menu:{panel_key}",
+            refresh_text=_("spectre", "btn_refresh_short"),
+            back_cb="spectre_list" if has_multiple_panels else None,
+            back_text=_("spectre", "panel_btn_back_list_short") if has_multiple_panels else None,
+            include_menu=True,
+            menu_style="primary",
+        )
+    )
+
+    if InputRichBlockFooter is not None:
+        blocks.append(InputRichBlockFooter(text=_("spectre", "panel_menu_footer")))
+
+    return InputRichMessage(blocks=blocks)
+
+
+def build_spectre_clients_rich_message(
+    panel_key: str,
+    panel_name: str,
+    clients: Sequence[Dict[str, Any]],
+    online_emails: Sequence[str] = (),
+    *,
+    tab: str = "all",
+    page: int = 0,
+    page_size: int = 8,
+    make_view_cb: Optional[Callable[[str], Optional[str]]] = None,
+    make_page_cb: Optional[Callable[[str, int], Optional[str]]] = None,
+    use_custom_emoji: Optional[bool] = None,
+) -> Optional[Any]:
+    """Строит Rich Dashboard списка клиентов Sentinel Panel с фильтрами, трафиком и пагинацией."""
+    from core.messages.keyboards import get_button_text
+    from core.navigation import (
+        build_rich_breadcrumbs,
+        build_rich_nav_row,
+        build_rich_pagination_block,
+        is_rich_dashboard_supported,
+    )
+    from core.rich import (
+        InputRichBlockButtons,
+        InputRichBlockFooter,
+        InputRichBlockParagraph,
+        InputRichBlockSectionHeading,
+        InputRichBlockTable,
+        InputRichMessage,
+        RichTextBold,
+        RichTextCode,
+        build_rich_button,
+        build_rich_custom_emoji,
+        parse_to_rich_text,
+    )
+
+    if not is_rich_dashboard_supported() or InputRichBlockTable is None:
+        return None
+
+    cur_tab = tab if tab in ("all", "online", "blocked") else "all"
+    online_set = {str(x) for x in (online_emails or [])}
+
+    normalized: List[Tuple[Dict[str, Any], str, List[Any]]] = []
+    online_count = 0
+    blocked_count = 0
+    for item in (clients or []):
+        c = item.get("client") if isinstance(item, dict) and isinstance(item.get("client"), dict) else item
+        if not isinstance(c, dict):
+            continue
+        kind, badge_nodes = _client_status_kind_and_nodes(c, online_set, use_custom_emoji=use_custom_emoji)
+        if kind == "online":
+            online_count += 1
+        elif kind == "blocked":
+            blocked_count += 1
+        normalized.append((c, kind, badge_nodes))
+
+    if cur_tab == "online":
+        filtered = [entry for entry in normalized if entry[1] == "online"]
+    elif cur_tab == "blocked":
+        filtered = [entry for entry in normalized if entry[1] == "blocked"]
+    else:
+        filtered = normalized
+
+    view_cb_fn = make_view_cb or (lambda email: f"spectre_client_view:{panel_key}:{email}")
+    page_cb_fn = make_page_cb or (
+        lambda t, p: f"spectre_clients:{panel_key}:{p}" if t == "all" else f"scl:{t[0]}:{p}:{panel_key}"
+    )
+
+    blocks: List[Any] = []
+    crumbs = build_rich_breadcrumbs([
+        (get_button_text("nav_crumb_menu"), "main_menu"),
+        (_("spectre", "panels_crumb"), "spectre_list"),
+        (str(panel_name), f"spectre_menu:{panel_key}"),
+        (_("spectre", "clients_crumb"), None),
+    ])
+    if crumbs is not None:
+        blocks.append(crumbs)
+
+    blocks.append(
+        InputRichBlockSectionHeading(
+            text=[
+                build_rich_custom_emoji("green" if online_count > 0 else "server", use_custom_emoji=use_custom_emoji),
+                " ",
+                RichTextBold(text=_("spectre", "clients_list_heading", name=str(panel_name), total=len(normalized))),
+            ],
+            size=4,
+        )
+    )
+
+    tab_buttons = [
+        build_rich_button(
+            _("spectre", "clients_tab_all", count=len(normalized)),
+            callback_data=page_cb_fn("all", 0),
+            style="primary" if cur_tab == "all" else None,
+            use_custom_emoji=use_custom_emoji,
+        ),
+        build_rich_button(
+            _("spectre", "clients_tab_online", count=online_count),
+            callback_data=page_cb_fn("online", 0),
+            emoji_key="green",
+            style="primary" if cur_tab == "online" else None,
+            use_custom_emoji=use_custom_emoji,
+        ),
+        build_rich_button(
+            _("spectre", "clients_tab_blocked", count=blocked_count),
+            callback_data=page_cb_fn("blocked", 0),
+            emoji_key="red",
+            style="primary" if cur_tab == "blocked" else None,
+            use_custom_emoji=use_custom_emoji,
+        ),
+    ]
+    blocks.append(InputRichBlockButtons(align="center", buttons=tab_buttons))
+
+    cur_page = 0
+    total_pages = 1
+    if not filtered:
+        blocks.append(
+            InputRichBlockParagraph(
+                text=parse_to_rich_text(_("spectre", "clients_filter_empty"))
+            )
+        )
+    else:
+        page_items, cur_page, total_pages = _paginate_slice(filtered, page, page_size)
+        rows: List[List[Any]] = [
+            [
+                _rich_cell(RichTextBold(text=_("spectre", "clients_col_client")), align="left", is_header=True),
+                _rich_cell(RichTextBold(text=_("spectre", "clients_col_status")), align="center", is_header=True),
+                _rich_cell(RichTextBold(text=_("spectre", "clients_col_action")), align="right", is_header=True),
+            ]
+        ]
+        for c, _kind, badge_nodes in page_items:
+            email = str(c.get("email") or "unknown")
+            short_email = email if len(email) <= 24 else f"{email[:21]}…"
+            traffic_str = _format_client_traffic_compact(c)
+            rows.append([
+                _rich_cell(RichTextCode(text=short_email), align="left"),
+                _rich_cell([*badge_nodes, " · ", RichTextCode(text=traffic_str)], align="center"),
+                _rich_cell(_inline_open_cell(view_cb_fn(email), use_custom_emoji=use_custom_emoji), align="right"),
+            ])
+        blocks.append(_build_compact_table(rows, is_striped=True))
+
+    if total_pages > 1:
+        blocks.append(
+            build_rich_pagination_block(
+                cur_page,
+                total_pages,
+                lambda p: page_cb_fn(cur_tab, p) or f"spectre_clients:{panel_key}:{p}",
+                page_label=f"{cur_page + 1} / {total_pages}",
+                prev_label=get_button_text("nav_btn_back_short"),
+                next_label=get_button_text("nav_btn_forward_short"),
+            )
+        )
+
+    blocks.append(
+        build_rich_nav_row(
+            refresh_cb=page_cb_fn(cur_tab, cur_page),
+            refresh_text=_("spectre", "btn_refresh_short"),
+            back_cb=f"spectre_menu:{panel_key}",
+            back_text=_("spectre", "panel_btn_back_short"),
+            include_menu=True,
+            menu_style="primary",
+        )
+    )
+
+    if InputRichBlockFooter is not None:
+        blocks.append(
+            InputRichBlockFooter(
+                text=_(
+                    "spectre",
+                    "clients_list_footer",
+                    online=online_count,
+                    blocked=blocked_count,
+                    total=len(normalized),
+                )
+            )
+        )
+
+    return InputRichMessage(blocks=blocks)
+
+
+def build_spectre_client_profile_rich_message(
+    panel_key: str,
+    panel_name: str,
+    email: str,
+    client_info: Dict[str, Any],
+    *,
+    is_online: bool = False,
+    history_cb: str = "",
+    action_cb: str = "",
+    back_cb: Optional[str] = None,
+    refresh_cb: Optional[str] = None,
+    use_custom_emoji: Optional[bool] = None,
+) -> Optional[Any]:
+    """Строит Rich Dashboard карточки профиля VPN-клиента Sentinel Panel."""
+    from core.messages.keyboards import get_button_text
+    from core.navigation import (
+        build_rich_breadcrumbs,
+        build_rich_nav_row,
+        is_rich_dashboard_supported,
+    )
+    from core.rich import (
+        InputRichBlockButtons,
+        InputRichBlockFooter,
+        InputRichBlockSectionHeading,
+        InputRichBlockTable,
+        InputRichMessage,
+        RichTextBold,
+        RichTextCode,
+        build_rich_button,
+        build_rich_custom_emoji,
+    )
+
+    if not is_rich_dashboard_supported() or InputRichBlockTable is None:
+        return None
+
+    stats = _extract_client_profile_stats(client_info, is_online=is_online)
+    clients_back = back_cb or f"spectre_clients:{panel_key}:0"
+    short_email = email if len(email) <= 22 else f"{email[:19]}…"
+
+    if stats["status_kind"] == "online":
+        status_emoji = build_rich_custom_emoji("green", use_custom_emoji=use_custom_emoji)
+    elif stats["status_kind"] == "blocked":
+        status_emoji = build_rich_custom_emoji("red", use_custom_emoji=use_custom_emoji)
+    else:
+        status_emoji = "⚪"
+
+    blocks: List[Any] = []
+    crumbs = build_rich_breadcrumbs([
+        (get_button_text("nav_crumb_menu"), "main_menu"),
+        (_("spectre", "panels_crumb"), "spectre_list"),
+        (str(panel_name), f"spectre_menu:{panel_key}"),
+        (_("spectre", "clients_crumb"), clients_back),
+        (short_email, None),
+    ])
+    if crumbs is not None:
+        blocks.append(crumbs)
+
+    blocks.append(
+        InputRichBlockSectionHeading(
+            text=[
+                status_emoji,
+                " ",
+                RichTextBold(text=_("spectre", "client_profile_heading", email=email)),
+            ],
+            size=4,
+        )
+    )
+
+    limit_nodes: List[Any] = [RichTextCode(text=stats["total_gb_str"])]
+    if stats["used_pct"] is not None:
+        limit_nodes.append(f" ({stats['used_pct']:.1f}%)")
+
+    rows: List[List[Any]] = [
+        [
+            _rich_cell(["🖥 ", RichTextBold(text=_("spectre", "client_row_panel"))]),
+            _rich_cell(RichTextCode(text=str(panel_name))),
+        ],
+        [
+            _rich_cell(["⚡ ", RichTextBold(text=_("spectre", "client_row_status"))]),
+            _rich_cell([status_emoji, " ", RichTextBold(text=stats["status_label"])]),
+        ],
+        [
+            _rich_cell(["🚦 ", RichTextBold(text=_("spectre", "client_row_dl"))]),
+            _rich_cell(RichTextCode(text=f"{stats['down_gb']:.3f} GB")),
+        ],
+        [
+            _rich_cell(["📤 ", RichTextBold(text=_("spectre", "client_row_ul"))]),
+            _rich_cell(RichTextCode(text=f"{stats['up_gb']:.3f} GB")),
+        ],
+        [
+            _rich_cell(["💾 ", RichTextBold(text=_("spectre", "client_row_limit"))]),
+            _rich_cell(limit_nodes),
+        ],
+        [
+            _rich_cell(["⏱ ", RichTextBold(text=_("spectre", "client_row_expires"))]),
+            _rich_cell(RichTextCode(text=stats["exp_str"])),
+        ],
+    ]
+    blocks.append(_build_compact_table(rows, is_striped=True))
+
+    action_btns: List[Any] = []
+    if history_cb:
+        action_btns.append(
+            build_rich_button(
+                _("spectre", "client_btn_history_clean"),
+                callback_data=history_cb,
+                emoji_key="chart",
+                style="primary",
+                use_custom_emoji=use_custom_emoji,
+            )
+        )
+    if action_cb:
+        if client_info.get("enable") == 1:
+            action_btns.append(
+                build_rich_button(
+                    _("spectre", "client_btn_ban_clean"),
+                    callback_data=action_cb,
+                    emoji_key="ban",
+                    style="danger",
+                    use_custom_emoji=use_custom_emoji,
+                )
+            )
+        else:
+            action_btns.append(
+                build_rich_button(
+                    _("spectre", "client_btn_unban_clean"),
+                    callback_data=action_cb,
+                    emoji_key="green",
+                    style="success",
+                    use_custom_emoji=use_custom_emoji,
+                )
+            )
+    if action_btns:
+        blocks.append(InputRichBlockButtons(align="center", buttons=action_btns))
+
+    blocks.append(
+        build_rich_nav_row(
+            refresh_cb=refresh_cb,
+            refresh_text=_("spectre", "btn_refresh_short"),
+            back_cb=clients_back,
+            back_text=_("spectre", "client_btn_back_list_short"),
+            include_menu=True,
+            menu_style="primary",
+        )
+    )
+
+    if InputRichBlockFooter is not None:
+        blocks.append(InputRichBlockFooter(text=_("spectre", "client_profile_footer")))
+
+    return InputRichMessage(blocks=blocks)
 

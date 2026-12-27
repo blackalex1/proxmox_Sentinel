@@ -1,11 +1,12 @@
+from collections import OrderedDict
 import logging
 import datetime
+import hashlib
 import html
 import asyncio
 import os
 import json
-from typing import Optional
-from urllib.parse import urlparse
+from typing import Any, Optional, Tuple
 from aiogram import Router, types, F
 from aiogram.filters.command import Command
 from aiogram.types import InlineKeyboardMarkup, CallbackQuery, WebAppInfo
@@ -13,12 +14,246 @@ from aiogram.types import InlineKeyboardMarkup, CallbackQuery, WebAppInfo
 from core.spectre_client import spectre_manager
 from core.env_utils import atomic_write_json
 from core.messages.keyboards import get_button_text
-from core.messages.spectre import get_spectre_client_profile_card, get_spectre_text
+from core.messages.spectre import (
+    build_spectre_client_profile_rich_message,
+    build_spectre_clients_rich_message,
+    build_spectre_panel_menu_rich_message,
+    build_spectre_panels_rich_message,
+    get_spectre_client_profile_card,
+    get_spectre_text,
+)
 from core.navigation import build_inline_nav_rows, build_inline_pagination_row
 from core.rich import build_inline_button
+import core.sender as _sender
 from core.sender import safe_callback_answer, safe_edit_text
 
 router = Router(name="spectre_panel_router")
+
+_SPECTRE_LIST_PAGE_SIZE = 8
+_SPECTRE_CLIENTS_PAGE_SIZE = 8
+_MAX_CB_TOKEN_CACHE = 1024
+_CLIENT_VIEW_TOKENS: "OrderedDict[str, Tuple[str, str, Optional[str]]]" = OrderedDict()
+_CLIENT_ACT_TOKENS: "OrderedDict[str, Tuple[str, str, str]]" = OrderedDict()
+_CLIENT_LIST_TOKENS: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
+_PANEL_MENU_TOKENS: "OrderedDict[str, str]" = OrderedDict()
+
+
+def _store_cb_token(cache: OrderedDict, raw_key: str, value: Any) -> str:
+    """Сохраняет полезную нагрузку короткого callback-токена в ограниченном кэше."""
+    tok = hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:12]
+    cache[tok] = value
+    cache.move_to_end(tok)
+    while len(cache) > _MAX_CB_TOKEN_CACHE:
+        cache.popitem(last=False)
+    return tok
+
+
+def _encode_panel_menu_cb(panel_key: str) -> str:
+    cb = f"spectre_menu:{panel_key}"
+    if len(cb.encode("utf-8")) <= 64:
+        return cb
+    tok = _store_cb_token(_PANEL_MENU_TOKENS, cb, panel_key)
+    return f"spm:{tok}"
+
+
+def _encode_client_list_cb(panel_key: str, tab: str, page: int) -> str:
+    norm_tab = tab if tab in ("all", "online", "blocked") else "all"
+    if norm_tab == "all":
+        cb = f"spectre_clients:{panel_key}:{page}"
+    else:
+        cb = f"scl:{norm_tab[0]}:{page}:{panel_key}"
+    if len(cb.encode("utf-8")) <= 64:
+        return cb
+    tok = _store_cb_token(_CLIENT_LIST_TOKENS, f"{norm_tab}:{panel_key}", (panel_key, norm_tab))
+    return f"sclt:{tok}:{page}"
+
+
+def _encode_client_view_cb(panel_key: str, email: str, *, back_cb: Optional[str] = None) -> str:
+    cb = f"spectre_client_view:{panel_key}:{email}"
+    if back_cb is None and len(cb.encode("utf-8")) <= 64:
+        return cb
+    tok = _store_cb_token(_CLIENT_VIEW_TOKENS, f"{panel_key}:{email}:{back_cb or ''}", (panel_key, email, back_cb))
+    return f"scv:{tok}"
+
+
+def _encode_client_act_cb(panel_key: str, email: str, action: str) -> str:
+    cb = f"spectre_client_act:{panel_key}:{email}:{action}"
+    if len(cb.encode("utf-8")) <= 64:
+        return cb
+    tok = _store_cb_token(_CLIENT_ACT_TOKENS, cb, (panel_key, email, action))
+    return f"sca:{tok}"
+
+
+async def _resolve_panel_menu_urls(panel: Any) -> Tuple[str, str]:
+    """Запрашивает настройки панели и возвращает (display_url, webapp_url)."""
+    from handlers.spectre.system import _resolve_panel_urls
+
+    settings_data = None
+    try:
+        success, res = await panel.request("GET", "/api/settings")
+        if success and isinstance(res, dict):
+            settings_data = res
+    except Exception as e:
+        logging.debug("spectre_panel_settings_fetch_skip: %s", e)
+    return _resolve_panel_urls(panel, settings_data)
+
+
+def _build_panels_list_fallback(
+    items: list[tuple[str, Any]],
+    *,
+    page: int = 0,
+    include_nav: bool = True,
+) -> tuple[str, InlineKeyboardMarkup]:
+    total_pages = max(1, (len(items) + _SPECTRE_LIST_PAGE_SIZE - 1) // _SPECTRE_LIST_PAGE_SIZE)
+    cur_page = max(0, min(total_pages - 1, page))
+    start = cur_page * _SPECTRE_LIST_PAGE_SIZE
+    page_items = items[start:start + _SPECTRE_LIST_PAGE_SIZE]
+
+    buttons = [
+        [build_inline_button(f"📱 {p.name}", callback_data=_encode_panel_menu_cb(p_key))]
+        for p_key, p in page_items
+    ]
+    pag_row = build_inline_pagination_row(
+        cur_page,
+        total_pages,
+        lambda p: f"spectre_list_page:{p}",
+        page_label=f"{cur_page + 1}/{total_pages}",
+        prev_label=get_button_text("nav_btn_back_short"),
+        next_label=get_button_text("nav_btn_forward_short"),
+    )
+    if pag_row:
+        buttons.append(pag_row)
+    buttons.append([build_inline_button(get_spectre_text("add_master_node_btn"), callback_data="spectre_add_master", style="success")])
+    if include_nav:
+        buttons.extend(build_inline_nav_rows())
+    return get_spectre_text("select_panel_title"), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _build_panel_menu_fallback(
+    panel_key: str,
+    panel: Any,
+    webapp_url: str,
+    *,
+    has_multiple_panels: bool,
+    from_command: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
+    if from_command and not has_multiple_panels:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [build_inline_button(get_spectre_text("open_panel_btn", name=panel.name), web_app=WebAppInfo(url=webapp_url), style="primary")],
+            [
+                build_inline_button(get_spectre_text("clients_list_btn"), callback_data=_encode_client_list_cb(panel_key, "all", 0), style="primary"),
+                build_inline_button(get_spectre_text("status_btn"), callback_data=f"spectre_status:{panel_key}", emoji_key="gear"),
+            ],
+            [
+                build_inline_button(get_spectre_text("add_slave_btn"), callback_data=f"spectre_add_slave:{panel_key}", style="success"),
+                build_inline_button(get_spectre_text("add_master_btn"), callback_data="spectre_add_master", style="success"),
+            ],
+        ])
+        return get_spectre_text("spectre_panel_title", name=panel.name), kb
+
+    menu_buttons = [
+        [build_inline_button(get_spectre_text("open_webapp_btn"), web_app=WebAppInfo(url=webapp_url), style="primary")],
+        [
+            build_inline_button(get_spectre_text("status_btn"), callback_data=f"spectre_status:{panel_key}", emoji_key="gear"),
+            build_inline_button(get_spectre_text("audit_logs_btn"), callback_data=f"spectre_audit:{panel_key}"),
+        ],
+        [
+            build_inline_button(get_spectre_text("clients_list_btn"), callback_data=_encode_client_list_cb(panel_key, "all", 0), style="primary"),
+            build_inline_button(get_spectre_text("backup_btn"), callback_data=f"spectre_backup:{panel_key}"),
+        ],
+    ]
+    if getattr(panel, "source_type", None) == "vps":
+        menu_buttons.append([
+            build_inline_button(get_spectre_text("vps_logs_btn"), callback_data=f"vps_auth_{panel.identifier}", emoji_key="lock")
+        ])
+    menu_buttons.append([
+        build_inline_button(get_spectre_text("add_slave_btn"), callback_data=f"spectre_add_slave:{panel_key}", style="success"),
+        build_inline_button(get_spectre_text("back_to_list_btn"), callback_data="spectre_list"),
+    ])
+    return get_spectre_text("manage_panel_title", name=panel.name), InlineKeyboardMarkup(inline_keyboard=menu_buttons)
+
+
+async def _deliver_rich_edit_or_fallback(
+    target_message: types.Message,
+    rich_msg: Any,
+    fallback_text: str,
+    fallback_kb: Optional[InlineKeyboardMarkup],
+) -> None:
+    """Пытается обновить сообщение через Rich Dashboard, при ошибке откатывается на HTML+кнопки."""
+    if rich_msg is not None:
+        try:
+            await _sender.edit_rich_message(
+                chat_id=target_message.chat.id,
+                message_id=target_message.message_id,
+                text=rich_msg,
+            )
+            return
+        except Exception as e:
+            logging.warning("spectre_rich_edit_fallback: %s", e)
+    await safe_edit_text(target_message, fallback_text, reply_markup=fallback_kb)
+
+
+async def _render_spectre_panels_screen(
+    target_message: types.Message,
+    *,
+    page: int = 0,
+    is_edit: bool,
+) -> None:
+    items = spectre_manager.iter_panel_items()
+    rich_msg = build_spectre_panels_rich_message(
+        items,
+        page=page,
+        page_size=_SPECTRE_LIST_PAGE_SIZE,
+        include_nav=is_edit,
+        make_open_cb=_encode_panel_menu_cb,
+    )
+    fallback_text, fallback_kb = _build_panels_list_fallback(items, page=page, include_nav=is_edit)
+    if is_edit:
+        await _deliver_rich_edit_or_fallback(target_message, rich_msg, fallback_text, fallback_kb)
+        return
+    if rich_msg is not None:
+        try:
+            await _sender.send_rich_message(chat_id=target_message.chat.id, text=rich_msg)
+            return
+        except Exception as e:
+            logging.warning("spectre_rich_send_fallback: %s", e)
+    await target_message.reply(fallback_text, reply_markup=fallback_kb, parse_mode="HTML")
+
+
+async def _render_spectre_panel_menu_screen(
+    target_message: types.Message,
+    panel_key: str,
+    panel: Any,
+    *,
+    has_multiple_panels: bool,
+    is_edit: bool,
+) -> None:
+    display_url, webapp_url = await _resolve_panel_menu_urls(panel)
+    rich_msg = build_spectre_panel_menu_rich_message(
+        panel_key,
+        panel,
+        display_url=display_url,
+        webapp_url=webapp_url,
+        has_multiple_panels=has_multiple_panels,
+    )
+    fallback_text, fallback_kb = _build_panel_menu_fallback(
+        panel_key,
+        panel,
+        webapp_url,
+        has_multiple_panels=has_multiple_panels,
+        from_command=not is_edit,
+    )
+    if is_edit:
+        await _deliver_rich_edit_or_fallback(target_message, rich_msg, fallback_text, fallback_kb)
+        return
+    if rich_msg is not None:
+        try:
+            await _sender.send_rich_message(chat_id=target_message.chat.id, text=rich_msg)
+            return
+        except Exception as e:
+            logging.warning("spectre_rich_send_fallback: %s", e)
+    await target_message.reply(fallback_text, reply_markup=fallback_kb, parse_mode="HTML")
+
 
 @router.message(Command("panel"))
 async def cmd_panel(message: types.Message):
@@ -29,43 +264,19 @@ async def cmd_panel(message: types.Message):
     if not items:
         await message.reply(get_spectre_text("panel_not_found_err"))
         return
-        
+
     if len(items) == 1:
         panel_key, panel = items[0]
-        webapp_url = f"{panel.url}/{panel.secret_path}/"
-        success, settings_data = await panel.request("GET", "/api/settings")
-        if success and settings_data.get("ssl_domain"):
-            parsed = urlparse(panel.url)
-            domain = settings_data["ssl_domain"]
-            port_str = f":{parsed.port}" if parsed.port and parsed.port not in (80, 443) else ""
-            webapp_url = f"https://{domain}{port_str}/{panel.secret_path}/"
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [build_inline_button(get_spectre_text("open_panel_btn", name=panel.name), web_app=WebAppInfo(url=webapp_url), style="primary")],
-            [
-                build_inline_button(get_spectre_text("clients_list_btn"), callback_data=f"spectre_clients:{panel_key}:0", style="primary"),
-                build_inline_button(get_spectre_text("status_btn"), callback_data=f"spectre_status:{panel_key}", emoji_key="gear"),
-            ],
-            [
-                build_inline_button(get_spectre_text("add_slave_btn"), callback_data=f"spectre_add_slave:{panel_key}", style="success"),
-                build_inline_button(get_spectre_text("add_master_btn"), callback_data="spectre_add_master", style="success"),
-            ],
-        ])
-        await message.reply(
-            get_spectre_text("spectre_panel_title", name=panel.name),
-            reply_markup=kb,
-            parse_mode="HTML"
+        await _render_spectre_panel_menu_screen(
+            message,
+            panel_key,
+            panel,
+            has_multiple_panels=False,
+            is_edit=False,
         )
     else:
-        buttons = []
-        for p_key, p in items:
-            buttons.append([build_inline_button(f"📱 {p.name}", callback_data=f"spectre_menu:{p_key}")])
-        buttons.append([build_inline_button(get_spectre_text("add_master_node_btn"), callback_data="spectre_add_master", style="success")])
-        kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-        await message.reply(
-            get_spectre_text("select_panel_title"),
-            reply_markup=kb,
-            parse_mode="HTML"
-        )
+        await _render_spectre_panels_screen(message, page=0, is_edit=False)
+
 
 @router.callback_query(F.data.startswith("spectre_menu:"))
 async def cb_spectre_menu(callback: CallbackQuery):
@@ -74,57 +285,48 @@ async def cb_spectre_menu(callback: CallbackQuery):
     if not panel:
         await safe_callback_answer(callback, get_spectre_text("panel_not_found"), show_alert=True)
         return
-        
-    webapp_url = f"{panel.url}/{panel.secret_path}/"
-    success, settings_data = await panel.request("GET", "/api/settings")
-    if success and settings_data.get("ssl_domain"):
-        parsed = urlparse(panel.url)
-        domain = settings_data["ssl_domain"]
-        port_str = f":{parsed.port}" if parsed.port and parsed.port not in (80, 443) else ""
-        webapp_url = f"https://{domain}{port_str}/{panel.secret_path}/"
-    menu_buttons = [
-        [build_inline_button(get_spectre_text("open_webapp_btn"), web_app=WebAppInfo(url=webapp_url), style="primary")],
-        [
-            build_inline_button(get_spectre_text("status_btn"), callback_data=f"spectre_status:{panel_key}", emoji_key="gear"),
-            build_inline_button(get_spectre_text("audit_logs_btn"), callback_data=f"spectre_audit:{panel_key}"),
-        ],
-        [
-            build_inline_button(get_spectre_text("clients_list_btn"), callback_data=f"spectre_clients:{panel_key}:0", style="primary"),
-            build_inline_button(get_spectre_text("backup_btn"), callback_data=f"spectre_backup:{panel_key}"),
-        ],
-    ]
-    
-    if panel.source_type == 'vps':
-        menu_buttons.append([
-            build_inline_button(get_spectre_text("vps_logs_btn"), callback_data=f"vps_auth_{panel.identifier}", emoji_key="lock")
-        ])
-        
-    menu_buttons.append([
-        build_inline_button(get_spectre_text("add_slave_btn"), callback_data=f"spectre_add_slave:{panel_key}", style="success"),
-        build_inline_button(get_spectre_text("back_to_list_btn"), callback_data="spectre_list"),
-    ])
-    
-    kb = InlineKeyboardMarkup(inline_keyboard=menu_buttons)
-    await safe_edit_text(
+
+    await _render_spectre_panel_menu_screen(
         callback.message,
-        get_spectre_text("manage_panel_title", name=panel.name),
-        reply_markup=kb,
+        panel_key,
+        panel,
+        has_multiple_panels=spectre_manager.panel_count() > 1,
+        is_edit=True,
     )
     await safe_callback_answer(callback)
 
+
+@router.callback_query(F.data.startswith("spm:"))
+async def cb_spectre_menu_token(callback: CallbackQuery):
+    tok = callback.data.split(":", 1)[1]
+    panel_key = _PANEL_MENU_TOKENS.get(tok)
+    panel = spectre_manager.get_panel(panel_key) if panel_key else None
+    if not panel:
+        await safe_callback_answer(callback, get_spectre_text("panel_not_found"), show_alert=True)
+        return
+    await _render_spectre_panel_menu_screen(
+        callback.message,
+        panel_key,
+        panel,
+        has_multiple_panels=spectre_manager.panel_count() > 1,
+        is_edit=True,
+    )
+    await safe_callback_answer(callback)
+
+
 @router.callback_query(F.data == "spectre_list")
 async def cb_spectre_list(callback: CallbackQuery):
-    buttons = []
-    for p_key, p in spectre_manager.iter_panel_items():
-        buttons.append([build_inline_button(f"📱 {p.name}", callback_data=f"spectre_menu:{p_key}")])
-    buttons.append([build_inline_button(get_spectre_text("add_master_node_btn"), callback_data="spectre_add_master", style="success")])
-    buttons.extend(build_inline_nav_rows())
-    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-    await safe_edit_text(
-        callback.message,
-        get_spectre_text("select_panel_title"),
-        reply_markup=kb,
-    )
+    await _render_spectre_panels_screen(callback.message, page=0, is_edit=True)
+    await safe_callback_answer(callback)
+
+
+@router.callback_query(F.data.startswith("spectre_list_page:"))
+async def cb_spectre_list_page(callback: CallbackQuery):
+    try:
+        page = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        page = 0
+    await _render_spectre_panels_screen(callback.message, page=page, is_edit=True)
     await safe_callback_answer(callback)
 
 @router.callback_query(F.data.startswith("spectre_add_slave:"))
@@ -381,6 +583,134 @@ async def cb_ctrl_reset_pwd(callback: CallbackQuery):
 
 # --- Управление клиентами и просмотр статистики ---
 
+async def _render_spectre_clients_screen(
+    callback: CallbackQuery,
+    panel_key: str,
+    *,
+    tab: str = "all",
+    page: int = 0,
+) -> None:
+    """Рендерит список клиентов Sentinel Panel через Rich Dashboard с фоллбэком на кнопки."""
+    panel = spectre_manager.get_panel(panel_key)
+    if not panel:
+        await safe_callback_answer(callback, get_spectre_text("panel_not_found"), show_alert=True)
+        return
+
+    success, res = await panel.request("GET", "/api/security/search-client", params={"key": ""})
+    if not success or not isinstance(res, dict) or not res.get("success"):
+        await safe_edit_text(
+            callback.message,
+            get_spectre_text("load_clients_err", name=panel.name),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [build_inline_button(get_spectre_text("back_btn"), callback_data=_encode_panel_menu_cb(panel_key))]
+            ]),
+        )
+        await safe_callback_answer(callback)
+        return
+
+    clients = res.get("clients", [])
+    if not clients:
+        await safe_edit_text(
+            callback.message,
+            get_spectre_text("clients_list_empty", name=panel.name),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [build_inline_button(get_spectre_text("back_btn"), callback_data=_encode_panel_menu_cb(panel_key))]
+            ]),
+        )
+        await safe_callback_answer(callback)
+        return
+
+    clients = sorted(
+        clients,
+        key=lambda x: (
+            x.get("client", {}).get("email")
+            if isinstance(x, dict) and isinstance(x.get("client"), dict)
+            else x.get("email", "")
+        ).lower(),
+    )
+
+    online_list: list[str] = []
+    try:
+        success_online, online_res = await panel.request("POST", "/panel/api/clients/onlines")
+        if success_online and isinstance(online_res, dict) and online_res.get("success"):
+            online_list = online_res.get("obj", []) or []
+    except Exception as e:
+        logging.error(f"Error getting online list in cb_spectre_clients: {e}")
+
+    norm_tab = tab if tab in ("all", "online", "blocked") else "all"
+    online_set = {str(x) for x in online_list}
+
+    if norm_tab == "online":
+        filtered_clients = [
+            c for c in clients
+            if ((c.get("client") if isinstance(c, dict) and isinstance(c.get("client"), dict) else c).get("enable") == 1)
+            and ((c.get("client") if isinstance(c, dict) and isinstance(c.get("client"), dict) else c).get("email", "unknown") in online_set)
+        ]
+    elif norm_tab == "blocked":
+        filtered_clients = [
+            c for c in clients
+            if ((c.get("client") if isinstance(c, dict) and isinstance(c.get("client"), dict) else c).get("enable") != 1)
+        ]
+    else:
+        filtered_clients = clients
+
+    total_filtered = len(filtered_clients)
+    total_pages = max(1, (total_filtered + _SPECTRE_CLIENTS_PAGE_SIZE - 1) // _SPECTRE_CLIENTS_PAGE_SIZE)
+    cur_page = max(0, min(total_pages - 1, int(page)))
+
+    back_to_list_cb = _encode_client_list_cb(panel_key, norm_tab, cur_page)
+    rich_msg = build_spectre_clients_rich_message(
+        panel_key,
+        panel.name,
+        clients,
+        online_list,
+        tab=norm_tab,
+        page=cur_page,
+        page_size=_SPECTRE_CLIENTS_PAGE_SIZE,
+        make_view_cb=lambda email: _encode_client_view_cb(panel_key, email, back_cb=back_to_list_cb if (norm_tab != "all" or cur_page > 0) else None),
+        make_page_cb=lambda t, p: _encode_client_list_cb(panel_key, t, p),
+    )
+
+    offset = cur_page * _SPECTRE_CLIENTS_PAGE_SIZE
+    page_clients = filtered_clients[offset:offset + _SPECTRE_CLIENTS_PAGE_SIZE]
+    buttons = []
+    for c in page_clients:
+        client_info = c.get("client") if isinstance(c, dict) and isinstance(c.get("client"), dict) else c
+        email = client_info.get("email", "unknown")
+        if client_info.get("enable") != 1:
+            status_icon = "🔴"
+            status_emoji_key = "red"
+        elif email in online_set:
+            status_icon = "🟢"
+            status_emoji_key = "green"
+        else:
+            status_icon = "⚪"
+            status_emoji_key = None
+
+        buttons.append([build_inline_button(
+            f"{status_icon} {email}",
+            callback_data=_encode_client_view_cb(panel_key, email),
+            emoji_key=status_emoji_key,
+        )])
+
+    nav_row = build_inline_pagination_row(
+        cur_page,
+        total_pages,
+        lambda p: _encode_client_list_cb(panel_key, norm_tab, p),
+        page_label=f"{cur_page + 1}/{total_pages}",
+        prev_label=get_spectre_text("nav_back"),
+        next_label=get_spectre_text("nav_forward"),
+    )
+    if nav_row:
+        buttons.append(nav_row)
+    buttons.append([build_inline_button(get_spectre_text("back_to_menu_btn"), callback_data=_encode_panel_menu_cb(panel_key))])
+
+    fallback_kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+    fallback_text = get_spectre_text("clients_list_title", name=panel.name, total_clients=len(clients))
+    await _deliver_rich_edit_or_fallback(callback.message, rich_msg, fallback_text, fallback_kb)
+    await safe_callback_answer(callback)
+
+
 @router.callback_query(F.data.startswith("spectre_clients:"))
 async def cb_spectre_clients(callback: CallbackQuery):
     raw = callback.data.removeprefix("spectre_clients:")
@@ -393,121 +723,67 @@ async def cb_spectre_clients(callback: CallbackQuery):
     else:
         panel_key = raw
         page = 0
-        
-    panel = spectre_manager.get_panel(panel_key)
-    if not panel:
+    await _render_spectre_clients_screen(callback, panel_key, tab="all", page=page)
+
+
+@router.callback_query(F.data.startswith("scl:"))
+async def cb_spectre_clients_filtered(callback: CallbackQuery):
+    raw = callback.data.removeprefix("scl:")
+    parts = raw.split(":", 2)
+    if len(parts) != 3:
+        await safe_callback_answer(callback, get_spectre_text("data_format_err"), show_alert=True)
+        return
+    tab_code, page_str, panel_key = parts
+    tab_map = {"a": "all", "o": "online", "b": "blocked"}
+    tab = tab_map.get(tab_code, "all")
+    try:
+        page = int(page_str)
+    except ValueError:
+        page = 0
+    await _render_spectre_clients_screen(callback, panel_key, tab=tab, page=page)
+
+
+@router.callback_query(F.data.startswith("sclt:"))
+async def cb_spectre_clients_tokenized(callback: CallbackQuery):
+    raw = callback.data.removeprefix("sclt:")
+    parts = raw.split(":", 1)
+    tok = parts[0]
+    try:
+        page = int(parts[1]) if len(parts) > 1 else 0
+    except ValueError:
+        page = 0
+    entry = _CLIENT_LIST_TOKENS.get(tok)
+    if not entry:
         await safe_callback_answer(callback, get_spectre_text("panel_not_found"), show_alert=True)
         return
-        
-    await safe_edit_text(callback.message, get_spectre_text("loading_clients", name=panel.name))
-    
-    success, res = await panel.request("GET", "/api/security/search-client", params={"key": ""})
-    if not success or not res.get("success"):
-        await safe_edit_text(
-            callback.message,
-            get_spectre_text("load_clients_err", name=panel.name),
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [build_inline_button(get_spectre_text("back_btn"), callback_data=f"spectre_menu:{panel_key}")]
-            ]),
-        )
-        await safe_callback_answer(callback)
-        return
-        
-    clients = res.get("clients", [])
-    if not clients:
-        await safe_edit_text(
-            callback.message,
-            get_spectre_text("clients_list_empty", name=panel.name),
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [build_inline_button(get_spectre_text("back_btn"), callback_data=f"spectre_menu:{panel_key}")]
-            ]),
-        )
-        await safe_callback_answer(callback)
-        return
-        
-    # Сортируем клиентов по email для удобства
-    clients = sorted(clients, key=lambda x: (x.get("client", {}).get("email") if isinstance(x, dict) and "client" in x else x.get("email", "")).lower())
-    
-    PAGE_SIZE = 8
-    total_clients = len(clients)
-    total_pages = (total_clients + PAGE_SIZE - 1) // PAGE_SIZE
-    
-    if page < 0:
-        page = 0
-    if page >= total_pages:
-        page = total_pages - 1
-        
-    offset = page * PAGE_SIZE
-    page_clients = clients[offset:offset + PAGE_SIZE]
-    
-    # Запрашиваем список онлайн-клиентов для отображения статусов
-    online_list = []
-    try:
-        success_online, online_res = await panel.request("POST", "/panel/api/clients/onlines")
-        if success_online and online_res.get("success"):
-            online_list = online_res.get("obj", [])
-    except Exception as e:
-        logging.error(f"Error getting online list in cb_spectre_clients: {e}")
-    
-    buttons = []
-    for c in page_clients:
-        client_info = c.get("client") if isinstance(c, dict) and "client" in c else c
-        email = client_info.get("email", "unknown")
-        
-        # Определяем статус-иконку для кнопки
-        if client_info.get("enable") != 1:
-            status_icon = "🔴"
-            status_emoji_key = "red"
-        elif email in online_list:
-            status_icon = "🟢"
-            status_emoji_key = "green"
-        else:
-            status_icon = "⚪"
-            status_emoji_key = None
+    panel_key, tab = entry
+    await _render_spectre_clients_screen(callback, panel_key, tab=tab, page=page)
 
-        buttons.append([build_inline_button(
-            f"{status_icon} {email}",
-            callback_data=f"spectre_client_view:{panel_key}:{email}",
-            emoji_key=status_emoji_key,
-        )])
 
-    nav_row = build_inline_pagination_row(
-        page,
-        total_pages,
-        lambda p: f"spectre_clients:{panel_key}:{p}",
-        page_label=f"{page + 1}/{total_pages}",
-        prev_label=get_spectre_text("nav_back"),
-        next_label=get_spectre_text("nav_forward"),
-    )
-    if nav_row:
-        buttons.append(nav_row)
-    buttons.append([build_inline_button(get_spectre_text("back_to_menu_btn"), callback_data=f"spectre_menu:{panel_key}")])
-    
-    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-    await safe_edit_text(
-        callback.message,
-        get_spectre_text("clients_list_title", name=panel.name, total_clients=total_clients),
-        reply_markup=kb,
-    )
-    await safe_callback_answer(callback)
-
-async def render_spectre_client_view(chat_id: int, message_id: int, panel_key: str, email: str) -> tuple[bool, str | None]:
+async def render_spectre_client_view(
+    chat_id: int,
+    message_id: int,
+    panel_key: str,
+    email: str,
+    *,
+    back_cb: Optional[str] = None,
+) -> tuple[bool, str | None]:
     """Отрисовывает карточку клиента Spectre без мутации CallbackQuery."""
     panel = spectre_manager.get_panel(panel_key)
     if not panel:
         return False, get_spectre_text("panel_not_found")
 
+    clients_back = back_cb or _encode_client_list_cb(panel_key, "all", 0)
     success, res = await panel.request("GET", "/api/security/search-client", params={"key": email})
     if not success or not isinstance(res, dict) or not res.get("success") or not res.get("clients"):
-        from core.sender import edit_rich_message
-        await edit_rich_message(
+        await _sender.edit_rich_message(
             chat_id=chat_id,
             message_id=message_id,
             text=get_spectre_text("client_not_found_err", email=html.escape(email)),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [build_inline_button(get_spectre_text("back_to_list_btn"), callback_data=f"spectre_clients:{panel_key}:0")]
-            ])
+                [build_inline_button(get_spectre_text("back_to_list_btn"), callback_data=clients_back)]
+            ]),
         )
         return True, None
 
@@ -524,38 +800,73 @@ async def render_spectre_client_view(chat_id: int, message_id: int, panel_key: s
     except Exception as e:
         logging.error(f"Error checking online status for {email}: {e}")
 
+    act_name = "ban" if c.get("enable") == 1 else "unban"
+    action_cb = _encode_client_act_cb(panel_key, email, act_name)
     if c.get("enable") == 1:
         action_btn = build_inline_button(
             get_spectre_text("btn_ban_client"),
-            callback_data=f"spectre_client_act:{panel_key}:{email}:ban",
+            callback_data=action_cb,
             style="danger",
         )
     else:
         action_btn = build_inline_button(
             get_spectre_text("btn_unban_client"),
-            callback_data=f"spectre_client_act:{panel_key}:{email}:unban",
+            callback_data=action_cb,
             emoji_key="green",
             style="success",
         )
 
-    msg = get_spectre_client_profile_card(panel.name, email, c, is_online=is_online)
-
     from handlers.history import _encode_history_cb
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [build_inline_button(get_spectre_text("btn_conn_history"), callback_data=_encode_history_cb(email, 0), emoji_key="chart", style="primary")],
-        [action_btn],
-        [build_inline_button(get_spectre_text("back_to_list_btn"), callback_data=f"spectre_clients:{panel_key}:0")],
-    ])
+    history_cb = _encode_history_cb(email, 0)
+    refresh_cb = _encode_client_view_cb(panel_key, email)
 
-    from core.sender import edit_rich_message
-    await edit_rich_message(
+    rich_msg = build_spectre_client_profile_rich_message(
+        panel_key,
+        panel.name,
+        email,
+        c,
+        is_online=is_online,
+        history_cb=history_cb,
+        action_cb=action_cb,
+        back_cb=clients_back,
+        refresh_cb=refresh_cb,
+    )
+    if rich_msg is not None:
+        try:
+            await _sender.edit_rich_message(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=rich_msg,
+            )
+            return True, None
+        except Exception as e:
+            logging.warning("spectre_rich_client_view_fallback: %s", e)
+
+    msg = get_spectre_client_profile_card(panel.name, email, c, is_online=is_online)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [build_inline_button(get_spectre_text("btn_conn_history"), callback_data=history_cb, emoji_key="chart", style="primary")],
+        [action_btn],
+        [build_inline_button(get_spectre_text("back_to_list_btn"), callback_data=clients_back)],
+    ])
+    await _sender.edit_rich_message(
         chat_id=chat_id,
         message_id=message_id,
         text=msg,
         parse_mode="HTML",
-        reply_markup=kb
+        reply_markup=kb,
     )
     return True, None
+
+
+@router.callback_query(F.data.startswith("scv:"))
+async def cb_spectre_client_view_token(callback: CallbackQuery):
+    tok = callback.data.split(":", 1)[1]
+    entry = _CLIENT_VIEW_TOKENS.get(tok)
+    if not entry:
+        await safe_callback_answer(callback, get_spectre_text("panel_not_found"), show_alert=True)
+        return
+    panel_key, email, back_cb = entry
+    await cb_spectre_client_view(callback, panel_key=panel_key, email=email, back_cb=back_cb)
 
 
 @router.callback_query(F.data.startswith("spectre_client_view:"))
@@ -564,6 +875,7 @@ async def cb_spectre_client_view(
     panel_key: Optional[str] = None,
     email: Optional[str] = None,
     answer_callback: bool = True,
+    back_cb: Optional[str] = None,
 ):
     if panel_key is None or email is None:
         raw = callback.data.removeprefix("spectre_client_view:")
@@ -579,6 +891,7 @@ async def cb_spectre_client_view(
         callback.message.message_id,
         panel_key,
         email,
+        back_cb=back_cb,
     )
     if answer_callback:
         if not ok and err_msg:
@@ -587,20 +900,7 @@ async def cb_spectre_client_view(
             await safe_callback_answer(callback)
 
 
-@router.callback_query(F.data.startswith("spectre_client_act:"))
-async def cb_spectre_client_act(callback: CallbackQuery):
-    raw = callback.data.removeprefix("spectre_client_act:")
-    if ":" not in raw:
-        await safe_callback_answer(callback, get_spectre_text("data_format_err"), show_alert=True)
-        return
-    rest, action = raw.rsplit(":", 1)
-    panel_key, email = spectre_manager.find_panel_by_prefix(rest)
-    if not panel_key:
-        if ":" in rest:
-            panel_key, email = rest.rsplit(":", 1)
-        else:
-            panel_key, email = rest, ""
-
+async def _execute_client_action(callback: CallbackQuery, panel_key: str, email: str, action: str) -> None:
     panel = spectre_manager.get_panel(panel_key)
     if not panel:
         await safe_callback_answer(callback, get_spectre_text("panel_not_found"), show_alert=True)
@@ -621,5 +921,32 @@ async def cb_spectre_client_act(callback: CallbackQuery):
     else:
         await safe_callback_answer(callback, get_spectre_text("act_failed_alert", desc=desc), show_alert=True)
 
-    # Обновляем карточку клиента без мутации callback.data и без второго callback.answer()
     await cb_spectre_client_view(callback, panel_key=panel_key, email=email, answer_callback=False)
+
+
+@router.callback_query(F.data.startswith("sca:"))
+async def cb_spectre_client_act_token(callback: CallbackQuery):
+    tok = callback.data.split(":", 1)[1]
+    entry = _CLIENT_ACT_TOKENS.get(tok)
+    if not entry:
+        await safe_callback_answer(callback, get_spectre_text("data_format_err"), show_alert=True)
+        return
+    panel_key, email, action = entry
+    await _execute_client_action(callback, panel_key, email, action)
+
+
+@router.callback_query(F.data.startswith("spectre_client_act:"))
+async def cb_spectre_client_act(callback: CallbackQuery):
+    raw = callback.data.removeprefix("spectre_client_act:")
+    if ":" not in raw:
+        await safe_callback_answer(callback, get_spectre_text("data_format_err"), show_alert=True)
+        return
+    rest, action = raw.rsplit(":", 1)
+    panel_key, email = spectre_manager.find_panel_by_prefix(rest)
+    if not panel_key:
+        if ":" in rest:
+            panel_key, email = rest.rsplit(":", 1)
+        else:
+            panel_key, email = rest, ""
+
+    await _execute_client_action(callback, panel_key, email, action)
