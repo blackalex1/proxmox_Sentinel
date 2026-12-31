@@ -2,7 +2,8 @@ import asyncio
 import inspect
 import json
 import logging
-from typing import Dict, List, Optional, Tuple
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.config import settings
 from core.messages.spectre import get_spectre_action_result_line, get_spectre_text
@@ -10,6 +11,73 @@ from core.task_registry import spawn_background_task
 from .client import SpectrePanelInstance, probe_panel_url, normalize_url, parse_env_content
 
 logger = logging.getLogger(__name__)
+
+_LOG_TAIL_LINES = "500"
+_LXC_LOG_PROBE_TTL_SEC = 120.0
+_CLASH_SNAPSHOT_TTL_SEC = 2.0
+_CLASH_UNAVAILABLE_COOLDOWN_SEC = 60.0
+_CLIENT_LOOKUP_HIT_TTL_SEC = 5.0
+_CLIENT_LOOKUP_MISS_TTL_SEC = 8.0
+_UNIT_CHECK_OK_COOLDOWN_SEC = 5.0
+_UNIT_CHECK_FAIL_COOLDOWN_SEC = 60.0
+_MAX_LOOKUP_CACHE_ENTRIES = 256
+_DOCKER_PANEL_CONTAINERS = ("sentinel-panel", "spectre-panel", "panel")
+
+_LXC_LOG_PROBE_SCRIPT = (
+    'echo "__SENTINEL_PROBE_V1__"\n'
+    'd=""\n'
+    'if command -v docker >/dev/null 2>&1; then\n'
+    '  for c in sentinel-panel spectre-panel panel; do\n'
+    '    if docker inspect -f "{{.State.Running}}" "$c" 2>/dev/null | grep -q "^true$"; then\n'
+    '      d="$c"\n'
+    '      printf "D:%s\\n" "$c"\n'
+    '      break\n'
+    '    fi\n'
+    '  done\n'
+    'fi\n'
+    'for p in "$@"; do\n'
+    '  [ -s "$p" ] && printf "H:%s\\n" "$p"\n'
+    'done\n'
+    'if [ -n "$d" ]; then\n'
+    '  docker exec "$d" sh -c \'for p in "$@"; do [ -s "$p" ] && printf "F:%s\\n" "$p"; done\' _ "$@" 2>/dev/null\n'
+    'fi\n'
+    'if command -v journalctl >/dev/null 2>&1; then\n'
+    '  for u in xray hysteria sing-box; do\n'
+    '    if [ -n "$(journalctl -u "$u" -n 1 --since "10 minutes ago" --no-pager -q 2>/dev/null)" ]; then\n'
+    '      printf "U:%s\\n" "$u"\n'
+    '    fi\n'
+    '  done\n'
+    'fi\n'
+    'true\n'
+)
+
+
+def _infer_service_unit(log_path: str) -> Optional[str]:
+    """Infers systemd unit name from a candidate proxy log path."""
+    low = log_path.lower()
+    if "xray" in low:
+        return "xray"
+    if "hysteria" in low:
+        return "hysteria"
+    if "sing" in low:
+        return "sing-box"
+    return None
+
+
+def _build_candidate_log_paths(panel: SpectrePanelInstance) -> Tuple[List[str], List[str]]:
+    """Builds deduplicated Hysteria and Xray/Sing-box candidate log paths for a panel."""
+    hysteria_paths = ["/var/log/hysteria.log", "/app/bin/hysteria.log"]
+    xray_paths = ["/var/log/xray/access.log", "/var/log/xray/error.log", "/app/bin/xray.log", "/app/bin/singbox.log"]
+    if panel.env_path:
+        base_dir = panel.env_path.replace("/config/.env", "").rstrip("/")
+        hysteria_paths.extend([f"{base_dir}/bin/hysteria.log", f"{base_dir}/hysteria.log"])
+        xray_paths.extend([
+            f"{base_dir}/bin/xray.log",
+            f"{base_dir}/bin/singbox.log",
+            f"{base_dir}/xray.log",
+            f"{base_dir}/singbox.log",
+        ])
+    return list(dict.fromkeys(hysteria_paths)), list(dict.fromkeys(xray_paths))
 
 
 async def _discover_panel_config(run_cmd, candidate_paths: List[str], ip: Optional[str] = None) -> Optional[Tuple[dict, str]]:
@@ -544,9 +612,12 @@ class SpectreClientManager:
                 for p_key, candidate in new_panels.items():
                     existing = self._panels.get(p_key)
                     if existing is not None and self._can_reuse_panel(existing, candidate):
+                        env_changed = existing.env_path != candidate.env_path
                         existing.name = candidate.name
                         existing.secret_path = candidate.secret_path
                         existing.env_path = candidate.env_path
+                        if env_changed and isinstance(getattr(existing, "__dict__", {}).get("_runtime_cache"), dict):
+                            existing._runtime_cache.pop("lxc_probe", None)
                         merged_panels[p_key] = existing
                         reused_ids.add(id(existing))
                     else:
@@ -584,114 +655,246 @@ class SpectreClientManager:
 
     # --- Высокоуровневые API для взаимодействия с панелями ---
 
+    @staticmethod
+    def _get_panel_cache(panel: Any) -> Dict[str, Any]:
+        """Returns a per-panel mutable dict for runtime capability and lookup caching."""
+        inst_dict = getattr(panel, "__dict__", None)
+        if isinstance(inst_dict, dict):
+            cache = inst_dict.get("_runtime_cache")
+            if isinstance(cache, dict):
+                return cache
+            cache = {}
+            inst_dict["_runtime_cache"] = cache
+            return cache
+        return {}
+
+    @staticmethod
+    def _can_query_unit(cache: Dict[str, Any], service_unit: str, now: float) -> bool:
+        unit_cooldowns = cache.get("unit_cooldowns")
+        if not isinstance(unit_cooldowns, dict):
+            return True
+        return now >= float(unit_cooldowns.get(service_unit, 0.0))
+
+    @staticmethod
+    def _mark_unit_checked(cache: Dict[str, Any], service_unit: str, now: float, *, had_output: bool) -> None:
+        unit_cooldowns = cache.setdefault("unit_cooldowns", {})
+        ttl = _UNIT_CHECK_OK_COOLDOWN_SEC if had_output else _UNIT_CHECK_FAIL_COOLDOWN_SEC
+        unit_cooldowns[service_unit] = now + ttl
+
+    @staticmethod
+    def _should_read_probed_path(probe: Optional[Dict[str, Any]], path: str, checked_units: set[str]) -> bool:
+        if probe is None:
+            return True
+        if path in probe["host_files"] or path in probe["docker_files"]:
+            return True
+        unit = _infer_service_unit(path)
+        if unit and unit in probe["units"] and unit not in checked_units:
+            checked_units.add(unit)
+            return True
+        return False
+
+    async def _probe_lxc_log_sources(self, panel: SpectrePanelInstance, candidate_paths: List[str]) -> Optional[Dict[str, Any]]:
+        """Discovers existing container name, log files, and systemd units on an LXC in a single command."""
+        if panel.source_type != 'lxc':
+            return None
+        cache = self._get_panel_cache(panel)
+        now = time.monotonic()
+        cached_probe = cache.get("lxc_probe")
+        if (
+            isinstance(cached_probe, dict)
+            and (now - float(cached_probe.get("ts", 0.0))) < _LXC_LOG_PROBE_TTL_SEC
+            and set(candidate_paths).issubset(cached_probe.get("paths", set()))
+        ):
+            return cached_probe
+
+        try:
+            provider = self._resolve_lxc_provider(panel.pve_host_id)
+            ok, stdout = await self._run_lxc_provider_cmd(
+                provider,
+                str(panel.identifier),
+                ["sh", "-c", _LXC_LOG_PROBE_SCRIPT, "_", *candidate_paths],
+                timeout=10.0,
+            )
+        except Exception as e:
+            logging.debug(f"LXC log probe failed for {panel.name}: {e}")
+            return None
+
+        if not ok or not stdout or "__SENTINEL_PROBE_V1__" not in stdout:
+            return None
+
+        docker_container: Optional[str] = None
+        host_files: set[str] = set()
+        docker_files: set[str] = set()
+        units: set[str] = set()
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if line.startswith("D:") and len(line) > 2:
+                docker_container = line[2:]
+            elif line.startswith("H:") and len(line) > 2:
+                host_files.add(line[2:])
+            elif line.startswith("F:") and len(line) > 2:
+                docker_files.add(line[2:])
+            elif line.startswith("U:") and len(line) > 2:
+                units.add(line[2:])
+
+        probe = {
+            "ts": now,
+            "paths": set(candidate_paths),
+            "docker_container": docker_container,
+            "host_files": host_files,
+            "docker_files": docker_files,
+            "units": units,
+        }
+        cache["lxc_probe"] = probe
+        if docker_container:
+            cache["docker_container"] = docker_container
+        return probe
+
+    async def _read_lxc_journalctl(self, provider: Any, panel: SpectrePanelInstance, cache: Dict[str, Any], service_unit: str, now: float) -> List[str]:
+        if not self._can_query_unit(cache, service_unit, now):
+            return []
+        try:
+            ok, stdout = await self._run_lxc_provider_cmd(
+                provider,
+                str(panel.identifier),
+                ["journalctl", "-u", service_unit, "-n", _LOG_TAIL_LINES, "--no-pager"],
+                timeout=15.0,
+            )
+            lines = stdout.splitlines() if (ok and stdout) else []
+            self._mark_unit_checked(cache, service_unit, now, had_output=bool(lines))
+            return lines
+        except Exception as e:
+            self._mark_unit_checked(cache, service_unit, now, had_output=False)
+            logging.debug(f"Journalctl failed for LXC {panel.name} ({service_unit}): {e}")
+            return []
+
     async def _read_log_lines(self, panel: SpectrePanelInstance, log_path: str) -> List[str]:
-        lines = []
+        lines: List[str] = []
+        cache = self._get_panel_cache(panel)
+        now = time.monotonic()
+
         if panel.source_type == 'lxc':
             provider = self._resolve_lxc_provider(panel.pve_host_id)
+            probe = cache.get("lxc_probe")
+            probe_valid = (
+                isinstance(probe, dict)
+                and (now - float(probe.get("ts", 0.0))) < _LXC_LOG_PROBE_TTL_SEC
+                and log_path in probe.get("paths", set())
+            )
+            if probe_valid:
+                if log_path in probe["host_files"]:
+                    try:
+                        ok, stdout = await self._run_lxc_provider_cmd(
+                            provider, str(panel.identifier), ["tail", "-n", _LOG_TAIL_LINES, log_path], timeout=15.0
+                        )
+                        if ok and stdout:
+                            return stdout.splitlines()
+                    except Exception as e:
+                        logging.error(f"Failed to read LXC log {log_path} for {panel.name}: {e}")
+                if log_path in probe["docker_files"] and probe.get("docker_container"):
+                    try:
+                        ok, stdout = await self._run_lxc_provider_cmd(
+                            provider,
+                            str(panel.identifier),
+                            ["docker", "exec", probe["docker_container"], "tail", "-n", _LOG_TAIL_LINES, log_path],
+                            timeout=15.0,
+                        )
+                        if ok and stdout:
+                            return stdout.splitlines()
+                    except Exception as e:
+                        logging.debug(f"Docker exec ({probe['docker_container']}) failed for LXC {panel.name}: {e}")
+                service_unit = _infer_service_unit(log_path)
+                if service_unit and service_unit in probe["units"]:
+                    return await self._read_lxc_journalctl(provider, panel, cache, service_unit, now)
+                return []
+
             try:
-                ok, stdout = await self._run_lxc_provider_cmd(provider, str(panel.identifier), ["tail", "-n", "5000", log_path], timeout=15.0)
+                ok, stdout = await self._run_lxc_provider_cmd(
+                    provider, str(panel.identifier), ["tail", "-n", _LOG_TAIL_LINES, log_path], timeout=15.0
+                )
                 if ok and stdout:
                     lines = stdout.splitlines()
             except Exception as e:
                 logging.error(f"Failed to read LXC log {log_path} for {panel.name}: {e}")
 
-            # Docker exec inside panel container on LXC (sentinel-panel / spectre-panel / panel)
+            # Docker exec inside panel container on LXC (cached container or fallback probe list)
             if not lines:
-                for container_name in ("sentinel-panel", "spectre-panel", "panel"):
+                known_container = cache.get("docker_container")
+                containers = (known_container,) if known_container else _DOCKER_PANEL_CONTAINERS
+                for container_name in containers:
                     try:
                         ok, stdout = await self._run_lxc_provider_cmd(
                             provider,
                             str(panel.identifier),
-                            ["docker", "exec", container_name, "tail", "-n", "5000", log_path],
+                            ["docker", "exec", container_name, "tail", "-n", _LOG_TAIL_LINES, log_path],
                             timeout=15.0,
                         )
                         if ok and stdout:
+                            cache["docker_container"] = container_name
                             lines = stdout.splitlines()
                             break
                     except Exception as e:
                         logging.debug(f"Docker exec ({container_name}) failed for LXC {panel.name}: {e}")
 
-            # journalctl for systemd services
+            # journalctl for systemd services (deduplicated per unit via cooldown)
             if not lines:
-                service_unit = "xray" if "xray" in log_path.lower() else ("hysteria" if "hysteria" in log_path.lower() else "sing-box" if "sing" in log_path.lower() else None)
+                service_unit = _infer_service_unit(log_path)
                 if service_unit:
-                    try:
-                        ok, stdout = await self._run_lxc_provider_cmd(provider, str(panel.identifier), ["journalctl", "-u", service_unit, "-n", "5000", "--no-pager"], timeout=15.0)
-                        if ok and stdout:
-                            lines = stdout.splitlines()
-                    except Exception as e:
-                        logging.debug(f"Journalctl failed for LXC {panel.name} ({service_unit}): {e}")
+                    lines = await self._read_lxc_journalctl(provider, panel, cache, service_unit, now)
 
         elif panel.source_type == 'vps':
             server = settings.find_remote_server(panel.identifier)
             if server:
                 try:
                     ssh_runner = self._get_ssh_runner()
-                    success, stdout, _ = await ssh_runner(server, ["tail", "-n", "5000", log_path])
+                    success, stdout, _ = await ssh_runner(server, ["tail", "-n", _LOG_TAIL_LINES, log_path])
                     if success and stdout:
                         lines = stdout.splitlines()
                     else:
-                        d_success, d_stdout, _ = await ssh_runner(server, [f"docker exec sentinel-panel tail -n 5000 {log_path} 2>/dev/null || docker exec spectre-panel tail -n 5000 {log_path}"])
+                        d_success, d_stdout, _ = await ssh_runner(
+                            server,
+                            [
+                                f"docker exec sentinel-panel tail -n {_LOG_TAIL_LINES} {log_path} 2>/dev/null "
+                                f"|| docker exec spectre-panel tail -n {_LOG_TAIL_LINES} {log_path}"
+                            ],
+                        )
                         if d_success and d_stdout:
                             lines = d_stdout.splitlines()
                         else:
-                            service_unit = "hysteria" if "hysteria" in log_path.lower() else ("xray" if "xray" in log_path.lower() else None)
-                            if service_unit:
-                                j_success, j_stdout, _ = await ssh_runner(server, [f"journalctl -u {service_unit} -n 5000 --no-pager"])
-                                if j_success and j_stdout:
-                                    lines = j_stdout.splitlines()
+                            service_unit = _infer_service_unit(log_path)
+                            if service_unit and self._can_query_unit(cache, service_unit, now):
+                                j_success, j_stdout, _ = await ssh_runner(
+                                    server, [f"journalctl -u {service_unit} -n {_LOG_TAIL_LINES} --no-pager"]
+                                )
+                                lines = j_stdout.splitlines() if (j_success and j_stdout) else []
+                                self._mark_unit_checked(cache, service_unit, now, had_output=bool(lines))
                 except Exception as e:
                     logging.error(f"Failed to read remote VPS log {log_path} for {panel.name}: {e}")
         return lines
 
-    async def _get_client_from_panel_logs(self, panel: SpectrePanelInstance, client_ip: Optional[str], dst_ip: Optional[str], port: int) -> Optional[Tuple[str, str, Optional[str], Optional[str]]]:
-        # 0. Сначала опрашиваем сам быстрый API панели
-        try:
-            success, res_api = await panel.request("GET", "/api/security/client-by-connection", params={"client_ip": client_ip or "", "dst_ip": dst_ip or "", "port": port})
-            if success and isinstance(res_api, dict) and res_api.get("success") and res_api.get("email"):
-                email = res_api.get("email")
-                source = res_api.get("source", "proxy")
-                real_client_ip = res_api.get("client_ip", client_ip)
-                return email, source, real_client_ip, source
-        except Exception as e:
-            logging.debug(f"API client-by-connection fallback for {panel.name}: {e}")
-            
-        from .log_parser import find_email_in_hysteria_log, find_client_ip_for_email_in_hysteria_log, find_email_and_ip_in_xray_log
-        
-        # 1. Hysteria logs search
-        hysteria_paths = ["/var/log/hysteria.log", "/app/bin/hysteria.log"]
-        if panel.env_path:
-            base_dir = panel.env_path.replace("/config/.env", "")
-            hysteria_paths.append(f"{base_dir}/bin/hysteria.log")
-            hysteria_paths.append(f"{base_dir}/hysteria.log")
-            
-        for path in hysteria_paths:
-            lines = await self._read_log_lines(panel, path)
-            if lines:
-                email = find_email_in_hysteria_log(lines, dst_ip, port, max_age_sec=45)
-                if email:
-                    real_client_ip = find_client_ip_for_email_in_hysteria_log(lines, email, max_age_sec=45)
-                    return email, "hysteria", real_client_ip, "Hysteria2"
-                    
-        # 2. Xray / Singbox logs search
-        xray_paths = ["/var/log/xray/access.log", "/var/log/xray/error.log", "/app/bin/xray.log", "/app/bin/singbox.log"]
-        if panel.env_path:
-            base_dir = panel.env_path.replace("/config/.env", "")
-            xray_paths.append(f"{base_dir}/bin/xray.log")
-            xray_paths.append(f"{base_dir}/bin/singbox.log")
-            xray_paths.append(f"{base_dir}/xray.log")
-            xray_paths.append(f"{base_dir}/singbox.log")
-            
-        for path in xray_paths:
-            lines = await self._read_log_lines(panel, path)
-            if lines:
-                res = find_email_and_ip_in_xray_log(lines, client_ip, dst_ip, port, max_age_sec=45)
-                if res:
-                    email, ip, inbound_tag = res
-                    return email, "xray", ip, inbound_tag
-                    
-        # 3. Clash API query (for active / recent sing-box connections, local and remote PVE via SSH)
-        if panel.source_type == 'lxc':
+    async def _query_clash_api_client(
+        self,
+        panel: SpectrePanelInstance,
+        client_ip: Optional[str],
+        dst_ip: Optional[str],
+        port: int,
+        *,
+        use_cache: bool = True,
+    ) -> Optional[Tuple[str, str, Optional[str], Optional[str]]]:
+        """Queries Sing-box Clash API (127.0.0.1:9090/connections) inside an LXC panel."""
+        if panel.source_type != 'lxc':
+            return None
+        cache = self._get_panel_cache(panel)
+        now = time.monotonic()
+        if use_cache and now < float(cache.get("clash_unavailable_until", 0.0)):
+            return None
+
+        clash_data: Optional[Dict[str, Any]] = None
+        snap = cache.get("clash_snapshot")
+        if use_cache and isinstance(snap, tuple) and len(snap) == 2 and (now - float(snap[0])) < _CLASH_SNAPSHOT_TTL_SEC:
+            clash_data = snap[1]
+
+        if clash_data is None:
             try:
                 provider = self._resolve_lxc_provider(panel.pve_host_id)
                 ok_clash, stdout_clash = await self._run_lxc_provider_cmd(
@@ -700,46 +903,152 @@ class SpectreClientManager:
                     ["curl", "-s", "--max-time", "1", "http://127.0.0.1:9090/connections"],
                     timeout=5.0,
                 )
-                if ok_clash and stdout_clash:
-                    clash_data = json.loads(stdout_clash)
-                    if isinstance(clash_data, dict):
-                        conns = clash_data.get("connections") or []
-                        domain_candidates = []
-                        for conn in conns:
-                            if not isinstance(conn, dict):
-                                continue
-                            meta = conn.get("metadata", {}) or {}
-                            c_dpt = meta.get("destinationPort")
-                            if str(c_dpt) != str(port):
-                                continue
-                            meta_ip = str(meta.get("destinationIP") or "").strip()
-                            meta_host = str(meta.get("host") or "").strip()
-                            user = meta.get("inboundUser") or meta.get("user") or conn.get("user")
-                            if not user:
-                                continue
-                            if not dst_ip or meta_ip == dst_ip or meta_host == dst_ip:
-                                return user, "singbox", meta.get("sourceIP", client_ip), meta.get("inboundTag", "sing-box")
-                            if meta_host and "." in meta_host:
-                                domain_candidates.append((meta_host, user, meta.get("sourceIP", client_ip), meta.get("inboundTag", "sing-box")))
-                        if dst_ip and domain_candidates:
-                            import socket
-                            checked: dict[str, set[str]] = {}
-                            for d_host, d_user, d_src, d_tag in domain_candidates[:16]:
-                                key = d_host.lower()
-                                if key not in checked:
-                                    try:
-                                        infos = await asyncio.to_thread(socket.getaddrinfo, d_host, None)
-                                        checked[key] = {info[4][0] for info in infos if info and len(info) > 4}
-                                    except Exception:
-                                        checked[key] = set()
-                                if dst_ip in checked[key]:
-                                    return d_user, "singbox", d_src, d_tag
             except Exception as e:
                 logging.debug(f"Clash API query error for LXC {panel.name}: {e}")
+                return None
 
+            if not ok_clash or not stdout_clash:
+                cache["clash_unavailable_until"] = now + _CLASH_UNAVAILABLE_COOLDOWN_SEC
+                return None
+
+            try:
+                parsed = json.loads(stdout_clash)
+            except Exception as e:
+                logging.debug(f"Clash API JSON parse error for LXC {panel.name}: {e}")
+                cache["clash_unavailable_until"] = now + _CLASH_UNAVAILABLE_COOLDOWN_SEC
+                return None
+
+            if not isinstance(parsed, dict):
+                return None
+            clash_data = parsed
+            cache.pop("clash_unavailable_until", None)
+            cache["clash_snapshot"] = (now, clash_data)
+
+        conns = clash_data.get("connections") or []
+        domain_candidates = []
+        for conn in conns:
+            if not isinstance(conn, dict):
+                continue
+            meta = conn.get("metadata", {}) or {}
+            c_dpt = meta.get("destinationPort")
+            if str(c_dpt) != str(port):
+                continue
+            meta_ip = str(meta.get("destinationIP") or "").strip()
+            meta_host = str(meta.get("host") or "").strip()
+            user = meta.get("inboundUser") or meta.get("user") or conn.get("user")
+            if not user:
+                continue
+            if not dst_ip or meta_ip == dst_ip or meta_host == dst_ip:
+                return user, "singbox", meta.get("sourceIP", client_ip), meta.get("inboundTag", "sing-box")
+            if meta_host and "." in meta_host:
+                domain_candidates.append((meta_host, user, meta.get("sourceIP", client_ip), meta.get("inboundTag", "sing-box")))
+        if dst_ip and domain_candidates:
+            import socket
+            checked: dict[str, set[str]] = {}
+            for d_host, d_user, d_src, d_tag in domain_candidates[:16]:
+                key = d_host.lower()
+                if key not in checked:
+                    try:
+                        infos = await asyncio.to_thread(socket.getaddrinfo, d_host, None)
+                        checked[key] = {info[4][0] for info in infos if info and len(info) > 4}
+                    except Exception:
+                        checked[key] = set()
+                if dst_ip in checked[key]:
+                    return d_user, "singbox", d_src, d_tag
         return None
 
-    async def get_client_by_connection(self, client_ip: Optional[str], dst_ip: Optional[str], port: int, source_type: str, source_id: str, strict_target_only: bool = False) -> Optional[Tuple[str, SpectrePanelInstance, str, Optional[str], Optional[str]]]:
+    async def _get_client_from_panel_logs(
+        self,
+        panel: SpectrePanelInstance,
+        client_ip: Optional[str],
+        dst_ip: Optional[str],
+        port: int,
+        *,
+        use_cache: bool = True,
+    ) -> Optional[Tuple[str, str, Optional[str], Optional[str]]]:
+        cache = self._get_panel_cache(panel)
+        lookup_cache: Dict[Tuple[str, str, int], Tuple[float, Optional[Tuple[str, str, Optional[str], Optional[str]]]]] = cache.setdefault("client_lookup", {})
+        lookup_key = (str(client_ip or ""), str(dst_ip or ""), int(port))
+        now = time.monotonic()
+
+        if use_cache:
+            cached_entry = lookup_cache.get(lookup_key)
+            if cached_entry is not None:
+                exp_ts, cached_res = cached_entry
+                if now < exp_ts:
+                    return cached_res
+                lookup_cache.pop(lookup_key, None)
+
+        def _store_lookup(result: Optional[Tuple[str, str, Optional[str], Optional[str]]]) -> Optional[Tuple[str, str, Optional[str], Optional[str]]]:
+            ts_now = time.monotonic()
+            stale_keys = [k for k, (exp, _) in lookup_cache.items() if ts_now >= exp]
+            for k in stale_keys:
+                lookup_cache.pop(k, None)
+            while len(lookup_cache) >= _MAX_LOOKUP_CACHE_ENTRIES:
+                lookup_cache.pop(next(iter(lookup_cache)), None)
+            ttl = _CLIENT_LOOKUP_HIT_TTL_SEC if result is not None else _CLIENT_LOOKUP_MISS_TTL_SEC
+            lookup_cache[lookup_key] = (ts_now + ttl, result)
+            return result
+
+        # 0. Сначала опрашиваем сам быстрый API панели
+        try:
+            success, res_api = await panel.request("GET", "/api/security/client-by-connection", params={"client_ip": client_ip or "", "dst_ip": dst_ip or "", "port": port})
+            if success and isinstance(res_api, dict) and res_api.get("success") and res_api.get("email"):
+                email = res_api.get("email")
+                source = res_api.get("source", "proxy")
+                real_client_ip = res_api.get("client_ip", client_ip)
+                return _store_lookup((email, source, real_client_ip, source))
+        except Exception as e:
+            logging.debug(f"API client-by-connection fallback for {panel.name}: {e}")
+
+        # 1. Быстрый опрос Clash API (активные соединения sing-box на LXC, до перебора файлов/journalctl)
+        if panel.source_type == 'lxc':
+            clash_res = await self._query_clash_api_client(panel, client_ip, dst_ip, port, use_cache=use_cache)
+            if clash_res:
+                return _store_lookup(clash_res)
+
+        from .log_parser import find_email_in_hysteria_log, find_client_ip_for_email_in_hysteria_log, find_email_and_ip_in_xray_log
+
+        hysteria_paths, xray_paths = _build_candidate_log_paths(panel)
+        probe = None
+        if panel.source_type == 'lxc' and "_read_log_lines" not in self.__dict__:
+            probe = await self._probe_lxc_log_sources(panel, hysteria_paths + xray_paths)
+        checked_units: set[str] = set()
+
+        # 2. Hysteria logs search
+        for path in hysteria_paths:
+            if not self._should_read_probed_path(probe, path, checked_units):
+                continue
+            lines = await self._read_log_lines(panel, path)
+            if lines:
+                email = find_email_in_hysteria_log(lines, dst_ip, port, max_age_sec=45)
+                if email:
+                    real_client_ip = find_client_ip_for_email_in_hysteria_log(lines, email, max_age_sec=45)
+                    return _store_lookup((email, "hysteria", real_client_ip, "Hysteria2"))
+
+        # 3. Xray / Singbox logs search
+        for path in xray_paths:
+            if not self._should_read_probed_path(probe, path, checked_units):
+                continue
+            lines = await self._read_log_lines(panel, path)
+            if lines:
+                res = find_email_and_ip_in_xray_log(lines, client_ip, dst_ip, port, max_age_sec=45)
+                if res:
+                    email, ip, inbound_tag = res
+                    return _store_lookup((email, "xray", ip, inbound_tag))
+
+        return _store_lookup(None)
+
+    async def get_client_by_connection(
+        self,
+        client_ip: Optional[str],
+        dst_ip: Optional[str],
+        port: int,
+        source_type: str,
+        source_id: str,
+        strict_target_only: bool = False,
+        use_cache: bool = True,
+    ) -> Optional[Tuple[str, SpectrePanelInstance, str, Optional[str], Optional[str]]]:
         """
         Ищет email клиента, парся логи Xray/Hysteria напрямую на стороне бота.
         Возвращает кортеж (email, panel, source, real_client_ip, inbound_tag) или None.
@@ -761,7 +1070,7 @@ class SpectreClientManager:
 
         # 1. Сначала опрашиваем целевую панель, на которой зафиксировано событие
         if panel:
-            res = await self._get_client_from_panel_logs(panel, client_ip, dst_ip, port)
+            res = await self._get_client_from_panel_logs(panel, client_ip, dst_ip, port, use_cache=use_cache)
             if res:
                 email, source, real_client_ip, inbound_tag = res
                 return email, panel, source, real_client_ip, inbound_tag
@@ -780,7 +1089,7 @@ class SpectreClientManager:
                 )
             ):
                 continue
-            res = await self._get_client_from_panel_logs(p, client_ip, dst_ip, port)
+            res = await self._get_client_from_panel_logs(p, client_ip, dst_ip, port, use_cache=use_cache)
             if res:
                 email, source, real_client_ip, inbound_tag = res
                 return email, p, source, real_client_ip, inbound_tag

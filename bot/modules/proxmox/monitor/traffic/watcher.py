@@ -3,7 +3,7 @@ import logging
 import socket
 import time
 import datetime
-from typing import Any, Dict, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from core.config import settings
@@ -23,6 +23,83 @@ from .parser import _build_classifier_policy, find_kernel_log_path, parse_iptabl
 from .vpn import find_real_vpn_client_ip, find_real_vpn_client_ip_for_host, find_xray_client_email
 from .killer import get_and_kill_local_or_lxc_process
 from .firewall import block_local_ip, cleanup_local_blocks_on_startup
+
+
+_SENSITIVE_PROC_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+_WHITELISTED_PROC_TTL_SEC = 120.0
+_PANEL_MISS_PROC_COOLDOWN_SEC = 30.0
+_MAX_SENSITIVE_PROC_CACHE = 1000
+
+
+def _prune_sensitive_proc_cache(now: float, epoch: int) -> None:
+    """Removes expired or epoch-stale entries from _SENSITIVE_PROC_CACHE."""
+    stale = [
+        k for k, entry in _SENSITIVE_PROC_CACHE.items()
+        if entry.get("epoch") != epoch or (now - float(entry.get("ts", 0.0))) >= _WHITELISTED_PROC_TTL_SEC
+    ]
+    for k in stale:
+        _SENSITIVE_PROC_CACHE.pop(k, None)
+    while len(_SENSITIVE_PROC_CACHE) > _MAX_SENSITIVE_PROC_CACHE:
+        _SENSITIVE_PROC_CACHE.pop(next(iter(_SENSITIVE_PROC_CACHE)), None)
+
+
+async def _resolve_or_kill_sensitive_process(
+    hid: str,
+    vmid: int,
+    spt: int,
+    dpt: int,
+    *,
+    is_panel_container: bool,
+) -> Tuple[Optional[str], Optional[Any]]:
+    """Checks/kills sensitive-port LXC process while caching repeated whitelisted results."""
+    v = int(vmid)
+    now = time.monotonic()
+    epoch = getattr(lxc_alert_throttle, "_clear_epoch", 0)
+    cache_key = (str(hid), v, int(dpt))
+
+    if v > 0:
+        _prune_sensitive_proc_cache(now, epoch)
+        cached = _SENSITIVE_PROC_CACHE.get(cache_key)
+        if cached and cached.get("epoch") == epoch:
+            age = now - float(cached.get("ts", 0.0))
+            if cached.get("killed_pid") == "WHITELISTED" and age < _WHITELISTED_PROC_TTL_SEC:
+                if is_panel_container or int(cached.get("wl_streak", 0)) >= 2:
+                    return cached.get("proc_name"), "WHITELISTED"
+            elif is_panel_container and cached.get("killed_pid") is None and age < _PANEL_MISS_PROC_COOLDOWN_SEC:
+                return cached.get("proc_name"), None
+    else:
+        cached = None
+
+    logging.info("traffic_monitor_attempting_to_destroy_process_for", vmid, spt)
+    proc_name, killed_pid = await get_and_kill_local_or_lxc_process(vmid, spt, host_id=hid)
+    logging.info("traffic_monitor_process_destruction_result_proc_name_killed_pid", proc_name, killed_pid)
+
+    if v > 0:
+        if killed_pid == "WHITELISTED":
+            prev_streak = (
+                int(cached.get("wl_streak", 0))
+                if (cached and cached.get("epoch") == epoch and cached.get("killed_pid") == "WHITELISTED")
+                else 0
+            )
+            _SENSITIVE_PROC_CACHE[cache_key] = {
+                "ts": now,
+                "proc_name": proc_name,
+                "killed_pid": "WHITELISTED",
+                "wl_streak": prev_streak + 1,
+                "epoch": epoch,
+            }
+        elif killed_pid is None and is_panel_container:
+            _SENSITIVE_PROC_CACHE[cache_key] = {
+                "ts": now,
+                "proc_name": proc_name,
+                "killed_pid": None,
+                "wl_streak": 0,
+                "epoch": epoch,
+            }
+        else:
+            _SENSITIVE_PROC_CACHE.pop(cache_key, None)
+
+    return proc_name, killed_pid
 
 
 def _evaluate_pve_throttle(
@@ -356,12 +433,6 @@ async def _handle_classified_traffic_event(client, hid: str, event: dict, risk_l
         logging.info("traffic_monitor_connection_whitelisted_node_or_globally_ignoring", src, dst, dpt, node)
         return
 
-    proc_name, killed_pid = None, None
-    if direction == 'OUT' and settings.is_sensitive_lxc_port(dpt):
-        logging.info("traffic_monitor_attempting_to_destroy_process_for", vmid, spt)
-        proc_name, killed_pid = await get_and_kill_local_or_lxc_process(vmid, spt, host_id=hid)
-        logging.info("traffic_monitor_process_destruction_result_proc_name_killed_pid", proc_name, killed_pid)
-
     trust_cb_ref = proxmox_manager.trusted_cb_ref(hid, vmid)
     host_suffix = f" ({client.display_name})" if (multi and client) else ""
 
@@ -399,16 +470,23 @@ async def _handle_classified_traffic_event(client, hid: str, event: dict, risk_l
             await send_alert_to_admins(storm_alert, parse_mode="HTML", reply_markup=kb)
         return
 
-    # Реальный IP клиента
-    real_client_ip = None
-    xray_client_email = None
-    inbound_tag = None
-    block_details = None
     from core.spectre_client import spectre_manager
     is_panel_container = (
         is_vpn_vmid(vmid, host_id=hid)
         or spectre_manager.get_panel_by_vmid(vmid, host_id=hid) is not None
     )
+
+    proc_name, killed_pid = None, None
+    if direction == 'OUT' and settings.is_sensitive_lxc_port(dpt):
+        proc_name, killed_pid = await _resolve_or_kill_sensitive_process(
+            hid, vmid, spt, dpt, is_panel_container=is_panel_container
+        )
+
+    # Реальный IP клиента
+    real_client_ip = None
+    xray_client_email = None
+    inbound_tag = None
+    block_details = None
     if is_panel_container and direction == 'OUT':
         if not is_local:
             if is_local_host:

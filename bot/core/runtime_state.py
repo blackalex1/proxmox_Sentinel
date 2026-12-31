@@ -13,9 +13,11 @@ class GoSyncedThrottleDict(dict):
     def __init__(self, namespaces: tuple[str, ...], *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._namespaces = tuple(namespaces)
+        self._clear_epoch = 0
 
     def clear(self) -> None:
         super().clear()
+        self._clear_epoch += 1
         try:
             from core import sentinel_core_bridge
             for ns in self._namespaces:

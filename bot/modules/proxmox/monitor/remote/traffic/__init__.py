@@ -227,20 +227,22 @@ async def resolve_cascaded_tunnel_name(target_panel, server, vps_client_email: O
     return f"{vps_display_name} ({proto.upper()})"
 
 
-async def _safe_get_client_by_connection(manager, client_ip, dst_ip, port, source_type, source_id, strict_target_only=True):
-    try:
-        return await asyncio.wait_for(
-            manager.get_client_by_connection(
-                client_ip=client_ip,
-                dst_ip=dst_ip,
-                port=port,
-                source_type=source_type,
-                source_id=source_id,
-                strict_target_only=strict_target_only
-            ),
-            timeout=5.0
-        )
-    except (TypeError, asyncio.TimeoutError):
+async def _safe_get_client_by_connection(
+    manager,
+    client_ip,
+    dst_ip,
+    port,
+    source_type,
+    source_id,
+    strict_target_only=True,
+    use_cache=True,
+):
+    call_variants = [
+        {"strict_target_only": strict_target_only, "use_cache": use_cache},
+        {"strict_target_only": strict_target_only},
+        {},
+    ]
+    for extra_kwargs in call_variants:
         try:
             return await asyncio.wait_for(
                 manager.get_client_by_connection(
@@ -248,17 +250,27 @@ async def _safe_get_client_by_connection(manager, client_ip, dst_ip, port, sourc
                     dst_ip=dst_ip,
                     port=port,
                     source_type=source_type,
-                    source_id=source_id
+                    source_id=source_id,
+                    **extra_kwargs,
                 ),
-                timeout=5.0
+                timeout=5.0,
             )
+        except TypeError:
+            continue
         except Exception:
             return None
-    except Exception:
-        return None
+    return None
 
 
-async def _find_upstream_lxc_culprit(spectre_manager, dst_ip, dpt, exclude_email=None, exclude_vps_ip=None):
+async def _find_upstream_lxc_culprit(
+    spectre_manager,
+    dst_ip,
+    dpt,
+    exclude_email=None,
+    exclude_vps_ip=None,
+    *,
+    use_cache=True,
+):
     """Searches upstream panels (LXC across all PVE hosts + external manual panels) for matching dst_ip:dpt."""
     if hasattr(spectre_manager, "get_upstream_panels"):
         candidates = spectre_manager.get_upstream_panels(exclude_vps_ip=exclude_vps_ip)
@@ -281,6 +293,7 @@ async def _find_upstream_lxc_culprit(spectre_manager, dst_ip, dpt, exclude_email
                 source_type=p.source_type,
                 source_id=req_source_id,
                 strict_target_only=True,
+                use_cache=use_cache,
             )
             if res_conn:
                 email, panel, _source, _real_ip, tag = res_conn
@@ -347,7 +360,7 @@ async def investigate_and_resolve_remote_attack(server, dst_ip, dpt, tunnel_emai
         
         # 2. Ищем виновника на upstream LXC и ручных панелях напрямую в их логах
         culprit_client, target_panel, inbound_tag = await _find_upstream_lxc_culprit(
-            spectre_manager, dst_ip, dpt, exclude_email=tunnel_email, exclude_vps_ip=server['ip']
+            spectre_manager, dst_ip, dpt, exclude_email=tunnel_email, exclude_vps_ip=server['ip'], use_cache=False
         )
                 
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")

@@ -81,6 +81,7 @@ async def find_xray_client_email(
             port=dpt,
             source_type="lxc",
             source_id=source_id,
+            strict_target_only=True,
         )
         if res:
             email, panel, source, real_client_ip, inbound_tag = res

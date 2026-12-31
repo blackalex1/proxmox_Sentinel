@@ -2,7 +2,7 @@ import asyncio
 import logging
 import aiohttp
 import json
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from core.env_utils import parse_env_content
 
@@ -81,6 +81,7 @@ class SpectrePanelInstance:
         self._inflight: int = 0
         self._inflight_zero: Optional[asyncio.Event] = None
         self._inflight_loop = None
+        self._runtime_cache: Dict[str, Any] = {}
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._closed:
