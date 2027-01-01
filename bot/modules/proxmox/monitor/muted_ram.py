@@ -3,7 +3,7 @@ import os
 from typing import Optional, Set, Tuple
 
 import core.db as db_mod
-from .trusted_vmids import canonical_host_id
+from .trusted_vmids import canonical_host_id, local_host_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -11,27 +11,11 @@ logger = logging.getLogger(__name__)
 _muted_ram_cache: Set[Tuple[str, int]] = set()
 _cache_initialized: bool = False
 _cached_db_file: Optional[str] = None
+_local_host_aliases = local_host_aliases
 
 
 def _current_db_file() -> str:
     return os.path.abspath(str(getattr(db_mod, "DB_FILE", "") or ""))
-
-
-def _local_host_aliases(host_id: Optional[str]) -> Set[str]:
-    """Возвращает возможные алиасы локального host_id для надёжного удаления устаревших записей."""
-    canon = canonical_host_id(host_id)
-    aliases: Set[str] = {canon}
-    if host_id:
-        aliases.add(str(host_id))
-    if canon == "local":
-        try:
-            from modules.proxmox.api import proxmox_manager
-            local_client = proxmox_manager.get_client("local")
-            if local_client and local_client.host_id:
-                aliases.add(str(local_client.host_id))
-        except Exception:
-            pass
-    return aliases
 
 
 def _ensure_cache_sync() -> Set[Tuple[str, int]]:

@@ -13,6 +13,7 @@ from core.rich import build_copy_inline_button, build_inline_button
 from modules.proxmox.api import proxmox_manager
 from modules.proxmox.monitor.remote.watcher import is_ssh_port_open
 from modules.proxmox.monitor.state import lxc_name_cache, lxc_traffic_history, recent_local_conns, lxc_alert_throttle, recent_bot_ports
+from modules.proxmox.monitor.trusted_vmids import is_system_trusted_panel
 from modules.proxmox.monitor.utils import LogTailer, send_alert_to_admins
 from core.messages.resources import get_resource_text
 from core.messages.traffic import get_local_storm_alert, get_local_traffic_alert, get_traffic_text, is_unusual_port_label
@@ -623,7 +624,10 @@ async def _handle_classified_traffic_event(client, hid: str, event: dict, risk_l
                     emoji_key="server",
                 )
             ])
-        else:
+        elif (
+            spectre_manager.get_panel_by_vmid(vmid, host_id=hid) is None
+            and not is_system_trusted_panel(vmid, host_id=hid)
+        ):
             buttons.append([
                 build_inline_button(
                     get_traffic_text("btn_untrust_lxc", vmid=vmid, host_suffix=host_suffix),

@@ -14,7 +14,7 @@ def get_whitelist_text(key: str, **kwargs) -> str:
 
 def is_trusted_lxc_menu_text(text: str) -> bool:
     """Проверяет по локализованному заголовку, открыто ли меню доверенных LXC."""
-    if not text:
+    if not isinstance(text, str) or not text:
         return False
     for header in get_all_locale_values("whitelist", "trusted_menu_header"):
         marker = header.split("\n", 1)[0].replace("🌐 <b>", "").replace("</b>", "").strip()
@@ -28,15 +28,26 @@ def get_trusted_lxc_menu_text(trusted_items) -> str:
     text = _("whitelist", "trusted_menu_header")
     if trusted_items:
         text += _("whitelist", "trusted_active_header")
-        for host_tag, vmid, name in trusted_items:
+        has_system_panels = False
+        for item in trusted_items:
+            if len(item) == 4:
+                host_tag, vmid, name, is_system_panel = item
+            else:
+                host_tag, vmid, name = item
+                is_system_panel = False
             name_part = f" ({html.escape(str(name))})" if name else ""
+            if is_system_panel:
+                has_system_panels = True
+            line_key = "trusted_panel_item_line" if is_system_panel else "trusted_item_line"
             text += _(
                 "whitelist",
-                "trusted_item_line",
+                line_key,
                 host_tag=html.escape(host_tag),
                 vmid=vmid,
                 name=name_part,
             )
+        if has_system_panels:
+            text += _("whitelist", "trusted_panel_note")
     else:
         text += _("whitelist", "trusted_empty")
     return text

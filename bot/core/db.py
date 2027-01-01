@@ -337,18 +337,45 @@ async def _get_vmid_state_entries(state_key: str) -> List[Tuple[str, int]]:
     return _parse_vmid_state_list(await get_state(state_key, []))
 
 
-async def _add_vmid_state_entry(state_key: str, vmid: int, host_id: Optional[str] = None) -> bool:
+async def _add_vmid_state_entry(
+    state_key: str,
+    vmid: int,
+    host_id: Optional[str] = None,
+    *,
+    host_aliases: Optional[Set[str]] = None,
+) -> bool:
     """Атомарно добавляет (host_id, vmid) в список состояния bot_state."""
     async with _state_lock:
         val = await get_state(state_key, [])
         items = list(val) if isinstance(val, list) else []
-        token: Any = int(vmid) if (not host_id or host_id == "local") else f"{host_id}:{int(vmid)}"
-        target_pair = ((host_id or "local"), int(vmid))
+        target_hid = host_id or "local"
+        target_vmid = int(vmid)
+        token: Any = target_vmid if target_hid == "local" else f"{target_hid}:{target_vmid}"
+        allowed_hids = set(host_aliases) if host_aliases else {target_hid}
+        allowed_hids.add(target_hid)
+
+        new_items = []
+        found = False
+        changed = False
         for existing in items:
-            if _normalize_trusted_entry(existing) == target_pair:
-                return True
-        items.append(token)
-        return await set_state(state_key, items)
+            parsed = _normalize_trusted_entry(existing)
+            if parsed is not None and parsed[1] == target_vmid and parsed[0] in allowed_hids:
+                if not found:
+                    if existing != token:
+                        new_items.append(token)
+                        changed = True
+                    else:
+                        new_items.append(existing)
+                    found = True
+                else:
+                    changed = True
+            else:
+                new_items.append(existing)
+
+        if found:
+            return await set_state(state_key, new_items) if changed else True
+        new_items.append(token)
+        return await set_state(state_key, new_items)
 
 
 async def _remove_vmid_state_entry(
@@ -403,14 +430,34 @@ async def get_trusted_vpn_vmids(host_id: Optional[str] = None) -> List[int]:
     return [v for hid, v in await get_trusted_vpn_entries() if hid == target_hid]
 
 
-async def add_trusted_vpn_vmid(vmid: int, host_id: Optional[str] = None) -> bool:
+async def add_trusted_vpn_vmid(
+    vmid: int,
+    host_id: Optional[str] = None,
+    *,
+    host_aliases: Optional[Set[str]] = None,
+) -> bool:
     """Добавляет VMID (с опциональным host_id) в список доверенных контейнеров."""
-    return await _add_vmid_state_entry("trusted_vpn_vmids", vmid, host_id=host_id)
+    return await _add_vmid_state_entry(
+        "trusted_vpn_vmids",
+        vmid,
+        host_id=host_id,
+        host_aliases=host_aliases,
+    )
 
 
-async def remove_trusted_vpn_vmid(vmid: int, host_id: Optional[str] = None) -> bool:
+async def remove_trusted_vpn_vmid(
+    vmid: int,
+    host_id: Optional[str] = None,
+    *,
+    host_aliases: Optional[Set[str]] = None,
+) -> bool:
     """Удаляет VMID (для local или указанного host_id) из списка доверенных контейнеров."""
-    return await _remove_vmid_state_entry("trusted_vpn_vmids", vmid, host_id=host_id)
+    return await _remove_vmid_state_entry(
+        "trusted_vpn_vmids",
+        vmid,
+        host_id=host_id,
+        host_aliases=host_aliases,
+    )
 
 
 def get_trusted_vpn_entries_sync_from_db() -> List[Tuple[str, int]]:

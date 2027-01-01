@@ -375,6 +375,11 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Primar
                                       '(SSH 22, DBs, Proxmox 8006) continue to be strictly monitored and blocked by Active IPS.\n\n',
                'trusted_active_header': '<b>Active trusted containers:</b>\n',
                'trusted_item_line': '• {host_tag}<b>LXC {vmid}</b>{name} — <i>trusted mode active</i>\n',
+               'trusted_panel_item_line': '• {host_tag}<b>LXC {vmid}</b>{name} — <i>system-trusted (Sentinel panel)</i>\n',
+               'trusted_panel_note': '\n🛡 <i>LXC containers hosting connected Sentinel panels are system-trusted and '
+                                     'cannot be removed while the panel is connected in Sentinel.</i>\n',
+               'trusted_panel_remove_blocked': '🛡 {tag}LXC {vmid} hosts a connected Sentinel panel '
+                                               'and cannot be removed from trusted while the panel is active.',
                'trusted_empty': '<i>There are no trusted containers in the list yet.</i>\n',
                'btn_add_trusted': '➕ Add Trusted Container',
                'btn_remove_trusted': '🗑 Remove {host_tag}LXC {vmid}{name} from trusted',

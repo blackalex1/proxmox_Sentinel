@@ -376,6 +376,11 @@ translations = {'proxy': {'proxy_switch_alert': '# ⚠️ [Proxy Monitor] Осн
                                       '(SSH 22, БД, Proxmox 8006) продолжают строго отслеживаться и пресекаться Active IPS.\n\n',
                'trusted_active_header': '<b>Активные доверенные контейнеры:</b>\n',
                'trusted_item_line': '• {host_tag}<b>LXC {vmid}</b>{name} — <i>доверенный режим активен</i>\n',
+               'trusted_panel_item_line': '• {host_tag}<b>LXC {vmid}</b>{name} — <i>системно-доверенный (панель Sentinel)</i>\n',
+               'trusted_panel_note': '\n🛡 <i>Контейнеры с подключёнными панелями Sentinel являются системно-доверенными — '
+                                     'их нельзя убрать из доверенных, пока панель подключена в Sentinel.</i>\n',
+               'trusted_panel_remove_blocked': '🛡 {tag}LXC {vmid} является подключённой панелью Sentinel '
+                                               'и не может быть убран из доверенных, пока панель активна.',
                'trusted_empty': '<i>В списке пока нет доверенных контейнеров.</i>\n',
                'btn_add_trusted': '➕ Добавить контейнер в доверенные',
                'btn_remove_trusted': '🗑 Убрать {host_tag}LXC {vmid}{name} из доверенных',

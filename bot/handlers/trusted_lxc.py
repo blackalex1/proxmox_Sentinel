@@ -22,11 +22,25 @@ from modules.proxmox.api import proxmox_manager
 import modules.proxmox.monitor.firewall as proxmox_firewall
 from modules.proxmox.monitor.state import lxc_name_cache
 from modules.proxmox.monitor.trusted_vmids import (
+    canonical_host_id,
+    get_system_trusted_panel_refs_sync,
     get_trusted_vpn_refs_sync,
+    is_system_trusted_panel,
+    local_host_aliases,
     update_trusted_vpn_vmids_cache,
 )
 
 router = Router(name="core_trusted_lxc_router")
+
+
+def _format_host_tag(host_id: Optional[str]) -> str:
+    """Возвращает префикс хоста вида '[PVE-Main] ' для мультихоста или удалённого PVE."""
+    hid = host_id or "local"
+    if not (proxmox_manager.has_multiple_hosts() or not proxmox_manager.is_local_host(hid)):
+        return ""
+    client = proxmox_manager.get_client(hid)
+    label = client.display_name if client else hid
+    return f"[{label}] "
 
 
 class TrustedLxcState(StatesGroup):
@@ -42,34 +56,34 @@ async def cb_whitelist_trusted_vmids(
     if state:
         await state.clear()
     trusted_refs = get_trusted_vpn_refs_sync()
-    multi = proxmox_manager.has_multiple_hosts()
+    system_panel_refs = get_system_trusted_panel_refs_sync()
 
     trusted_items = []
     kb_buttons = [
         [build_inline_button(get_whitelist_text("btn_add_trusted"), callback_data="wl_add_trusted", style="success")]
     ]
     for hid, v in trusted_refs:
-        client = proxmox_manager.get_client(hid)
-        h_lbl = client.display_name if client else hid
         c_name = proxmox_manager.resolve_lxc_display_name(
             hid,
             v,
             prefer_spectre=True,
             name_cache=lxc_name_cache,
         )
-        host_tag = f"[{h_lbl}] " if (multi or not proxmox_manager.is_local_host(hid)) else ""
-        trusted_items.append((host_tag, v, c_name))
+        host_tag = _format_host_tag(hid)
+        is_system_panel = (hid, v) in system_panel_refs
+        trusted_items.append((host_tag, v, c_name, is_system_panel))
 
-        name = f" ({c_name})" if c_name else ""
-        cb_ref = proxmox_manager.trusted_cb_ref(hid, v)
-        kb_buttons.append([
-            build_inline_button(
-                get_whitelist_text("btn_remove_trusted", host_tag=host_tag, vmid=v, name=name),
-                callback_data=f"untrust_lxc:{cb_ref}",
-                emoji_key="trash",
-                style="danger",
-            )
-        ])
+        if not is_system_panel:
+            name = f" ({c_name})" if c_name else ""
+            cb_ref = proxmox_manager.trusted_cb_ref(hid, v)
+            kb_buttons.append([
+                build_inline_button(
+                    get_whitelist_text("btn_remove_trusted", host_tag=host_tag, vmid=v, name=name),
+                    callback_data=f"untrust_lxc:{cb_ref}",
+                    emoji_key="trash",
+                    style="danger",
+                )
+            ])
 
     text = get_trusted_lxc_menu_text(trusted_items)
     kb_buttons.extend(
@@ -116,7 +130,7 @@ async def cb_add_trusted_vmid_select(callback: CallbackQuery, state: Optional[FS
     kb_buttons = []
     lxc_list.sort(key=lambda x: (x[0], x[2]))
     for hid, h_label, vmid, name, status in lxc_list:
-        if (hid, vmid) not in trusted_set:
+        if (canonical_host_id(hid), vmid) not in trusted_set:
             emoji = "🟢" if status == "running" else "⚪️"
             prefix = f"[{h_label}] " if multi else ""
             cb_ref = proxmox_manager.trusted_cb_ref(hid, vmid)
@@ -151,18 +165,26 @@ async def cb_add_trusted_vmid_select(callback: CallbackQuery, state: Optional[FS
     await safe_callback_answer(callback)
 
 
-async def _trust_lxc_container(vmid: int, host_id: Optional[str] = None) -> None:
+async def _trust_lxc_container(vmid: int, host_id: Optional[str] = None) -> bool:
     """Добавляет LXC-контейнер в доверенные, обновляет кэш/правила iptables и сбрасывает спам из outbox."""
-    await add_trusted_vpn_vmid(vmid, host_id=host_id)
+    canon_hid = canonical_host_id(host_id)
+    ok = await add_trusted_vpn_vmid(
+        vmid,
+        host_id=canon_hid,
+        host_aliases=local_host_aliases(host_id),
+    )
+    if not ok:
+        return False
     await update_trusted_vpn_vmids_cache()
     try:
-        await proxmox_firewall.ensure_vpn_container_rules_async(host_id=host_id, target_vmid=vmid, remove=False)
+        await proxmox_firewall.ensure_vpn_container_rules_async(host_id=canon_hid, target_vmid=vmid, remove=False)
     except Exception:
         pass
     try:
-        outbox.drop_alerts_for_vmid(vmid, host_id=host_id)
+        outbox.drop_alerts_for_vmid(vmid, host_id=host_id or canon_hid)
     except Exception:
         pass
+    return True
 
 
 @router.callback_query(F.data.startswith("trust_lxc_menu:"))
@@ -170,9 +192,11 @@ async def cb_trust_lxc_menu(callback: CallbackQuery):
     try:
         raw_ref = callback.data.split(":", 1)[1]
         host_id, vmid = proxmox_manager.parse_trusted_ref(raw_ref)
-        await _trust_lxc_container(vmid, host_id=host_id)
+        if not await _trust_lxc_container(vmid, host_id=host_id):
+            await safe_callback_answer(callback, get_whitelist_text("trusted_add_error"), show_alert=True)
+            return
 
-        tag = f"[{host_id}] " if (proxmox_manager.has_multiple_hosts() or not proxmox_manager.is_local_host(host_id)) else ""
+        tag = _format_host_tag(host_id)
         await safe_callback_answer(callback, get_whitelist_text("trusted_added_menu_alert", tag=tag, vmid=vmid), show_alert=True)
         await cb_whitelist_trusted_vmids(callback, None, answer_callback=False)
     except Exception as e:
@@ -205,14 +229,16 @@ async def process_trusted_vmid_input(message: types.Message, state: FSMContext):
     except Exception:
         await message.answer(get_whitelist_text("trusted_invalid_vmid_format"), parse_mode="HTML")
         return
-    await _trust_lxc_container(vmid, host_id=host_id)
+    if not await _trust_lxc_container(vmid, host_id=host_id):
+        await message.answer(get_whitelist_text("trusted_add_error"), parse_mode="HTML")
+        return
 
     await state.clear()
     kb = build_inline_nav_markup(
         back_cb="wl_trusted_vmids",
         back_text=get_whitelist_text("btn_to_trusted_containers"),
     )
-    tag = f"[{host_id}] " if (proxmox_manager.has_multiple_hosts() or not proxmox_manager.is_local_host(host_id)) else ""
+    tag = _format_host_tag(host_id)
     await message.answer(
         get_whitelist_text("trusted_added_manual_msg", tag=tag, vmid=vmid),
         parse_mode="HTML",
@@ -225,9 +251,11 @@ async def cb_trust_lxc(callback: CallbackQuery):
     try:
         raw_ref = callback.data.split(":", 1)[1]
         host_id, vmid = proxmox_manager.parse_trusted_ref(raw_ref)
-        await _trust_lxc_container(vmid, host_id=host_id)
+        if not await _trust_lxc_container(vmid, host_id=host_id):
+            await safe_callback_answer(callback, get_whitelist_text("trusted_add_alert_error"), show_alert=True)
+            return
 
-        tag = f"[{host_id}] " if (proxmox_manager.has_multiple_hosts() or not proxmox_manager.is_local_host(host_id)) else ""
+        tag = _format_host_tag(host_id)
         await safe_callback_answer(
             callback,
             get_whitelist_text("trusted_added_alert", tag=tag, vmid=vmid),
@@ -249,21 +277,41 @@ async def cb_untrust_lxc(callback: CallbackQuery):
     try:
         raw_ref = callback.data.split(":", 1)[1]
         host_id, vmid = proxmox_manager.parse_trusted_ref(raw_ref)
-        await remove_trusted_vpn_vmid(vmid, host_id=host_id)
+        canon_hid = canonical_host_id(host_id)
+        tag = _format_host_tag(host_id)
+        msg_txt = (callback.message.text or "") if callback.message else ""
+        is_trusted_menu = is_trusted_lxc_menu_text(msg_txt)
+
+        if is_system_trusted_panel(vmid, host_id=canon_hid):
+            await safe_callback_answer(
+                callback,
+                get_whitelist_text("trusted_panel_remove_blocked", tag=tag, vmid=vmid),
+                show_alert=True,
+            )
+            if is_trusted_menu:
+                await cb_whitelist_trusted_vmids(callback, None, answer_callback=False)
+            return
+
+        removed = await remove_trusted_vpn_vmid(
+            vmid,
+            host_id=canon_hid,
+            host_aliases=local_host_aliases(host_id),
+        )
+        if not removed:
+            await safe_callback_answer(callback, get_whitelist_text("trusted_remove_error"), show_alert=True)
+            return
+
         await update_trusted_vpn_vmids_cache()
         try:
-            await proxmox_firewall.ensure_vpn_container_rules_async(host_id=host_id, target_vmid=vmid, remove=True)
+            await proxmox_firewall.ensure_vpn_container_rules_async(host_id=canon_hid, target_vmid=vmid, remove=True)
         except Exception:
             pass
 
-        tag = f"[{host_id}] " if (proxmox_manager.has_multiple_hosts() or not proxmox_manager.is_local_host(host_id)) else ""
         await safe_callback_answer(
             callback,
             get_whitelist_text("trusted_removed_alert", tag=tag, vmid=vmid),
             show_alert=True,
         )
-        msg_txt = (callback.message.text or "") if callback.message else ""
-        is_trusted_menu = is_trusted_lxc_menu_text(msg_txt)
         if is_trusted_menu:
             await cb_whitelist_trusted_vmids(callback, None, answer_callback=False)
         else:
